@@ -9,6 +9,8 @@ import asyncpg
 from pgvector import HalfVector
 from pgvector.asyncpg import register_vector
 
+from .errors import PermanentError
+
 
 @dataclass(frozen=True)
 class Claim:
@@ -118,6 +120,13 @@ class Repository:
         ]
         async with self.pool.acquire() as connection:
             async with connection.transaction():
+                observed = await connection.fetchval(
+                    "SELECT 1 FROM documents WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                    document_id,
+                    tenant_id,
+                )
+                if observed is None:
+                    raise PermanentError("document_not_found")
                 await connection.execute(
                     "DELETE FROM document_chunks WHERE document_id = $1 AND tenant_id = $2",
                     document_id,

@@ -8,7 +8,7 @@ from stratum_worker.events import DocumentUploaded, parse_document_uploaded
 from stratum_worker.repository import Claim
 
 
-def make_event(data: bytes, **payload_overrides) -> DocumentUploaded:
+def make_event(data: bytes, tenant_id=None, **payload_overrides) -> DocumentUploaded:
     payload = {
         "document_id": str(uuid4()),
         "blob_uri": "az://documents/tenant/doc.txt",
@@ -22,7 +22,7 @@ def make_event(data: bytes, **payload_overrides) -> DocumentUploaded:
         "event_id": str(uuid4()),
         "event_type": "document.uploaded.v1",
         "schema_version": "1.0",
-        "tenant_id": str(uuid4()),
+        "tenant_id": str(tenant_id or uuid4()),
         "correlation_id": "corr-1",
         "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         "occurred_at": "2026-12-09T14:00:00Z",

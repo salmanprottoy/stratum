@@ -8,7 +8,11 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
+from stratum_worker.consumer import WorkerLoop
+from stratum_worker.pipeline import Pipeline
+from stratum_worker.providers import Metadata
 from stratum_worker.repository import Repository
+from tests.fakes import FakeBlobs, FakeDelivery, FakeEmbedder, FakeExtractor, make_event
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("TEST_DATABASE_URL"),
@@ -122,5 +126,88 @@ async def test_fail_marks_the_document() -> None:
             await connection.close()
         assert row["status"] == "FAILED"
         assert row["error_code"] == "pdf_parse_failed"
+    finally:
+        await repo.close()
+
+
+class DeletingMetadata:
+    """Removes the claimed document while the pipeline is still working."""
+
+    def __init__(self, dsn: str, document_id, tenant_id) -> None:
+        self.dsn = dsn
+        self.document_id = document_id
+        self.tenant_id = tenant_id
+
+    async def extract(self, text: str) -> Metadata:
+        connection = await asyncpg.connect(self.dsn)
+        try:
+            await connection.execute(
+                "DELETE FROM documents WHERE id = $1 AND tenant_id = $2",
+                self.document_id,
+                self.tenant_id,
+            )
+        finally:
+            await connection.close()
+        return Metadata(title="Invoice", summary="deleted mid-flight", entities=["Invoice"])
+
+
+async def test_deleted_during_processing_is_dead_lettered_and_worker_continues() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    other_tenant_id, other_document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor(),
+            embedder=FakeEmbedder(vectors=[[0.01] * 1536]),
+            metadata=DeletingMetadata(dsn, document_id, tenant_id),
+            chunk_size=100,
+            chunk_overlap=10,
+        )
+        worker = WorkerLoop(
+            pipeline=pipeline,
+            repo=repo,
+            max_attempts=3,
+            retry_base_seconds=0.01,
+        )
+
+        deleted = FakeDelivery(
+            make_event(b"hello", tenant_id=tenant_id, document_id=str(document_id))
+        )
+        await worker.handle(deleted)
+
+        assert deleted.dead == "document_not_found"
+        assert deleted.retried is None
+        assert not deleted.acked
+
+        other = FakeDelivery(
+            make_event(b"hello", tenant_id=other_tenant_id, document_id=str(other_document_id))
+        )
+        await worker.handle(other)
+        assert other.acked
+        assert other.dead is None
+        assert other.retried is None
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            assert await connection.fetchval(
+                "SELECT count(*) FROM documents WHERE id = $1", document_id
+            ) == 0
+            assert await connection.fetchval(
+                "SELECT count(*) FROM document_chunks WHERE document_id = $1", document_id
+            ) == 0
+            status = await connection.fetchval(
+                "SELECT status FROM documents WHERE id = $1", other_document_id
+            )
+            chunks = await connection.fetchval(
+                "SELECT count(*) FROM document_chunks WHERE document_id = $1",
+                other_document_id,
+            )
+        finally:
+            await connection.close()
+        assert status == "INDEXED"
+        assert chunks >= 1
     finally:
         await repo.close()
