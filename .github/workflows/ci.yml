@@ -51,7 +51,7 @@ jobs:
           cd services/ingest-api
           TEST_DATABASE_URL="postgres://stratum:stratum@localhost:5432/stratum?sslmode=disable" \
           TEST_DATABASE_URL_PGBOUNCER="postgres://stratum:stratum@localhost:6432/stratum?sslmode=disable" \
-            go test -race -tags=integration ./...
+            go test -race -p 1 -tags=integration ./...
       - name: Python integration tests
         working-directory: services/ai-worker
         run: |
@@ -59,7 +59,7 @@ jobs:
           TEST_DATABASE_URL="postgres://stratum:stratum@localhost:5432/stratum?sslmode=disable" \
             uv run pytest -q tests/test_repository.py
       - name: Worker retry end-to-end test
-        run: docker compose -f infra/docker-compose.yml --profile test run --rm --build worker-test
+        run: make test-e2e
       - name: Stop dependencies
         if: always()
         run: docker compose -f infra/docker-compose.yml down -v

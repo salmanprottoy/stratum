@@ -1,7 +1,6 @@
 # MVP scope
 
-**Status:** acceptance complete on the local stack. One box is pending: the
-GitHub `smoke` job needs the final push.
+**Status:** complete. Every acceptance box is ticked.
 
 ## Goal
 
@@ -78,8 +77,10 @@ Tick a box only when a test or a recorded run proves it.
       `make check` passed 52 tests with 6 skipped; `make test-integration` passed
       all Go integration packages, 3 repository tests and 3 E2E tests;
       `make smoke` passed.
-- [ ] The GitHub `smoke` job is green on `main`. Pending: the changes are not
-      committed or pushed yet.
+- [x] The GitHub `smoke` job is green on `main`. Run `48367100982`, job
+      `148528918907`, passed on 2026-12-09. The integration job found that its
+      retry step did not create the test database; the step now runs
+      `make test-e2e`.
 - [x] One trace in Jaeger has the upload, outbox publish and worker spans.
       `make smoke` found `POST /v1/documents`, `outbox.publish` and
       `document.process` in one trace.
