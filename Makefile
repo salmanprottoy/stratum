@@ -47,7 +47,10 @@ test-py:
 	cd services/ai-worker && uv run pytest -q
 
 test-integration:
-	$(COMPOSE) --profile test up -d postgres pgbouncer pgbouncer-test redpanda redpanda-init azurite
+	# Recreate the test PgBouncer so stale prepared statements from the
+	# migration down/up test cannot survive into the store test (ADR-008).
+	$(COMPOSE) --profile test up -d postgres pgbouncer redpanda redpanda-init azurite
+	$(COMPOSE) --profile test up -d --force-recreate pgbouncer-test
 	@$(COMPOSE) exec -T postgres psql -U stratum -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='stratum_test'" | grep -q 1 || $(COMPOSE) exec -T postgres createdb -U stratum stratum_test
 	$(COMPOSE) run --rm -e DATABASE_URL="$(TEST_DB_DOCKER)" migrate
 	cd services/ingest-api && TEST_DATABASE_URL="$(TEST_DB)" TEST_DATABASE_URL_PGBOUNCER="$(TEST_DB_POOLED)" \
