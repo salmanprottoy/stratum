@@ -63,6 +63,7 @@ func (s *Server) Routes() http.Handler {
 		r.Use(s.authenticate)
 		r.Post("/documents", s.createDocument)
 		r.Get("/documents/{id}", s.getDocument)
+		r.Delete("/documents/{id}", s.deleteDocument)
 		r.Post("/search", s.search)
 	})
 	return router

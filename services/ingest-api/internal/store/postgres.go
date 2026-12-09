@@ -93,6 +93,19 @@ func (s *Store) GetDocument(ctx context.Context, tenantID, documentID uuid.UUID)
 	return doc, err
 }
 
+// DeleteDocument removes the row and, through the foreign key, its chunks.
+func (s *Store) DeleteDocument(ctx context.Context, tenantID, documentID uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM documents WHERE tenant_id = $1 AND id = $2`, tenantID, documentID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
 // InsertDocumentWithOutbox commits the document and the event in one
 // transaction. A unique violation on (tenant_id, idempotency_key) returns
 // domain.ErrDuplicateKey so the use case can replay the winner.

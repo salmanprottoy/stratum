@@ -24,6 +24,7 @@ type Repository interface {
 	FindByIdempotencyKey(ctx context.Context, tenantID uuid.UUID, key string) (domain.Document, error)
 	InsertDocumentWithOutbox(ctx context.Context, doc domain.Document, ev domain.OutboxEvent) error
 	GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (domain.Document, error)
+	DeleteDocument(ctx context.Context, tenantID, documentID uuid.UUID) error
 	Authenticate(ctx context.Context, apiKey string) (uuid.UUID, error)
 	SearchVector(ctx context.Context, tenantID uuid.UUID, embedding []float32, limit int) ([]domain.SearchHit, error)
 	SearchText(ctx context.Context, tenantID uuid.UUID, query string, limit int) ([]domain.SearchHit, error)
@@ -34,6 +35,7 @@ type Repository interface {
 type BlobStore interface {
 	Put(ctx context.Context, key string, r io.Reader, contentType string, size int64) (uri string, err error)
 	Delete(ctx context.Context, key string) error
+	DeleteURI(ctx context.Context, uri string) error
 }
 
 // Embedder turns text into vectors. It is an interface so tests and local runs
@@ -191,6 +193,20 @@ func (d *Documents) Upload(ctx context.Context, cmd UploadCommand) (domain.Docum
 // Get returns one document scoped to the tenant.
 func (d *Documents) Get(ctx context.Context, tenantID, documentID uuid.UUID) (domain.Document, error) {
 	return d.Repo.GetDocument(ctx, tenantID, documentID)
+}
+
+// Delete removes the blob, then the document row. The chunks go with the row
+// through the ON DELETE CASCADE foreign key. The blob goes first so a failed
+// row delete can be retried; blob deletes are idempotent.
+func (d *Documents) Delete(ctx context.Context, tenantID, documentID uuid.UUID) error {
+	doc, err := d.Repo.GetDocument(ctx, tenantID, documentID)
+	if err != nil {
+		return err
+	}
+	if err := d.Blobs.DeleteURI(ctx, doc.BlobURI); err != nil {
+		return fmt.Errorf("delete blob: %w", err)
+	}
+	return d.Repo.DeleteDocument(ctx, tenantID, documentID)
 }
 
 func blobKey(tenantID, documentID uuid.UUID, filename string) string {

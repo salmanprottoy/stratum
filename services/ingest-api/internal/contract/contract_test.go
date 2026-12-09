@@ -31,6 +31,9 @@ func TestOpenAPISpecLoadsAndValidates(t *testing.T) {
 	if doc.Paths.Find("/v1/documents").Post == nil {
 		t.Fatal("POST /v1/documents is missing")
 	}
+	if doc.Paths.Find("/v1/documents/{id}").Delete == nil {
+		t.Fatal("DELETE /v1/documents/{id} is missing")
+	}
 	if doc.Paths.Find("/v1/search").Post == nil {
 		t.Fatal("POST /v1/search is missing")
 	}

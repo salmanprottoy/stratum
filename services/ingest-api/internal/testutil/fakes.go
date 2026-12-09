@@ -20,6 +20,8 @@ type FakeRepo struct {
 	InsertWinner *domain.Document
 	FindMisses   int
 	FindCalls    int
+	DeleteErr    error
+	DeleteCalls  int
 
 	VectorHits []domain.SearchHit
 	TextHits   []domain.SearchHit
@@ -76,6 +78,19 @@ func (f *FakeRepo) GetDocument(_ context.Context, tenantID, documentID uuid.UUID
 		return domain.Document{}, domain.ErrNotFound
 	}
 	return doc, nil
+}
+
+func (f *FakeRepo) DeleteDocument(_ context.Context, tenantID, documentID uuid.UUID) error {
+	f.DeleteCalls++
+	if f.DeleteErr != nil {
+		return f.DeleteErr
+	}
+	doc, ok := f.Documents[documentID]
+	if !ok || doc.TenantID != tenantID {
+		return domain.ErrNotFound
+	}
+	delete(f.Documents, documentID)
+	return nil
 }
 
 func (f *FakeRepo) Authenticate(_ context.Context, apiKey string) (uuid.UUID, error) {

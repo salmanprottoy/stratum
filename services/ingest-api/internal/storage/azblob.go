@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -88,4 +89,28 @@ func (s *AzureBlobStore) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	return nil
+}
+
+// DeleteURI removes the blob named by an az://<container>/<key> URI. The
+// container must match the one this store writes to.
+func (s *AzureBlobStore) DeleteURI(ctx context.Context, uri string) error {
+	container, key, err := parseBlobURI(uri)
+	if err != nil {
+		return err
+	}
+	if container != s.container {
+		return fmt.Errorf("blob URI container %q does not match %q", container, s.container)
+	}
+	return s.Delete(ctx, key)
+}
+
+func parseBlobURI(uri string) (string, string, error) {
+	if !strings.HasPrefix(uri, "az://") {
+		return "", "", fmt.Errorf("invalid blob URI %q", uri)
+	}
+	container, key, ok := strings.Cut(strings.TrimPrefix(uri, "az://"), "/")
+	if !ok || container == "" || key == "" {
+		return "", "", fmt.Errorf("invalid blob URI %q", uri)
+	}
+	return container, key, nil
 }

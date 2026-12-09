@@ -121,6 +121,66 @@ func TestGetDocumentHidesOtherTenants(t *testing.T) {
 	}
 }
 
+func TestDeleteDocumentRemovesChunksAndKeepsOutbox(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	fake := &embed.Fake{Dim: 1536}
+	vectors, err := fake.Embed(ctx, []string{"invoice total"})
+	if err != nil {
+		t.Fatalf("embed: %v", err)
+	}
+
+	doc := sampleDocument(tenantID, "idem-delete")
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	for i, content := range []string{"first chunk", "second chunk"} {
+		if _, err := admin.Exec(ctx, `
+			INSERT INTO document_chunks (tenant_id, document_id, chunk_index, content, embedding)
+			VALUES ($1, $2, $3, $4, $5::halfvec)`,
+			tenantID, doc.ID, i, content, encodeHalfvec(vectors[0])); err != nil {
+			t.Fatalf("insert chunk: %v", err)
+		}
+	}
+
+	if err := db.DeleteDocument(ctx, tenantID, doc.ID); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	var documents, chunks, events int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM documents WHERE id = $1 AND tenant_id = $2`, doc.ID, tenantID).Scan(&documents); err != nil {
+		t.Fatalf("count documents: %v", err)
+	}
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM document_chunks WHERE document_id = $1`, doc.ID).Scan(&chunks); err != nil {
+		t.Fatalf("count chunks: %v", err)
+	}
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1`, tenantID).Scan(&events); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if documents != 0 || chunks != 0 {
+		t.Fatalf("documents = %d, chunks = %d, want 0 and 0", documents, chunks)
+	}
+	if events != 1 {
+		t.Fatalf("outbox rows = %d, want 1 retained", events)
+	}
+	if err := db.DeleteDocument(ctx, tenantID, doc.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("second delete err = %v, want ErrNotFound", err)
+	}
+
+	other := uuid.New()
+	if _, err := admin.Exec(ctx, `INSERT INTO tenants (id, slug) VALUES ($1, $2)`, other, "other-"+other.String()[:8]); err != nil {
+		t.Fatalf("insert other tenant: %v", err)
+	}
+	otherDoc := sampleDocument(other, "idem-other")
+	if err := db.InsertDocumentWithOutbox(ctx, otherDoc, sampleEvent(other)); err != nil {
+		t.Fatalf("insert other document: %v", err)
+	}
+	if err := db.DeleteDocument(ctx, tenantID, otherDoc.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("cross-tenant delete err = %v, want ErrNotFound", err)
+	}
+	if _, err := db.GetDocument(ctx, other, otherDoc.ID); err != nil {
+		t.Fatalf("other tenant document was removed: %v", err)
+	}
+}
+
 func TestSearchIsTenantScoped(t *testing.T) {
 	ctx, db, tenantID, admin := setup(t)
 	fake := &embed.Fake{Dim: 1536}
