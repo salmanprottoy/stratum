@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from uuid import uuid4
+
+from stratum_worker.events import DocumentUploaded, parse_document_uploaded
+from stratum_worker.repository import Claim
+
+
+def make_event(data: bytes, **payload_overrides) -> DocumentUploaded:
+    payload = {
+        "document_id": str(uuid4()),
+        "blob_uri": "az://documents/tenant/doc.txt",
+        "filename": "doc.txt",
+        "content_type": "text/plain",
+        "byte_size": max(1, len(data)),
+        "content_sha256": hashlib.sha256(data).hexdigest(),
+    }
+    payload.update(payload_overrides)
+    envelope = {
+        "event_id": str(uuid4()),
+        "event_type": "document.uploaded.v1",
+        "schema_version": "1.0",
+        "tenant_id": str(uuid4()),
+        "correlation_id": "corr-1",
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "occurred_at": "2026-12-09T14:00:00Z",
+        "payload": payload,
+    }
+    return parse_document_uploaded(json.dumps(envelope).encode())
+
+
+class FakeRepo:
+    def __init__(self, claim: Claim | None = None) -> None:
+        self.claim_result = claim or Claim("claimed", "PROCESSING")
+        self.claim_calls = 0
+        self.completed: list[tuple] = []
+        self.failed: list[str] = []
+
+    async def claim(self, document_id, tenant_id):
+        self.claim_calls += 1
+        return self.claim_result
+
+    async def complete(self, document_id, tenant_id, chunks, metadata):
+        self.completed.append((document_id, tenant_id, chunks, metadata))
+
+    async def fail(self, document_id, tenant_id, error_code):
+        self.failed.append(error_code)
+
+
+class FakeBlobs:
+    def __init__(self, data: bytes | Exception) -> None:
+        self.data = data
+
+    async def get(self, uri: str) -> bytes:
+        if isinstance(self.data, Exception):
+            raise self.data
+        return self.data
+
+
+class FakeExtractor:
+    def __init__(self, text: str | Exception = "The invoice total is forty two.") -> None:
+        self.text = text
+
+    def extract(self, data: bytes, content_type: str, filename: str) -> str:
+        if isinstance(self.text, Exception):
+            raise self.text
+        return self.text
+
+
+class FakeEmbedder:
+    def __init__(self, vectors: list[list[float]] | Exception | None = None) -> None:
+        self.vectors = vectors
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if isinstance(self.vectors, Exception):
+            raise self.vectors
+        if self.vectors is not None:
+            return self.vectors
+        return [[0.01] * 8 for _ in texts]
+
+
+class FakeMetadata:
+    async def extract(self, text: str):
+        from stratum_worker.providers import Metadata
+
+        return Metadata(title="Invoice", summary="A test invoice", entities=["Invoice"])
+
+
+class FakePipeline:
+    def __init__(self, outcome) -> None:
+        self.outcome = outcome
+
+    async def handle(self, event):
+        return self.outcome
+
+
+class FakeDelivery:
+    def __init__(self, event, attempt: int = 1) -> None:
+        self.event = event
+        self.attempt = attempt
+        self.acked = False
+        self.retried: tuple[int, float] | None = None
+        self.dead: str | None = None
+
+    async def ack(self) -> None:
+        self.acked = True
+
+    async def retry(self, next_attempt: int, delay: float) -> None:
+        self.retried = (next_attempt, delay)
+
+    async def dead_letter(self, code: str) -> None:
+        self.dead = code
