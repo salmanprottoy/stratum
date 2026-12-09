@@ -6,8 +6,9 @@ A Python worker extracts text, runs structured extraction, embeds the chunks,
 and writes them to PostgreSQL with pgvector. Everything runs locally on
 Redpanda, Azurite and pgvector for €0.
 
-**Status:** MVP acceptance is complete. `make check`,
-`make test-integration`, `make test-e2e` and `make smoke` pass. The GitHub
+**Status:** MVP acceptance is complete, including the tenant-scoped delete
+follow-up. `make check`, `make test-integration`, `make test-e2e` and
+`make smoke` pass. The GitHub
 `smoke` job is green on `main`. The 50-client k6 spike passed and is
 recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
 The kind/KEDA run, Terraform apply, a live Service Bus run and AKS deployment

@@ -28,7 +28,11 @@ from a failed document.
    backoff, then does the same after three attempts.
 8. **Operations.** Health and readiness endpoints, metrics, one trace across
    the API, relay and worker, and the local compose stack.
-9. **Quality gate.** `make check`, `make test-integration` and `make smoke`
+9. **Delete.** A tenant can delete its own document. `DELETE
+   /v1/documents/{id}` removes the document row, its chunks and its blob;
+   outbox events remain. The row stays if the blob delete fails, so the client
+   can retry.
+10. **Quality gate.** `make check`, `make test-integration` and `make smoke`
    pass. The GitHub `smoke` job is green.
 
 ## Acceptance criteria
@@ -73,6 +77,22 @@ Tick a box only when a test or a recorded run proves it.
       unchanged; the repository `complete` path replaces the chunk set.
 - [x] Missing and unknown keys return `401`. Live run; `TestUploadRequiresAnAPIKey`
       and `TestUnknownAPIKeyReturns401`.
+- [x] A tenant can delete its own document. `DELETE /v1/documents/{id}` returns
+      `204`; the row, chunks and blob are gone; the outbox row remains; a second
+      delete returns `404`; a second tenant gets `404`; a malformed ID returns
+      `400`; a missing key returns `401`. Live run 2026-12-09 against the merged
+      `main`: document `8f2ccf42-4d0c-4d54-b806-d9674be7336c` returned `204`,
+      then `404`; row, chunk and blob counts went from `1` to `0`; the outbox
+      row stayed; malformed ID returned `400`; missing key returned `401`. `TestDeleteRemovesDocumentAndBlob`,
+      `TestDeleteMissingDocumentReturnsNotFound`, `TestDeleteIsTenantScoped`,
+      `TestDeleteKeepsTheRowWhenTheBlobDeleteFails`,
+      `TestDeleteKeepsTheRowWhenTheRowDeleteFails`,
+      `TestDeleteSucceedsWhenTheBlobIsAlreadyGone`,
+      `TestDeleteDocumentRemovesRowAndBlob`,
+      `TestDeleteDocumentIsTenantScoped`,
+      `TestDeleteDocumentRejectsMalformedID`,
+      `TestDeleteDocumentRequiresAPIKey` and
+      `TestDeleteDocumentRemovesChunksAndKeepsOutbox` cover it.
 - [x] `make check`, `make test-integration` and `make smoke` pass. On 2026-12-09:
       `make check` passed 52 tests with 6 skipped; `make test-integration` passed
       all Go integration packages, 3 repository tests and 3 E2E tests;
@@ -96,9 +116,8 @@ or create one if none exists. Do not add them to an MVP pull request.
 Some of these assets already exist on `main`; the parked item is the rollout or
 the verification, not a rebuild.
 
-- **Product:** delete a document; list documents with pagination; key rotation
-  and revocation; rate limits and upload quotas; `document.indexed.v1` event and
-  webhooks.
+- **Product:** list documents with pagination; key rotation and revocation;
+  rate limits and upload quotas; `document.indexed.v1` event and webhooks.
 - **Reliability:** outbox and DLQ retention plus a replay command; backup and
   restore drill; lease sweeper for a crashed worker.
 - **Quality:** 50-client k6 spike with p95, error rate and queue drain; search
@@ -111,6 +130,9 @@ the verification, not a rebuild.
 
 The 50-client k6 spike has run and is recorded in
 `docs/benchmarks/2026-12-09-k6-spike.md`; its rollout and tuning remain parked.
+
+The delete endpoint was requested as a post-MVP follow-up in ticket 30. It is
+delivered on `main` and counts in the scope above.
 
 ## Rules
 
