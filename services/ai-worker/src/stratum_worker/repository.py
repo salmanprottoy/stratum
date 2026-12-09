@@ -79,6 +79,26 @@ class Repository:
                 return Claim("skip", status)
             return Claim("in_progress", status)
 
+    async def release(self, document_id: UUID, tenant_id: UUID) -> None:
+        """Return a claimed document to PENDING after a retryable failure.
+
+        The retry message is published after this call, so the next attempt
+        can claim the row at once. A row another worker already indexed or
+        failed is left alone.
+        """
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """
+                UPDATE documents
+                   SET status = 'PENDING',
+                       processing_started_at = NULL,
+                       error_code = NULL
+                 WHERE id = $1 AND tenant_id = $2 AND status = 'PROCESSING'
+                """,
+                document_id,
+                tenant_id,
+            )
+
     async def complete(
         self,
         document_id: UUID,

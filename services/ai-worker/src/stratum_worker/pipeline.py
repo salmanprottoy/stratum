@@ -126,6 +126,7 @@ class Pipeline:
         except PipelineError as exc:
             if exc.retryable:
                 logger.warning("transient failure", extra={"code": exc.code, "document_id": str(event.document_id)})
+                await self._release(event)
                 return Outcome("retry", exc.code)
             logger.warning("permanent failure", extra={"code": exc.code, "document_id": str(event.document_id)})
             if self.metrics:
@@ -134,6 +135,7 @@ class Pipeline:
             return Outcome("dead_letter", exc.code)
         except Exception:
             logger.exception("unexpected pipeline failure", extra={"document_id": str(event.document_id)})
+            await self._release(event)
             return Outcome("retry", "internal_error")
 
     async def _mark_failed(self, event: DocumentUploaded, code: str) -> None:
@@ -141,3 +143,12 @@ class Pipeline:
             await self.repo.fail(event.document_id, event.tenant_id, code)
         except Exception:
             logger.exception("could not mark document failed", extra={"document_id": str(event.document_id)})
+
+    async def _release(self, event: DocumentUploaded) -> None:
+        try:
+            await self.repo.release(event.document_id, event.tenant_id)
+        except Exception:
+            logger.exception(
+                "could not release the document claim",
+                extra={"document_id": str(event.document_id)},
+            )

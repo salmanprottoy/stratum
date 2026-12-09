@@ -3,7 +3,7 @@ COMPOSE := docker compose -f infra/docker-compose.yml
 TEST_DB := postgres://stratum:stratum@localhost:5432/stratum?sslmode=disable
 TEST_DB_POOLED := postgres://stratum:stratum@localhost:6432/stratum?sslmode=disable
 
-.PHONY: help up down logs ps migrate seed test test-go test-py test-integration smoke fmt vet check load clean
+.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean
 
 help:
 	@echo "Stratum targets:"
@@ -13,6 +13,7 @@ help:
 	@echo "  make seed             create the demo tenant and dev API key"
 	@echo "  make test             go test -race and pytest (unit only)"
 	@echo "  make test-integration go/pytest integration suites against compose"
+	@echo "  make test-e2e        run the worker retry end-to-end test in Docker"
 	@echo "  make smoke            upload -> INDEXED -> search -> trace on a running stack"
 	@echo "  make check            vet, unit tests, contract tests"
 	@echo "  make load             run the k6 spike (requires k6 and make up)"
@@ -50,6 +51,12 @@ test-integration:
 	cd services/ingest-api && TEST_DATABASE_URL="$(TEST_DB)" TEST_DATABASE_URL_PGBOUNCER="$(TEST_DB_POOLED)" \
 		go test -race -tags=integration ./...
 	cd services/ai-worker && TEST_DATABASE_URL="$(TEST_DB)" uv run pytest -q tests/test_repository.py
+	$(COMPOSE) --profile test run --rm --build worker-test
+
+test-e2e:
+	$(COMPOSE) up -d postgres redpanda redpanda-init
+	$(COMPOSE) run --rm migrate
+	$(COMPOSE) --profile test run --rm --build worker-test
 
 fmt:
 	cd services/ingest-api && gofmt -w .

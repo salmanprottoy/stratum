@@ -37,6 +37,7 @@ class FakeRepo:
         self.claim_calls = 0
         self.completed: list[tuple] = []
         self.failed: list[str] = []
+        self.released: list[tuple] = []
 
     async def claim(self, document_id, tenant_id):
         self.claim_calls += 1
@@ -44,6 +45,9 @@ class FakeRepo:
 
     async def complete(self, document_id, tenant_id, chunks, metadata):
         self.completed.append((document_id, tenant_id, chunks, metadata))
+
+    async def release(self, document_id, tenant_id):
+        self.released.append((document_id, tenant_id))
 
     async def fail(self, document_id, tenant_id, error_code):
         self.failed.append(error_code)

@@ -69,6 +69,7 @@ def test_in_progress_document_is_retried() -> None:
 
     assert outcome.action == "retry"
     assert outcome.error_code == "document_busy"
+    assert repo.released == []
 
 
 def test_checksum_mismatch_fails_the_document() -> None:
@@ -92,6 +93,7 @@ def test_permanent_extraction_error_fails_the_document() -> None:
     assert outcome.action == "dead_letter"
     assert outcome.error_code == "pdf_parse_failed"
     assert repo.failed == ["pdf_parse_failed"]
+    assert repo.released == []
 
 
 def test_transient_blob_error_retries_without_marking_failed() -> None:
@@ -99,11 +101,13 @@ def test_transient_blob_error_retries_without_marking_failed() -> None:
     pipeline = build_pipeline(
         repo, blobs=FakeBlobs(TransientError("blob_unavailable"))
     )
-    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+    event = make_event(b"invoice text")
+    outcome = asyncio.run(pipeline.handle(event))
 
     assert outcome.action == "retry"
     assert outcome.error_code == "blob_unavailable"
     assert repo.failed == []
+    assert repo.released == [(event.document_id, event.tenant_id)]
 
 
 def test_embedding_count_mismatch_retries() -> None:
@@ -118,10 +122,12 @@ def test_embedding_count_mismatch_retries() -> None:
 def test_unexpected_error_retries() -> None:
     repo = FakeRepo()
     pipeline = build_pipeline(repo, blobs=FakeBlobs(RuntimeError("boom")))
-    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+    event = make_event(b"invoice text")
+    outcome = asyncio.run(pipeline.handle(event))
 
     assert outcome.action == "retry"
     assert outcome.error_code == "internal_error"
+    assert repo.released == [(event.document_id, event.tenant_id)]
 
 
 @pytest.mark.parametrize("size", [1, 50, 500])
