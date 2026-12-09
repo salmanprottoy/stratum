@@ -1,0 +1,179 @@
+// Package embed provides deterministic local embeddings and an
+// OpenAI-compatible HTTP adapter.
+package embed
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Config selects the provider.
+type Config struct {
+	Provider string // fake | openai
+	BaseURL  string
+	APIKey   string
+	Model    string
+	Dim      int
+}
+
+// New returns the configured embedder.
+func New(cfg Config) (Embedder, error) {
+	provider := cfg.Provider
+	if provider == "" {
+		provider = "fake"
+	}
+	switch provider {
+	case "fake":
+		dim := cfg.Dim
+		if dim <= 0 {
+			dim = 1536
+		}
+		return &Fake{Dim: dim}, nil
+	case "openai":
+		if cfg.BaseURL == "" {
+			return nil, fmt.Errorf("embedding: base URL is required")
+		}
+		if cfg.Model == "" {
+			return nil, fmt.Errorf("embedding: model is required")
+		}
+		dim := cfg.Dim
+		if dim <= 0 {
+			dim = 1536
+		}
+		return &OpenAI{
+			BaseURL: strings.TrimRight(cfg.BaseURL, "/"),
+			APIKey:  cfg.APIKey,
+			Model:   cfg.Model,
+			Dim:     dim,
+			Client:  &http.Client{Timeout: 30 * time.Second},
+		}, nil
+	default:
+		return nil, fmt.Errorf("embedding: unknown provider %q", provider)
+	}
+}
+
+// Embedder is the port.
+type Embedder interface {
+	Embed(ctx context.Context, texts []string) ([][]float32, error)
+}
+
+// Fake produces stable vectors from SHA-256 so tests and €0 local runs work.
+type Fake struct {
+	Dim int
+}
+
+func (f *Fake) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, 0, len(texts))
+	for _, text := range texts {
+		out = append(out, fakeVector(text, f.Dim))
+	}
+	return out, nil
+}
+
+func fakeVector(text string, dim int) []float32 {
+	if dim <= 0 {
+		dim = 1536
+	}
+	seed := sha256Sum(text)
+	v := make([]float32, dim)
+	var norm float64
+	for i := range v {
+		x := math.Sin((float64(seed[i%32])+1)*0.017 + float64(i)*0.731)
+		v[i] = float32(x)
+		norm += x * x
+	}
+	if norm == 0 {
+		v[0] = 1
+		return v
+	}
+	scale := float32(1 / math.Sqrt(norm))
+	for i := range v {
+		v[i] *= scale
+	}
+	return v
+}
+
+// OpenAI calls an OpenAI-compatible /embeddings endpoint.
+type OpenAI struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+	Dim     int
+	Client  *http.Client
+}
+
+func (o *OpenAI) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	body, err := json.Marshal(map[string]any{"model": o.Model, "input": texts})
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+			}
+		}
+		vectors, err := o.once(ctx, body)
+		if err == nil {
+			return vectors, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/embeddings", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if o.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+o.APIKey)
+	}
+	resp, err := o.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("embedding provider status %d: %s", resp.StatusCode, string(payload))
+	}
+	var parsed struct {
+		Data []struct {
+			Embedding []float32 `json:"embedding"`
+			Index     int       `json:"index"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Data) == 0 {
+		return nil, fmt.Errorf("embedding provider returned no vectors")
+	}
+	out := make([][]float32, len(parsed.Data))
+	for _, item := range parsed.Data {
+		if len(item.Embedding) != o.Dim {
+			return nil, fmt.Errorf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
+		}
+		out[item.Index] = item.Embedding
+	}
+	return out, nil
+}

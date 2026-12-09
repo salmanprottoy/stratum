@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stratum.dev/contracts/events/document_indexed.v1.json",
+  "title": "document.indexed.v1",
+  "type": "object",
+  "description": "Reserved for v0.2.0. The v0.1.0 worker persists INDEXED state in PostgreSQL but does not publish this event.",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "tenant_id",
+    "correlation_id",
+    "occurred_at",
+    "payload"
+  ],
+  "properties": {
+    "event_id": { "type": "string", "format": "uuid" },
+    "event_type": { "const": "document.indexed.v1" },
+    "schema_version": { "const": "1.0" },
+    "tenant_id": { "type": "string", "format": "uuid" },
+    "correlation_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "traceparent": { "type": "string", "maxLength": 128 },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["document_id", "chunk_count"],
+      "properties": {
+        "document_id": { "type": "string", "format": "uuid" },
+        "chunk_count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

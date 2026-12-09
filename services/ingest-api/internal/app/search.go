@@ -1,0 +1,156 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
+)
+
+// SearchMode selects which retrieval arms run.
+type SearchMode string
+
+const (
+	ModeHybrid SearchMode = "hybrid"
+	ModeVector SearchMode = "vector"
+	ModeText   SearchMode = "text"
+)
+
+const (
+	defaultLimit = 10
+	maxLimit     = 50
+	rrfK         = 60.0
+)
+
+// SearchRequest is one POST /v1/search body.
+type SearchRequest struct {
+	Query string
+	Limit int
+	Mode  SearchMode
+}
+
+// Search implements hybrid retrieval with Reciprocal Rank Fusion.
+type Search struct {
+	Repo     Repository
+	Embedder Embedder
+}
+
+// Query validates the request, retrieves both arms and fuses them.
+func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchRequest) ([]domain.SearchHit, error) {
+	req.Query = strings.TrimSpace(req.Query)
+	if req.Query == "" {
+		return nil, fmt.Errorf("%w: query is required", domain.ErrInvalid)
+	}
+	if len(req.Query) > 2000 {
+		return nil, fmt.Errorf("%w: query is longer than 2000 characters", domain.ErrInvalid)
+	}
+	if req.Limit == 0 {
+		req.Limit = defaultLimit
+	}
+	if req.Limit < 1 || req.Limit > maxLimit {
+		return nil, fmt.Errorf("%w: limit must be between 1 and %d", domain.ErrInvalid, maxLimit)
+	}
+	switch req.Mode {
+	case "":
+		req.Mode = ModeHybrid
+	case ModeHybrid, ModeVector, ModeText:
+	default:
+		return nil, fmt.Errorf("%w: mode must be hybrid, vector or text", domain.ErrInvalid)
+	}
+
+	candidate := req.Limit * 4
+	if candidate < 20 {
+		candidate = 20
+	}
+	if candidate > 200 {
+		candidate = 200
+	}
+
+	var vectorHits, textHits []domain.SearchHit
+	var err error
+
+	if req.Mode != ModeText {
+		vectors, embedErr := s.Embedder.Embed(ctx, []string{req.Query})
+		if embedErr != nil {
+			return nil, fmt.Errorf("embed query: %w", embedErr)
+		}
+		if len(vectors) != 1 {
+			return nil, fmt.Errorf("embed query: provider returned %d vectors", len(vectors))
+		}
+		vectorHits, err = s.Repo.SearchVector(ctx, tenantID, vectors[0], candidate)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.Mode != ModeVector {
+		textHits, err = s.Repo.SearchText(ctx, tenantID, req.Query, candidate)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return Fuse(vectorHits, textHits, req.Limit), nil
+}
+
+// Fuse merges ranked lists with Reciprocal Rank Fusion: each arm contributes
+// 1/(k+rank). The tenant filter is applied by the repository before fusion.
+func Fuse(vector, text []domain.SearchHit, limit int) []domain.SearchHit {
+	type entry struct {
+		hit  domain.SearchHit
+		vec  int
+		text int
+	}
+	entries := make(map[int64]*entry)
+
+	for i, hit := range vector {
+		rank := i + 1
+		e, ok := entries[hit.ChunkID]
+		if !ok {
+			e = &entry{hit: hit, vec: rank}
+			entries[hit.ChunkID] = e
+		}
+		e.vec = rank
+	}
+	for i, hit := range text {
+		rank := i + 1
+		e, ok := entries[hit.ChunkID]
+		if !ok {
+			e = &entry{hit: hit, text: rank}
+			entries[hit.ChunkID] = e
+		}
+		e.text = rank
+	}
+
+	out := make([]domain.SearchHit, 0, len(entries))
+	for _, e := range entries {
+		score := 0.0
+		hit := e.hit
+		if e.vec > 0 {
+			score += 1.0 / (rrfK + float64(e.vec))
+			r := e.vec
+			hit.VectorRank = &r
+		}
+		if e.text > 0 {
+			score += 1.0 / (rrfK + float64(e.text))
+			r := e.text
+			hit.TextRank = &r
+		}
+		hit.Score = score
+		out = append(out, hit)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ChunkID < out[j].ChunkID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}

@@ -1,0 +1,308 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/stratum-project/stratum/services/ingest-api/internal/app"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/embed"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/httpapi"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/storage"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/telemetry"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/testutil"
+)
+
+type harness struct {
+	server  *httptest.Server
+	repo    *testutil.FakeRepo
+	blobs   *storage.MemoryBlobStore
+	tenantA uuid.UUID
+	tenantB uuid.UUID
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	repo := testutil.NewFakeRepo()
+	blobs := storage.NewMemoryBlobStore("documents")
+	tenantA := uuid.New()
+	tenantB := uuid.New()
+	repo.Keys["key-a"] = tenantA
+	repo.Keys["key-b"] = tenantB
+
+	server := &httpapi.Server{
+		Docs: &app.Documents{
+			Repo:           repo,
+			Blobs:          blobs,
+			MaxUploadBytes: 1 << 20,
+		},
+		Search:         &app.Search{Repo: repo, Embedder: &embed.Fake{Dim: 1536}},
+		Auth:           repo,
+		Metrics:        telemetry.NewMetrics(),
+		MaxUploadBytes: 1 << 20,
+	}
+	ts := httptest.NewServer(server.Routes())
+	t.Cleanup(ts.Close)
+	return &harness{server: ts, repo: repo, blobs: blobs, tenantA: tenantA, tenantB: tenantB}
+}
+
+func multipartBody(t *testing.T, filename, contentType string, data []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+	header.Set("Content-Type", contentType)
+	part, err := writer.CreatePart(header)
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	return &buf, writer.FormDataContentType()
+}
+
+func (h *harness) upload(t *testing.T, apiKey, idempotencyKey, filename string, data []byte) *http.Response {
+	t.Helper()
+	body, contentType := multipartBody(t, filename, "application/pdf", data)
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+"/v1/documents", body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-API-Key", apiKey)
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	return resp
+}
+
+func decode[T any](t *testing.T, resp *http.Response) T {
+	t.Helper()
+	defer resp.Body.Close()
+	var out T
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return out
+}
+
+func TestUploadRequiresAnAPIKey(t *testing.T) {
+	h := newHarness(t)
+	resp := h.upload(t, "", "idem-1", "a.pdf", []byte("%PDF-1.4"))
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestUploadRequiresIdempotencyKey(t *testing.T) {
+	h := newHarness(t)
+	resp := h.upload(t, "key-a", "", "a.pdf", []byte("%PDF-1.4"))
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestUploadThenReadDocument(t *testing.T) {
+	h := newHarness(t)
+	resp := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.StatusCode)
+	}
+	created := decode[struct {
+		DocumentID uuid.UUID     `json:"document_id"`
+		Status     domain.Status `json:"status"`
+		Replayed   bool          `json:"replayed"`
+	}](t, resp)
+	if created.DocumentID == uuid.Nil || created.Status != domain.StatusPending || created.Replayed {
+		t.Fatalf("unexpected response %+v", created)
+	}
+	if h.blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1", h.blobs.ObjectCount())
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/v1/documents/"+created.DocumentID.String(), nil)
+	req.Header.Set("X-API-Key", "key-a")
+	got, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.StatusCode != http.StatusOK {
+		t.Fatalf("get status = %d, want 200", got.StatusCode)
+	}
+	doc := decode[map[string]any](t, got)
+	if doc["status"] != "PENDING" {
+		t.Fatalf("status = %v", doc["status"])
+	}
+	if _, ok := doc["extracted_meta"].(map[string]any); !ok {
+		t.Fatalf("extracted_meta must be a JSON object, got %T", doc["extracted_meta"])
+	}
+}
+
+func TestUploadReplayReturns200WithoutDuplicateRows(t *testing.T) {
+	h := newHarness(t)
+	first := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	if first.StatusCode != http.StatusAccepted {
+		t.Fatalf("first status = %d", first.StatusCode)
+	}
+	first.Body.Close()
+
+	second := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("replay status = %d, want 200", second.StatusCode)
+	}
+	body := decode[map[string]any](t, second)
+	if replayed, _ := body["replayed"].(bool); !replayed {
+		t.Fatalf("replayed = %v", body["replayed"])
+	}
+	if len(h.repo.Outbox) != 1 {
+		t.Fatalf("outbox rows = %d, want 1", len(h.repo.Outbox))
+	}
+	if h.blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1", h.blobs.ObjectCount())
+	}
+}
+
+func TestUploadRejectsKeyReuseWithDifferentBytes(t *testing.T) {
+	h := newHarness(t)
+	first := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 one"))
+	first.Body.Close()
+
+	second := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 two"))
+	defer second.Body.Close()
+	if second.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", second.StatusCode)
+	}
+}
+
+func TestUploadRejectsUnsupportedMediaType(t *testing.T) {
+	h := newHarness(t)
+	body, contentType := multipartBody(t, "payload.exe", "application/octet-stream", []byte("MZ\x90\x00binary"))
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/documents", body)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-API-Key", "key-a")
+	req.Header.Set("Idempotency-Key", "idem-1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415", resp.StatusCode)
+	}
+}
+
+func TestGetDocumentIsTenantScoped(t *testing.T) {
+	h := newHarness(t)
+	resp := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	created := decode[struct {
+		DocumentID uuid.UUID `json:"document_id"`
+	}](t, resp)
+
+	req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/v1/documents/"+created.DocumentID.String(), nil)
+	req.Header.Set("X-API-Key", "key-b")
+	got, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer got.Body.Close()
+	if got.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 for another tenant", got.StatusCode)
+	}
+}
+
+func TestSearchReturnsFusedResults(t *testing.T) {
+	h := newHarness(t)
+	h.repo.VectorHits = []domain.SearchHit{{ChunkID: 1, DocumentID: uuid.New(), Content: "vector"}}
+	h.repo.TextHits = []domain.SearchHit{{ChunkID: 1, DocumentID: uuid.New(), Content: "vector"}}
+
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/search",
+		strings.NewReader(`{"query":"invoice","limit":5}`))
+	req.Header.Set("X-API-Key", "key-a")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body := decode[struct {
+		Results []struct {
+			ChunkID int64   `json:"chunk_id"`
+			Score   float64 `json:"score"`
+		} `json:"results"`
+	}](t, resp)
+	if len(body.Results) != 1 || body.Results[0].ChunkID != 1 || body.Results[0].Score <= 0 {
+		t.Fatalf("unexpected results %+v", body.Results)
+	}
+}
+
+func TestSearchRejectsEmptyQuery(t *testing.T) {
+	h := newHarness(t)
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/search", strings.NewReader(`{"query":""}`))
+	req.Header.Set("X-API-Key", "key-a")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestReadyzReportsDatabaseFailure(t *testing.T) {
+	h := newHarness(t)
+	resp, err := http.Get(h.server.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("readyz: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	h.repo.PingErr = fmt.Errorf("database down")
+	resp, err = http.Get(h.server.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("readyz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+}
+
+func TestCorrelationIDIsEchoed(t *testing.T) {
+	h := newHarness(t)
+	req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/healthz", nil)
+	req.Header.Set("X-Correlation-ID", "corr-123")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("X-Correlation-ID"); got != "corr-123" {
+		t.Fatalf("correlation header = %q", got)
+	}
+}

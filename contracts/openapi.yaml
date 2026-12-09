@@ -1,0 +1,260 @@
+openapi: 3.1.0
+info:
+  title: Stratum API
+  version: 0.1.0
+  description: |
+    Multi-tenant document ingestion and hybrid search.
+    Every tenant-scoped request needs an API key. Every upload needs an
+    Idempotency-Key. Search fuses full-text and vector results with
+    Reciprocal Rank Fusion (ADR-007).
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+servers:
+  - url: http://localhost:8080
+    description: Local docker compose stack.
+paths:
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Liveness probe.
+      responses:
+        '200':
+          description: Process is alive.
+  /readyz:
+    get:
+      operationId: readyz
+      summary: Readiness probe.
+      responses:
+        '200':
+          description: Database and dependencies are reachable.
+        '503':
+          description: A dependency is unavailable.
+  /v1/documents:
+    post:
+      operationId: uploadDocument
+      summary: Upload a document.
+      description: |
+        Streams the file to blob storage, then commits the document row and the
+        outbox event in one PostgreSQL transaction. Returns 202 for a new
+        document and 200 when the Idempotency-Key already exists with the same
+        content.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+        - name: X-Correlation-ID
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '202':
+          description: Document accepted and queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadAccepted'
+        '200':
+          description: Idempotent replay of an earlier upload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadAccepted'
+        '400':
+          description: Missing Idempotency-Key or malformed multipart body.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid API key.
+        '413':
+          description: Upload exceeds the configured limit.
+        '415':
+          description: Content type is not PDF, plain text or Markdown.
+        '422':
+          description: The Idempotency-Key was reused with different content.
+        '500':
+          description: Internal error.
+  /v1/documents/{id}:
+    get:
+      operationId: getDocument
+      summary: Read document state for the calling tenant.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Document state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '404':
+          description: No document with that ID exists for this tenant.
+        '401':
+          description: Missing or invalid API key.
+  /v1/search:
+    post:
+      operationId: search
+      summary: Hybrid search over the tenant's chunks.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchRequest'
+      responses:
+        '200':
+          description: Fused results, highest score first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          description: Invalid query, limit or mode.
+        '401':
+          description: Missing or invalid API key.
+        '502':
+          description: The embedding provider or database failed.
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  schemas:
+    UploadAccepted:
+      type: object
+      required: [document_id, status, replayed]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, INDEXED, FAILED]
+        replayed:
+          type: boolean
+    Document:
+      type: object
+      required: [document_id, filename, content_type, byte_size, status, extracted_meta, created_at, updated_at]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        content_type:
+          type: string
+        byte_size:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, INDEXED, FAILED]
+        error_code:
+          type: string
+        extracted_meta:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SearchRequest:
+      type: object
+      required: [query]
+      additionalProperties: false
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 10
+        mode:
+          type: string
+          enum: [hybrid, vector, text]
+          default: hybrid
+    SearchResult:
+      type: object
+      required: [chunk_id, document_id, content, score, ranks]
+      properties:
+        chunk_id:
+          type: integer
+          format: int64
+        document_id:
+          type: string
+          format: uuid
+        content:
+          type: string
+        score:
+          type: number
+        ranks:
+          type: object
+          required: [vector, text]
+          properties:
+            vector:
+              type: [integer, 'null']
+            text:
+              type: [integer, 'null']
+    SearchResponse:
+      type: object
+      required: [query, mode, results]
+      properties:
+        query:
+          type: string
+        mode:
+          type: string
+          enum: [hybrid, vector, text]
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchResult'
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string
