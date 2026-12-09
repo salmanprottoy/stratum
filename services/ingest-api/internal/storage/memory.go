@@ -44,14 +44,7 @@ func (m *MemoryBlobStore) Delete(_ context.Context, key string) error {
 }
 
 func (m *MemoryBlobStore) DeleteURI(ctx context.Context, uri string) error {
-	container, key, err := parseBlobURI(uri)
-	if err != nil {
-		return err
-	}
-	if container != m.container {
-		return fmt.Errorf("blob URI container %q does not match %q", container, m.container)
-	}
-	return m.Delete(ctx, key)
+	return deleteURI(ctx, uri, m.container, m.Delete)
 }
 
 func (m *MemoryBlobStore) ObjectCount() int {
