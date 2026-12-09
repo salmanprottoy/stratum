@@ -5,11 +5,14 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
@@ -24,6 +27,27 @@ func testDSN(t *testing.T) string {
 		t.Skip("TEST_DATABASE_URL is not set; start docker compose to run integration tests")
 	}
 	return dsn
+}
+
+// resetPgBouncer closes PgBouncer's server connections so plans cached
+// before a type-changing migration cannot break the next query. The store
+// test calls this itself, so every entry point (make, CI, direct go test) is
+// covered, not only the Makefile target.
+func resetPgBouncer(ctx context.Context, dsn string) error {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return err
+	}
+	u.Path = "/pgbouncer"
+	conn, err := pgx.Connect(ctx, u.String())
+	if err != nil {
+		return fmt.Errorf("connect pgbouncer admin: %w", err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, "RECONNECT"); err != nil {
+		return fmt.Errorf("pgbouncer RECONNECT: %w", err)
+	}
+	return nil
 }
 
 func setup(t *testing.T) (context.Context, *Store, uuid.UUID, *pgxpool.Pool) {
@@ -254,6 +278,9 @@ func TestSearchThroughPgBouncer(t *testing.T) {
 		t.Fatalf("insert chunk: %v", err)
 	}
 
+	if err := resetPgBouncer(ctx, dsn); err != nil {
+		t.Fatalf("reset pgbouncer: %v", err)
+	}
 	pooled, err := New(ctx, dsn)
 	if err != nil {
 		t.Fatalf("store through pgbouncer: %v", err)
