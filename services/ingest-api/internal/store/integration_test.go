@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,14 +39,18 @@ func resetPgBouncer(ctx context.Context, dsn string) error {
 	if err != nil {
 		return err
 	}
+	db := strings.TrimPrefix(u.Path, "/")
+	if db == "" {
+		return fmt.Errorf("pgbouncer dsn has no database")
+	}
 	u.Path = "/pgbouncer"
 	conn, err := pgx.Connect(ctx, u.String())
 	if err != nil {
 		return fmt.Errorf("connect pgbouncer admin: %w", err)
 	}
 	defer conn.Close(ctx)
-	if _, err := conn.Exec(ctx, "RECONNECT"); err != nil {
-		return fmt.Errorf("pgbouncer RECONNECT: %w", err)
+	if _, err := conn.Exec(ctx, "RECONNECT "+db); err != nil {
+		return fmt.Errorf("pgbouncer RECONNECT %s: %w", db, err)
 	}
 	return nil
 }
