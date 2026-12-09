@@ -48,6 +48,29 @@ services:
       postgres:
         condition: service_healthy
 
+  # Separate transaction pool for the integration database. The live pool
+  # stays on `stratum`; the migrate down/up test must not touch it.
+  pgbouncer-test:
+    profiles: ["test"]
+    image: edoburu/pgbouncer:v1.26.1-p0
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: stratum
+      DB_PASSWORD: stratum
+      DB_NAME: stratum_test
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      ADMIN_USERS: stratum
+      MAX_CLIENT_CONN: "100"
+      DEFAULT_POOL_SIZE: "10"
+      MAX_PREPARED_STATEMENTS: "200"
+    ports:
+      - "6433:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   redpanda:
     image: redpandadata/redpanda:v24.3.18
     command:
@@ -208,7 +231,7 @@ services:
       context: ..
       dockerfile: services/ai-worker/Dockerfile.e2e
     environment:
-      TEST_DATABASE_URL: postgres://stratum:stratum@postgres:5432/stratum?sslmode=disable
+      TEST_DATABASE_URL: postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
       TEST_KAFKA_BROKERS: redpanda:9092
     depends_on:
       migrate:

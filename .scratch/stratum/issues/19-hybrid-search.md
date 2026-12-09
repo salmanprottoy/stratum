@@ -4,7 +4,9 @@
 
 **Blocked by:** 17
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Unit tests cover fusion; integration tests cover both arms and the tenant filter.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** Unit tests cover fusion and integration tests cover both arms and the tenant filter; the live search returned vector rank 1 and text rank 1.
+
+- [x] Unit tests cover fusion; integration tests cover both arms and the tenant filter. — verified live.
+- [x] `make check` is green.

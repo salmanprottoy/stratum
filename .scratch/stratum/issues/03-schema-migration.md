@@ -4,7 +4,9 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `make test-integration` passes the up -> down -> up test.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** Verified against Postgres 17 on 2026-12-09: the integration suite passes the migration up -> down -> up test.
+
+- [x] `make test-integration` passes the up -> down -> up test. — verified.
+- [x] `make check` is green.

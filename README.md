@@ -6,11 +6,14 @@ A Python worker extracts text, runs structured extraction, embeds the chunks,
 and writes them to PostgreSQL with pgvector. Everything runs locally on
 Redpanda, Azurite and pgvector for €0.
 
-**Status:** v0.1.0 implementation. The core pipeline, hybrid search, local
-stack, Helm chart and Azure Terraform are in the repository. Unit suites and
-the PostgreSQL/PgBouncer integration suites pass. The full compose stack,
-kind/KEDA and the k6 run were not exercised in this environment. Live AKS
-deployment is not part of the default workflow.
+**Status:** MVP acceptance is complete on the local stack. `make check`,
+`make test-integration`, `make test-e2e` and `make smoke` pass. The GitHub
+`smoke` job is pending the final push. The 50-client k6 spike passed and is
+recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
+The kind/KEDA run, Terraform apply, a live Service Bus run and AKS deployment
+are parked after the MVP.
+
+The MVP scope and acceptance criteria are in [`docs/mvp.md`](docs/mvp.md).
 
 ## Quickstart
 

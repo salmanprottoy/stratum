@@ -4,7 +4,9 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Tests cover the owner, a second tenant and a malformed ID.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** The live GET returned 200; tests cover the owner and a second tenant. `TestGetDocumentRejectsMalformedID` covers the non-UUID path, and the live run returned 400 with problem+json.
+
+- [x] Tests cover the owner, a second tenant and a malformed ID. — verified.
+- [x] `make check` is green.

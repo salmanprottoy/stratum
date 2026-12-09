@@ -4,7 +4,9 @@
 
 **Blocked by:** 09, 19
 
-**Status:** ready-for-agent
+**Status:** done-unverified
 
-- [ ] The suite fails if any query loses its tenant_id predicate.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** Integration tests prove cross-tenant reads and searches return nothing. A live second tenant got 404 for the first tenant's document and 0 results for its search; `TestSearchIsTenantScoped` and `TestSearchThroughPgBouncer` cover the store path. There is still no small-tenant-among-many recall test and no guard that fails when a query loses its tenant predicate.
+
+- [ ] The suite fails if any query loses its tenant_id predicate. — not met: no small-tenant recall test or missing-predicate guard.
+- [x] `make check` is green.

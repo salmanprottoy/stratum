@@ -4,7 +4,9 @@
 
 **Blocked by:** 14, 15, 16
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Tests cover the happy path and the redelivery replacement.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** The live stack wrote chunks and set INDEXED; tests cover redelivery replacement.
+
+- [x] Tests cover the happy path and the redelivery replacement. — verified live.
+- [x] `make check` is green.

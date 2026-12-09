@@ -4,9 +4,33 @@ import io
 
 import pytest
 from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from stratum_worker.errors import PermanentError
 from stratum_worker.extract import TextExtractor
+
+
+def make_text_pdf(text: str) -> bytes:
+    """Write a one-page PDF with a visible text line."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    font_ref = writer._add_object(font)
+    content = DecodedStreamObject()
+    content.set_data(f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode())
+    page[NameObject("/Contents")] = writer._add_object(content)
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+    )
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
 
 
 def test_extracts_plain_text() -> None:
@@ -46,6 +70,15 @@ def test_malformed_pdf_is_a_permanent_error() -> None:
     with pytest.raises(PermanentError) as err:
         TextExtractor().extract(b"%PDF-1.4 not really", "application/pdf", "a.pdf")
     assert err.value.code in {"pdf_parse_failed", "empty_document"}
+
+
+def test_extracts_text_from_a_valid_pdf() -> None:
+    text = TextExtractor().extract(
+        make_text_pdf("Invoice total forty two"),
+        "application/pdf",
+        "invoice.pdf",
+    )
+    assert "Invoice total forty two" in text
 
 
 def test_pdf_without_text_is_empty() -> None:

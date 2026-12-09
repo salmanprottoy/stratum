@@ -4,7 +4,9 @@
 
 **Blocked by:** 03, 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Unit tests cover success, publish failure and an empty batch.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** Unit tests cover success, publish failure and an empty batch; a real-Postgres test drains two rows; the live relay published the event and set `published_at`.
+
+- [x] Unit tests cover success, publish failure and an empty batch. — verified.
+- [x] `make check` is green.

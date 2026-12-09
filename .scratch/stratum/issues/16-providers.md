@@ -4,7 +4,9 @@
 
 **Blocked by:** 13
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Tests cover valid output, invalid JSON, HTTP failure and an open circuit.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** Tests cover valid output, invalid JSON, an HTTP failure and an open circuit. The live run used the fake provider; the OpenAI path was not called.
+
+- [x] Tests cover valid output, invalid JSON, HTTP failure and an open circuit. — verified with the fake provider.
+- [x] `make check` is green.

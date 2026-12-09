@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -34,6 +35,19 @@ func (s *Server) Routes() http.Handler {
 	router := chi.NewRouter()
 	router.Use(s.recoverer, s.correlation, s.tracing, s.logging)
 
+	// Unmatched paths and methods must use the same problem+json shape as the
+	// handlers. chi's defaults write plain text, which breaks API clients.
+	router.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		writeProblem(w, http.StatusNotFound, "not_found", "Not found", "No route matches this path.")
+	})
+	router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		if allow := allowedMethods(router, r); allow != "" {
+			w.Header().Set("Allow", allow)
+		}
+		writeProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed",
+			"This method is not supported for this path.")
+	})
+
 	router.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -52,4 +66,21 @@ func (s *Server) Routes() http.Handler {
 		r.Post("/search", s.search)
 	})
 	return router
+}
+
+// allowedMethods lists the methods that the router accepts for the request
+// path. RFC 9110 requires the Allow header on a 405 response.
+func allowedMethods(mux *chi.Mux, r *http.Request) string {
+	rctx := chi.RouteContext(r.Context())
+	candidates := []string{
+		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions,
+	}
+	allowed := make([]string, 0, len(candidates))
+	for _, method := range candidates {
+		if mux.Match(rctx, method, r.URL.Path) {
+			allowed = append(allowed, method)
+		}
+	}
+	return strings.Join(allowed, ", ")
 }

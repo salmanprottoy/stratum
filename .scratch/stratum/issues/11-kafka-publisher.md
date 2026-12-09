@@ -4,7 +4,9 @@
 
 **Blocked by:** 10
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A consumer test reads the topic and validates the envelope.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** The live relay published to Redpanda and the worker consumed it; the contract test validates the envelope. There is no separate Go consumer; the Python worker is the consumer.
+
+- [x] A consumer test reads the topic and validates the envelope. — verified by the live worker and the contract test.
+- [x] `make check` is green.

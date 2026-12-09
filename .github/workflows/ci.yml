@@ -72,23 +72,32 @@ jobs:
         run: docker compose -f infra/docker-compose.yml up -d --build
       - name: Wait for the seed and the API
         run: |
+          # A one-shot service is hidden by `docker compose ps` after it exits.
+          # Use -a so the seed's exit code can be checked.
           for _ in $(seq 1 60); do
-            seed=$(docker compose -f infra/docker-compose.yml ps -q seed)
-            status=$(docker inspect -f '{{.State.Status}}' "$seed" 2>/dev/null || echo missing)
+            seed=$(docker compose -f infra/docker-compose.yml ps -aq seed | head -n1)
+            [ -n "$seed" ] || { sleep 2; continue; }
+            status=$(docker inspect -f '{{.State.Status}}' "$seed")
             [ "$status" = "exited" ] && break
             sleep 2
           done
-          docker inspect -f '{{.State.ExitCode}}' "$(docker compose -f infra/docker-compose.yml ps -q seed)" | grep -qx 0
+          seed=$(docker compose -f infra/docker-compose.yml ps -aq seed | head -n1)
+          [ -n "$seed" ] || { echo "seed container was not created"; docker compose -f infra/docker-compose.yml logs migrate seed; exit 1; }
+          status=$(docker inspect -f '{{.State.Status}}' "$seed")
+          [ "$status" = "exited" ] || { echo "seed is still $status after 120s"; docker compose -f infra/docker-compose.yml logs migrate seed; exit 1; }
+          code=$(docker inspect -f '{{.State.ExitCode}}' "$seed")
+          [ "$code" = "0" ] || { echo "seed exited with code $code"; docker compose -f infra/docker-compose.yml logs seed; exit 1; }
           for _ in $(seq 1 60); do
             curl -fsS http://localhost:8080/readyz && exit 0
             sleep 2
           done
+          echo "API did not become ready"
           exit 1
       - name: End-to-end smoke
         run: bash scripts/smoke.sh
       - name: Logs on failure
         if: failure()
-        run: docker compose -f infra/docker-compose.yml logs api relay worker otel-collector
+        run: docker compose -f infra/docker-compose.yml logs api relay worker otel-collector seed migrate
       - name: Stop
         if: always()
         run: docker compose -f infra/docker-compose.yml down -v

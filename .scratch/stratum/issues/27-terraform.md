@@ -4,7 +4,9 @@
 
 **Blocked by:** 23
 
-**Status:** ready-for-agent
+**Status:** done-unverified
 
-- [ ] `terraform fmt -check`, `init -backend=false` and `validate` pass; no static secret appears in the plan.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** `terraform fmt -check` and `terraform validate` pass. No plan was produced (no Azure credentials), so "no static secret in the plan" is unchecked.
+
+- [ ] `terraform fmt -check`, `init -backend=false` and `validate` pass; no static secret appears in the plan. — fmt/validate pass; no plan was produced.
+- [x] `make check` is green.

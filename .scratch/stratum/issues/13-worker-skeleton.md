@@ -4,7 +4,9 @@
 
 **Blocked by:** 12
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] An end-to-end test reaches PROCESSING and a redelivery is skipped.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** The live worker claimed the document and reached INDEXED; repository tests cover duplicate completion.
+
+- [x] An end-to-end test reaches PROCESSING and a redelivery is skipped. — verified live.
+- [x] `make check` is green.

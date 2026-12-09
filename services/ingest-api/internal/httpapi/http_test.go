@@ -94,6 +94,22 @@ func (h *harness) upload(t *testing.T, apiKey, idempotencyKey, filename string, 
 	return resp
 }
 
+func (h *harness) remove(t *testing.T, apiKey, id string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete, h.server.URL+"/v1/documents/"+id, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if apiKey != "" {
+		req.Header.Set("X-API-Key", apiKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	return resp
+}
+
 func decode[T any](t *testing.T, resp *http.Response) T {
 	t.Helper()
 	defer resp.Body.Close()
@@ -111,6 +127,12 @@ func TestUploadRequiresAnAPIKey(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", resp.StatusCode)
 	}
+}
+
+func TestUnknownAPIKeyReturns401(t *testing.T) {
+	h := newHarness(t)
+	resp := h.upload(t, "not-a-key", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	assertProblem(t, resp, http.StatusUnauthorized, "unauthorized")
 }
 
 func TestUploadRequiresIdempotencyKey(t *testing.T) {
@@ -230,6 +252,21 @@ func TestGetDocumentIsTenantScoped(t *testing.T) {
 	}
 }
 
+
+
+
+
+func TestGetDocumentRejectsMalformedID(t *testing.T) {
+	h := newHarness(t)
+	req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/v1/documents/not-a-uuid", nil)
+	req.Header.Set("X-API-Key", "key-a")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	assertProblem(t, resp, http.StatusBadRequest, "invalid_id")
+}
+
 func TestSearchReturnsFusedResults(t *testing.T) {
 	h := newHarness(t)
 	h.repo.VectorHits = []domain.SearchHit{{ChunkID: 1, DocumentID: uuid.New(), Content: "vector"}}
@@ -304,5 +341,78 @@ func TestCorrelationIDIsEchoed(t *testing.T) {
 	defer resp.Body.Close()
 	if got := resp.Header.Get("X-Correlation-ID"); got != "corr-123" {
 		t.Fatalf("correlation header = %q", got)
+	}
+}
+
+func TestHealthzReturnsOK(t *testing.T) {
+	h := newHarness(t)
+	resp, err := http.Get(h.server.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		resp.Body.Close()
+		t.Fatalf("content type = %q, want application/json", got)
+	}
+	body := decode[map[string]string](t, resp)
+	if body["status"] != "ok" {
+		t.Fatalf("status body = %q, want ok", body["status"])
+	}
+}
+
+func TestUnknownRouteReturnsProblemJSON(t *testing.T) {
+	h := newHarness(t)
+	resp, err := http.Get(h.server.URL + "/does-not-exist")
+	if err != nil {
+		t.Fatalf("unknown route: %v", err)
+	}
+	assertProblem(t, resp, http.StatusNotFound, "not_found")
+}
+
+func TestMethodNotAllowedReturnsProblemJSON(t *testing.T) {
+	h := newHarness(t)
+	req, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/healthz", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("wrong method: %v", err)
+	}
+	if got := resp.Header.Get("Allow"); got != "GET" {
+		resp.Body.Close()
+		t.Fatalf("Allow = %q, want GET", got)
+	}
+	assertProblem(t, resp, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func assertProblem(t *testing.T, resp *http.Response, wantStatus int, wantCode string) {
+	t.Helper()
+	defer resp.Body.Close()
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, wantStatus)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/problem+json" {
+		t.Fatalf("content type = %q, want application/problem+json", got)
+	}
+	var body struct {
+		Type   string `json:"type"`
+		Title  string `json:"title"`
+		Status int    `json:"status"`
+		Detail string `json:"detail"`
+		Code   string `json:"code"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode problem: %v", err)
+	}
+	if body.Status != wantStatus {
+		t.Fatalf("problem status = %d, want %d", body.Status, wantStatus)
+	}
+	if body.Type == "" || body.Title == "" || body.Code == "" {
+		t.Fatalf("problem is missing fields: %+v", body)
+	}
+	if body.Code != wantCode {
+		t.Fatalf("problem code = %q, want %q", body.Code, wantCode)
 	}
 }

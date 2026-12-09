@@ -7,13 +7,14 @@ API_URL="${API_URL:-http://localhost:8080}"
 JAEGER_URL="${JAEGER_URL:-http://localhost:16686}"
 API_KEY="${API_KEY:-dev-key-stratum}"
 IDEMPOTENCY_KEY="smoke-$(date +%s)-$$"
+REFERENCE="ref$(date +%s)$$"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-cat >"$WORK/doc.txt" <<'TEXT'
+cat >"$WORK/doc.txt" <<TEXT
 The invoice total for Acme Corp is forty two euros. The order shipped from
-Berlin on Monday. Reference code BLUE-42.
+Berlin on Monday. Reference code $REFERENCE.
 TEXT
 
 json() { python3 -c "import sys,json; print(json.load(sys.stdin)$1)"; }
@@ -27,7 +28,7 @@ CODE="$(printf '%s' "$UPLOAD" | tail -n1)"
 BODY="$(printf '%s' "$UPLOAD" | sed '$d')"
 [ "$CODE" = "202" ] || { echo "upload returned $CODE: $BODY"; exit 1; }
 DOCUMENT_ID="$(printf '%s' "$BODY" | json '["document_id"]')"
-echo "   document_id=$DOCUMENT_ID"
+echo "   document_id=$DOCUMENT_ID reference=$REFERENCE"
 
 echo "2. wait for INDEXED"
 STATUS=""
@@ -55,7 +56,7 @@ echo "   replayed=true"
 echo "4. hybrid search"
 FOUND="$(curl -fsS -X POST "$API_URL/v1/search" \
   -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
-  -d '{"query":"invoice total Acme Berlin","limit":5}' \
+  -d "{\"query\":\"Reference code $REFERENCE\",\"limit\":5}" \
   | DOC="$DOCUMENT_ID" python3 -c 'import os,sys,json; data=json.load(sys.stdin); print(any(r["document_id"]==os.environ["DOC"] for r in data["results"]))')"
 [ "$FOUND" = "True" ] || { echo "search did not return $DOCUMENT_ID"; exit 1; }
 echo "   result found"

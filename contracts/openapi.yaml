@@ -7,6 +7,8 @@ info:
     Every tenant-scoped request needs an API key. Every upload needs an
     Idempotency-Key. Search fuses full-text and vector results with
     Reciprocal Rank Fusion (ADR-007).
+    Unmatched paths return 404. Unsupported methods return 405 with an Allow
+    header. Both use application/problem+json with the Problem schema.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -21,6 +23,8 @@ paths:
       responses:
         '200':
           description: Process is alive.
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /readyz:
     get:
       operationId: readyz
@@ -30,6 +34,8 @@ paths:
           description: Database and dependencies are reachable.
         '503':
           description: A dependency is unavailable.
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/documents:
     post:
       operationId: uploadDocument
@@ -95,6 +101,8 @@ paths:
           description: The Idempotency-Key was reused with different content.
         '500':
           description: Internal error.
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/documents/{id}:
     get:
       operationId: getDocument
@@ -119,6 +127,8 @@ paths:
           description: No document with that ID exists for this tenant.
         '401':
           description: Missing or invalid API key.
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/search:
     post:
       operationId: search
@@ -144,7 +154,21 @@ paths:
           description: Missing or invalid API key.
         '502':
           description: The embedding provider or database failed.
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
 components:
+  responses:
+    MethodNotAllowed:
+      description: Method not allowed for this path.
+      headers:
+        Allow:
+          description: Methods accepted for this path.
+          schema:
+            type: string
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
   securitySchemes:
     ApiKeyAuth:
       type: apiKey

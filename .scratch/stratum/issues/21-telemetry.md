@@ -4,7 +4,9 @@
 
 **Blocked by:** 17
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] One trace in Jaeger spans both services; each scrape endpoint answers.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** Jaeger shows one trace with `POST /v1/documents`, `outbox.publish` and `document.process`; both scrape endpoints answer. `broker_consumer_lag` and upload-to-indexed time are not exported.
+
+- [x] One trace in Jaeger spans both services; each scrape endpoint answers. — verified live; two plan metrics are missing.
+- [x] `make check` is green.

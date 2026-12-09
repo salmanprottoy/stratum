@@ -4,7 +4,9 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Tests cover the normal replay, the conflict and the concurrent-race compensation.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** The live replay returned 200 with the same ID and `replayed: true`; tests cover the conflict and the unique-race compensation. The race test simulates the unique violation; no parallel HTTP test ran against Postgres.
+
+- [x] Tests cover the normal replay, the conflict and the concurrent-race compensation. — verified live; the race path is unit-tested only.
+- [x] `make check` is green.

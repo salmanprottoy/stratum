@@ -63,6 +63,27 @@ class FlakyBlobs:
         return self.data
 
 
+class AlwaysFailBlobs:
+    """Raises a retryable error on every fetch."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get(self, uri: str) -> bytes:
+        self.calls += 1
+        raise TransientError("blob_unavailable")
+
+
+class StaticBlobs:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.calls = 0
+
+    async def get(self, uri: str) -> bytes:
+        self.calls += 1
+        return self.data
+
+
 def encode(event: DocumentUploaded) -> bytes:
     return json.dumps(
         {
@@ -129,6 +150,48 @@ async def wait_for_indexed(connection, document_id: UUID, timeout: float = 45.0)
             raise AssertionError(f"document failed: {row['error_code']}")
         await asyncio.sleep(0.2)
     raise TimeoutError("document did not reach INDEXED")
+
+
+async def wait_for_failed(connection, document_id: UUID, timeout: float = 20.0) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        row = await connection.fetchrow(
+            "SELECT status, error_code FROM documents WHERE id = $1", document_id
+        )
+        if row is None:
+            raise AssertionError("document row disappeared")
+        if row["status"] == "FAILED":
+            assert row["error_code"] is not None
+            return row["error_code"]
+        if row["status"] == "INDEXED":
+            raise AssertionError("document indexed unexpectedly")
+        await asyncio.sleep(0.1)
+    raise TimeoutError("document did not reach FAILED")
+
+
+async def read_many(topic: str, count: int, timeout: float = 10.0):
+    brokers = [part.strip() for part in os.environ["TEST_KAFKA_BROKERS"].split(",") if part.strip()]
+    consumer = AIOKafkaConsumer(
+        topic,
+        bootstrap_servers=brokers,
+        group_id=f"e2e-read-{uuid4().hex}",
+        auto_offset_reset="earliest",
+        enable_auto_commit=False,
+    )
+    await consumer.start()
+    try:
+        messages = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while len(messages) < count:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"expected {count} messages on {topic}")
+            messages.append(await asyncio.wait_for(consumer.getone(), remaining))
+        return messages
+    finally:
+        await consumer.stop()
 
 
 async def test_transient_blob_failure_retries_to_indexed(topic: str) -> None:
@@ -224,6 +287,19 @@ async def test_transient_blob_failure_retries_to_indexed(topic: str) -> None:
         )
         assert chunk_count >= 1
         assert "invoice" in content.lower()
+
+        # The same event again must not duplicate the chunk set. The claim
+        # sees INDEXED and acknowledges without touching the chunks.
+        await producer.send_and_wait(
+            topic,
+            value=encode(event),
+            key=str(event.document_id).encode(),
+        )
+        await asyncio.sleep(1.0)
+        assert await db.fetchval(
+            "SELECT count(*) FROM document_chunks WHERE document_id = $1",
+            event.document_id,
+        ) == chunk_count
     finally:
         if consumer_task is not None:
             consumer_task.cancel()
@@ -231,6 +307,168 @@ async def test_transient_blob_failure_retries_to_indexed(topic: str) -> None:
                 await consumer_task
         if checker is not None:
             await checker.stop()
+        if producer is not None:
+            await producer.stop()
+        if broker is not None:
+            await broker.stop()
+        if repo is not None:
+            await repo.close()
+        if db is not None:
+            await db.close()
+        cleanup = await asyncpg.connect(dsn)
+        try:
+            await cleanup.execute("DELETE FROM tenants WHERE id = $1", event.tenant_id)
+        finally:
+            await cleanup.close()
+
+
+async def test_malformed_pdf_fails_without_retry_and_goes_to_dlq(topic: str) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    brokers = [part.strip() for part in os.environ["TEST_KAFKA_BROKERS"].split(",") if part.strip()]
+    data = b"%PDF-1.4 not really"
+    event = make_event(data, content_type="application/pdf", filename="bad.pdf")
+    await seed(dsn, event)
+
+    repo: Repository | None = None
+    broker: KafkaBroker | None = None
+    producer: AIOKafkaProducer | None = None
+    consumer_task: asyncio.Task[None] | None = None
+    db = None
+    try:
+        repo = await Repository.connect(dsn)
+        blobs = StaticBlobs(data)
+        pipeline = Pipeline(
+            repo=repo,
+            blobs=blobs,
+            extractor=TextExtractor(max_bytes=32 << 20),
+            embedder=FakeEmbedder(dim=1536),
+            metadata=FakeMetadataExtractor(),
+            chunk_size=1000,
+            chunk_overlap=100,
+            max_bytes=32 << 20,
+        )
+        worker = WorkerLoop(
+            pipeline=pipeline,
+            repo=repo,
+            max_attempts=3,
+            retry_base_seconds=0.1,
+        )
+        broker = KafkaBroker(brokers, topic, f"e2e-worker-{uuid4().hex}")
+        await broker.start()
+
+        async def consume() -> None:
+            async for delivery in broker.messages():
+                await worker.handle(delivery)
+
+        consumer_task = asyncio.create_task(consume())
+        producer = AIOKafkaProducer(bootstrap_servers=brokers, acks="all", compression_type="gzip")
+        await producer.start()
+        db = await asyncpg.connect(dsn)
+        await producer.send_and_wait(
+            topic,
+            value=encode(event),
+            key=str(event.document_id).encode(),
+        )
+
+        assert await wait_for_failed(db, event.document_id) == "pdf_parse_failed"
+        assert blobs.calls == 1
+
+        # A permanent error must not create a retry message.
+        with pytest.raises(asyncio.TimeoutError):
+            await read_many(f"{topic}.retry", 1, timeout=1.0)
+
+        dlq = await read_many(f"{topic}.dlq", 1)
+        headers = dict(dlq[0].headers)
+        assert headers["x-error-code"] == b"pdf_parse_failed"
+        assert headers["x-attempt"] == b"1"
+        assert parse_document_uploaded(dlq[0].value).document_id == event.document_id
+    finally:
+        if consumer_task is not None:
+            consumer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumer_task
+        if producer is not None:
+            await producer.stop()
+        if broker is not None:
+            await broker.stop()
+        if repo is not None:
+            await repo.close()
+        if db is not None:
+            await db.close()
+        cleanup = await asyncpg.connect(dsn)
+        try:
+            await cleanup.execute("DELETE FROM tenants WHERE id = $1", event.tenant_id)
+        finally:
+            await cleanup.close()
+
+
+async def test_transient_failure_exhausts_retries_and_goes_to_dlq(topic: str) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    brokers = [part.strip() for part in os.environ["TEST_KAFKA_BROKERS"].split(",") if part.strip()]
+    data = b"The invoice total for Acme is forty two euros."
+    event = make_event(data)
+    await seed(dsn, event)
+
+    repo: Repository | None = None
+    broker: KafkaBroker | None = None
+    producer: AIOKafkaProducer | None = None
+    consumer_task: asyncio.Task[None] | None = None
+    db = None
+    try:
+        repo = await Repository.connect(dsn)
+        blobs = AlwaysFailBlobs()
+        pipeline = Pipeline(
+            repo=repo,
+            blobs=blobs,
+            extractor=TextExtractor(max_bytes=32 << 20),
+            embedder=FakeEmbedder(dim=1536),
+            metadata=FakeMetadataExtractor(),
+            chunk_size=1000,
+            chunk_overlap=100,
+            max_bytes=32 << 20,
+        )
+        worker = WorkerLoop(
+            pipeline=pipeline,
+            repo=repo,
+            max_attempts=3,
+            retry_base_seconds=0.1,
+        )
+        broker = KafkaBroker(brokers, topic, f"e2e-worker-{uuid4().hex}")
+        await broker.start()
+
+        async def consume() -> None:
+            async for delivery in broker.messages():
+                await worker.handle(delivery)
+
+        consumer_task = asyncio.create_task(consume())
+        producer = AIOKafkaProducer(bootstrap_servers=brokers, acks="all", compression_type="gzip")
+        await producer.start()
+        db = await asyncpg.connect(dsn)
+        await producer.send_and_wait(
+            topic,
+            value=encode(event),
+            key=str(event.document_id).encode(),
+        )
+
+        assert await wait_for_failed(db, event.document_id) == "blob_unavailable"
+        assert blobs.calls == 3
+
+        retries = await read_many(f"{topic}.retry", 2)
+        assert [dict(message.headers)["x-attempt"] for message in retries] == [b"2", b"3"]
+        assert all(
+            parse_document_uploaded(message.value).document_id == event.document_id
+            for message in retries
+        )
+
+        dlq = await read_many(f"{topic}.dlq", 1)
+        headers = dict(dlq[0].headers)
+        assert headers["x-error-code"] == b"blob_unavailable"
+        assert headers["x-attempt"] == b"3"
+    finally:
+        if consumer_task is not None:
+            consumer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumer_task
         if producer is not None:
             await producer.stop()
         if broker is not None:

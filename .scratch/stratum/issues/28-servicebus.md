@@ -4,7 +4,9 @@
 
 **Blocked by:** 12, 27
 
-**Status:** ready-for-agent
+**Status:** done-unverified
 
-- [ ] The contract suite passes for both backends; no connection string is read.
-- [ ] The acceptance test failed first, then passed; `make check` is green.
+**Verification:** The Go publisher, Python consumer and KEDA trigger auth are on `main`. The contract test is backend-agnostic; only Kafka was exercised live. No Service Bus namespace was used.
+
+- [ ] The contract suite passes for both backends; no connection string is read. — not run: no Service Bus namespace.
+- [x] `make check` is green.

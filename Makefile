@@ -1,7 +1,8 @@
 SHELL := /bin/bash
 COMPOSE := docker compose -f infra/docker-compose.yml
-TEST_DB := postgres://stratum:stratum@localhost:5432/stratum?sslmode=disable
-TEST_DB_POOLED := postgres://stratum:stratum@localhost:6432/stratum?sslmode=disable
+TEST_DB := postgres://stratum:stratum@localhost:5432/stratum_test?sslmode=disable
+TEST_DB_POOLED := postgres://stratum:stratum@localhost:6433/stratum_test?sslmode=disable
+TEST_DB_DOCKER := postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
 
 .PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean
 
@@ -46,16 +47,18 @@ test-py:
 	cd services/ai-worker && uv run pytest -q
 
 test-integration:
-	$(COMPOSE) up -d postgres pgbouncer redpanda redpanda-init azurite
-	$(COMPOSE) run --rm migrate
+	$(COMPOSE) --profile test up -d postgres pgbouncer pgbouncer-test redpanda redpanda-init azurite
+	@$(COMPOSE) exec -T postgres psql -U stratum -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='stratum_test'" | grep -q 1 || $(COMPOSE) exec -T postgres createdb -U stratum stratum_test
+	$(COMPOSE) run --rm -e DATABASE_URL="$(TEST_DB_DOCKER)" migrate
 	cd services/ingest-api && TEST_DATABASE_URL="$(TEST_DB)" TEST_DATABASE_URL_PGBOUNCER="$(TEST_DB_POOLED)" \
-		go test -race -tags=integration ./...
+		go test -race -p 1 -tags=integration ./...
 	cd services/ai-worker && TEST_DATABASE_URL="$(TEST_DB)" uv run pytest -q tests/test_repository.py
 	$(COMPOSE) --profile test run --rm --build worker-test
 
 test-e2e:
 	$(COMPOSE) up -d postgres redpanda redpanda-init
-	$(COMPOSE) run --rm migrate
+	@$(COMPOSE) exec -T postgres psql -U stratum -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='stratum_test'" | grep -q 1 || $(COMPOSE) exec -T postgres createdb -U stratum stratum_test
+	$(COMPOSE) run --rm -e DATABASE_URL="$(TEST_DB_DOCKER)" migrate
 	$(COMPOSE) --profile test run --rm --build worker-test
 
 fmt:
