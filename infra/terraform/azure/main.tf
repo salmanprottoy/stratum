@@ -1,0 +1,233 @@
+locals {
+  base = lower(replace("${var.name_prefix}${var.environment}", "/[^a-z0-9]/", ""))
+  # Storage accounts are limited to 24 characters and must be globally unique.
+  storage_name = substr(local.base, 0, 24)
+  # ACR names allow alphanumerics only, up to 50 characters.
+  acr_name = substr(local.base, 0, 50)
+  tags     = merge(var.tags, { environment = var.environment })
+}
+
+data "azurerm_client_config" "current" {}
+
+resource "azurerm_resource_group" "main" {
+  name     = "rg-${local.base}"
+  location = var.location
+  tags     = local.tags
+}
+
+# ---------------------------------------------------------------------------
+# AKS with OIDC issuer and workload identity (ADR-003)
+# ---------------------------------------------------------------------------
+
+resource "azurerm_kubernetes_cluster" "main" {
+  name                = "aks-${local.base}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  dns_prefix          = "stratum"
+  sku_tier            = "Free"
+
+  oidc_issuer_enabled       = true
+  workload_identity_enabled = true
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  default_node_pool {
+    name       = "system"
+    node_count = 2
+    vm_size    = "Standard_D2s_v5"
+  }
+
+  network_profile {
+    network_plugin = "azure"
+    network_policy = "azure"
+  }
+
+  azure_active_directory_role_based_access_control {
+    azure_rbac_enabled = true
+    tenant_id          = data.azurerm_client_config.current.tenant_id
+  }
+
+  tags = local.tags
+}
+
+resource "azurerm_container_registry" "main" {
+  name                = local.acr_name
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  sku                 = "Basic"
+  admin_enabled       = false
+  tags                = local.tags
+}
+
+resource "azurerm_role_assignment" "aks_acr_pull" {
+  scope                = azurerm_container_registry.main.id
+  role_definition_name = "AcrPull"
+  principal_id         = azurerm_kubernetes_cluster.main.kubelet_identity[0].object_id
+}
+
+# ---------------------------------------------------------------------------
+# Service Bus: native DLQ, max delivery count 3
+# ---------------------------------------------------------------------------
+
+resource "azurerm_servicebus_namespace" "main" {
+  name                = "sb-${local.base}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  sku                 = "Standard"
+  tags                = local.tags
+}
+
+resource "azurerm_servicebus_queue" "documents" {
+  name         = "documents"
+  namespace_id = azurerm_servicebus_namespace.main.id
+
+  max_delivery_count                   = 3
+  dead_lettering_on_message_expiration = true
+}
+
+# ---------------------------------------------------------------------------
+# Blob storage
+# ---------------------------------------------------------------------------
+
+resource "azurerm_storage_account" "main" {
+  name                            = local.storage_name
+  resource_group_name             = azurerm_resource_group.main.name
+  location                        = azurerm_resource_group.main.location
+  account_tier                    = "Standard"
+  account_replication_type        = "LRS"
+  min_tls_version                 = "TLS1_2"
+  allow_nested_items_to_be_public = false
+  public_network_access_enabled   = true
+  tags                            = local.tags
+}
+
+resource "azurerm_storage_container" "documents" {
+  name                  = "documents"
+  storage_account_id    = azurerm_storage_account.main.id
+  container_access_type = "private"
+}
+
+# ---------------------------------------------------------------------------
+# PostgreSQL 17 with pgvector
+# Production should use private access and a delegated subnet instead of the
+# Azure-services firewall rule below.
+# ---------------------------------------------------------------------------
+
+resource "azurerm_postgresql_flexible_server" "main" {
+  name                   = "pg-${local.base}"
+  resource_group_name    = azurerm_resource_group.main.name
+  location               = azurerm_resource_group.main.location
+  version                = "17"
+  administrator_login    = var.postgres_admin_login
+  administrator_password = var.postgres_admin_password
+  storage_mb             = 32768
+  sku_name               = "B_Standard_B1ms"
+  zone                   = "1"
+
+  public_network_access_enabled = true
+  tags                          = local.tags
+}
+
+resource "azurerm_postgresql_flexible_server_database" "stratum" {
+  name      = "stratum"
+  server_id = azurerm_postgresql_flexible_server.main.id
+  charset   = "UTF8"
+  collation = "en_US.utf8"
+}
+
+resource "azurerm_postgresql_flexible_server_configuration" "pgvector" {
+  name      = "azure.extensions"
+  server_id = azurerm_postgresql_flexible_server.main.id
+  value     = "VECTOR"
+}
+
+resource "azurerm_postgresql_flexible_server_firewall_rule" "azure_services" {
+  name             = "allow-azure-services"
+  server_id        = azurerm_postgresql_flexible_server.main.id
+  start_ip_address = "0.0.0.0"
+  end_ip_address   = "0.0.0.0"
+}
+
+# ---------------------------------------------------------------------------
+# Workload identities and federated credentials
+# ---------------------------------------------------------------------------
+
+resource "azurerm_user_assigned_identity" "api" {
+  name                = "id-${local.base}-api"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  tags                = local.tags
+}
+
+resource "azurerm_user_assigned_identity" "worker" {
+  name                = "id-${local.base}-worker"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  tags                = local.tags
+}
+
+resource "azurerm_user_assigned_identity" "keda" {
+  name                = "id-${local.base}-keda"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  tags                = local.tags
+}
+
+resource "azurerm_federated_identity_credential" "api" {
+  name                = "fc-api"
+  resource_group_name = azurerm_resource_group.main.name
+  parent_id           = azurerm_user_assigned_identity.api.id
+  audience            = ["api://AzureADTokenExchange"]
+  issuer              = azurerm_kubernetes_cluster.main.oidc_issuer_url
+  subject             = "system:serviceaccount:${var.namespace}:${var.release_name}-stratum-api"
+}
+
+resource "azurerm_federated_identity_credential" "worker" {
+  name                = "fc-worker"
+  resource_group_name = azurerm_resource_group.main.name
+  parent_id           = azurerm_user_assigned_identity.worker.id
+  audience            = ["api://AzureADTokenExchange"]
+  issuer              = azurerm_kubernetes_cluster.main.oidc_issuer_url
+  subject             = "system:serviceaccount:${var.namespace}:${var.release_name}-stratum-worker"
+}
+
+resource "azurerm_federated_identity_credential" "keda" {
+  name                = "fc-keda"
+  resource_group_name = azurerm_resource_group.main.name
+  parent_id           = azurerm_user_assigned_identity.keda.id
+  audience            = ["api://AzureADTokenExchange"]
+  issuer              = azurerm_kubernetes_cluster.main.oidc_issuer_url
+  subject             = "system:serviceaccount:kube-system:keda-operator"
+}
+
+resource "azurerm_role_assignment" "api_blob" {
+  scope                = azurerm_storage_container.documents.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = azurerm_user_assigned_identity.api.principal_id
+}
+
+resource "azurerm_role_assignment" "api_send" {
+  scope                = azurerm_servicebus_queue.documents.id
+  role_definition_name = "Azure Service Bus Data Sender"
+  principal_id         = azurerm_user_assigned_identity.api.principal_id
+}
+
+resource "azurerm_role_assignment" "worker_blob" {
+  scope                = azurerm_storage_container.documents.id
+  role_definition_name = "Storage Blob Data Reader"
+  principal_id         = azurerm_user_assigned_identity.worker.principal_id
+}
+
+resource "azurerm_role_assignment" "worker_receive" {
+  scope                = azurerm_servicebus_queue.documents.id
+  role_definition_name = "Azure Service Bus Data Receiver"
+  principal_id         = azurerm_user_assigned_identity.worker.principal_id
+}
+
+resource "azurerm_role_assignment" "keda_receive" {
+  scope                = azurerm_servicebus_queue.documents.id
+  role_definition_name = "Azure Service Bus Data Receiver"
+  principal_id         = azurerm_user_assigned_identity.keda.principal_id
+}

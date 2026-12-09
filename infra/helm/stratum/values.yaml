@@ -1,0 +1,111 @@
+nameOverride: ""
+fullnameOverride: ""
+
+images:
+  api:
+    repository: stratum/ingest-api
+    tag: dev
+    pullPolicy: IfNotPresent
+  worker:
+    repository: stratum/ai-worker
+    tag: dev
+    pullPolicy: IfNotPresent
+
+database:
+  # Required. In Azure, source this from Key Vault / External Secrets.
+  url: ""
+
+broker:
+  backend: kafka
+  kafka:
+    brokers: "redpanda:9092"
+    topic: documents.uploaded.v1
+    group: stratum-ai-worker
+  servicebus:
+    fqdn: ""
+    # Short namespace name, not the FQDN. KEDA needs this value.
+    namespace: ""
+    queue: documents
+
+storage:
+  backend: azurite # azurite | azure
+  connectionString: ""
+  accountUrl: ""
+  container: documents
+
+embedding:
+  provider: fake # fake | openai
+  baseUrl: ""
+  model: ""
+  apiKey: ""
+
+llm:
+  provider: fake # fake | openai
+  baseUrl: ""
+  model: ""
+  apiKey: ""
+
+otel:
+  endpoint: ""
+
+api:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+relay:
+  replicas: 1
+  pollInterval: 500ms
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+worker:
+  replicas: 1
+  terminationGracePeriodSeconds: 60
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+seed:
+  enabled: false
+  tenantSlug: demo
+  apiKey: dev-key-stratum
+
+keda:
+  enabled: false
+  minReplicas: 0
+  maxReplicas: 10
+  lagThreshold: "5"
+  queueLength: "5"
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+
+workloadIdentity:
+  enabled: false
+  apiClientId: ""
+  workerClientId: ""
+  kedaClientId: ""
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

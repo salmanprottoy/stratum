@@ -1,0 +1,46 @@
+images:
+  api:
+    repository: stratum/ingest-api
+    tag: dev
+  worker:
+    repository: stratum/ai-worker
+    tag: dev
+
+database:
+  url: "postgres://stratum:stratum@pgbouncer:5432/stratum?sslmode=disable"
+
+broker:
+  backend: kafka
+  kafka:
+    brokers: "redpanda:9092"
+    topic: documents.uploaded.v1
+
+storage:
+  backend: azurite
+  connectionString: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+
+embedding:
+  provider: fake
+
+llm:
+  provider: fake
+
+otel:
+  endpoint: ""
+
+seed:
+  enabled: true
+  apiKey: dev-key-stratum
+
+keda:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 5
+  lagThreshold: "5"
+
+api:
+  replicas: 1
+worker:
+  replicas: 1
+podDisruptionBudget:
+  enabled: false

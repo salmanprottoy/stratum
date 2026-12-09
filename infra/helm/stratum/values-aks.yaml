@@ -1,0 +1,55 @@
+images:
+  api:
+    repository: stratum.azurecr.io/stratum/ingest-api
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  worker:
+    repository: stratum.azurecr.io/stratum/ai-worker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+database:
+  # Provided by the deployment pipeline from Key Vault. Never commit it.
+  url: ""
+
+broker:
+  backend: servicebus
+  servicebus:
+    fqdn: "stratum-sb.servicebus.windows.net"
+    namespace: "stratum-sb"
+    queue: documents
+
+storage:
+  backend: azure
+  accountUrl: "https://stratumsa.blob.core.windows.net"
+  container: documents
+
+embedding:
+  provider: openai
+  baseUrl: "https://api.openai.com/v1"
+  model: "text-embedding-3-small"
+
+llm:
+  provider: openai
+  baseUrl: "https://api.openai.com/v1"
+  model: "gpt-4o-mini"
+
+otel:
+  endpoint: "http://otel-collector.observability.svc.cluster.local:4317"
+
+workloadIdentity:
+  enabled: true
+  apiClientId: "00000000-0000-0000-0000-000000000000"
+  workerClientId: "00000000-0000-0000-0000-000000000000"
+  kedaClientId: "00000000-0000-0000-0000-000000000000"
+
+keda:
+  enabled: true
+  minReplicas: 0
+  maxReplicas: 10
+  queueLength: "5"
+
+api:
+  replicas: 2
+worker:
+  replicas: 0

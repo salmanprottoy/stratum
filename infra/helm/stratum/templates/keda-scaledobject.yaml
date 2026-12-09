@@ -1,0 +1,45 @@
+{{- if .Values.keda.enabled }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "stratum.fullname" . }}-worker
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ include "stratum.fullname" . }}-worker
+  minReplicaCount: {{ .Values.keda.minReplicas }}
+  maxReplicaCount: {{ .Values.keda.maxReplicas }}
+  cooldownPeriod: 60
+  pollingInterval: 10
+  triggers:
+    {{- if eq .Values.broker.backend "servicebus" }}
+    - type: azure-servicebus
+      metadata:
+        namespace: {{ required "broker.servicebus.namespace is required for the servicebus scaler" .Values.broker.servicebus.namespace | quote }}
+        queueName: {{ .Values.broker.servicebus.queue | quote }}
+        messageCount: {{ .Values.keda.queueLength | quote }}
+      authenticationRef:
+        name: {{ include "stratum.fullname" . }}-keda-auth
+    {{- else }}
+    - type: kafka
+      metadata:
+        bootstrapServers: {{ .Values.broker.kafka.brokers | quote }}
+        consumerGroup: {{ .Values.broker.kafka.group | quote }}
+        topic: {{ .Values.broker.kafka.topic | quote }}
+        lagThreshold: {{ .Values.keda.lagThreshold | quote }}
+    {{- end }}
+{{- if eq .Values.broker.backend "servicebus" }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ include "stratum.fullname" . }}-keda-auth
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  podIdentity:
+    provider: azure-workload
+    identityId: {{ required "workloadIdentity.kedaClientId is required for servicebus" .Values.workloadIdentity.kedaClientId }}
+{{- end }}
+{{- end }}

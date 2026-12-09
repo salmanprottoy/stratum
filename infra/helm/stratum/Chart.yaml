@@ -1,0 +1,6 @@
+apiVersion: v2
+name: stratum
+description: Stratum ingest API, outbox relay and AI worker
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

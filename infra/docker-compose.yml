@@ -1,0 +1,250 @@
+name: stratum
+
+x-go-build: &go-build
+  build:
+    context: ..
+    dockerfile: services/ingest-api/Dockerfile
+  image: stratum/ingest-api:dev
+
+x-database-url: &database-url postgres://stratum:stratum@pgbouncer:5432/stratum?sslmode=disable
+x-azurite-connection: &azurite-connection "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: stratum
+      POSTGRES_PASSWORD: stratum
+      POSTGRES_DB: stratum
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stratum -d stratum"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Transaction pooling with protocol-level prepared statements.
+  # PgBouncer >= 1.21 and max_prepared_statements > 0 (ADR-008).
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.1-p0
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: stratum
+      DB_PASSWORD: stratum
+      DB_NAME: stratum
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      ADMIN_USERS: stratum
+      MAX_CLIENT_CONN: "400"
+      DEFAULT_POOL_SIZE: "20"
+      MAX_PREPARED_STATEMENTS: "200"
+    ports:
+      - "6432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redpanda:
+    image: redpandadata/redpanda:v24.3.18
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - 512M
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --check=false
+      - --kafka-addr
+      - PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr
+      - PLAINTEXT://redpanda:9092
+    ports:
+      - "19092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # Kafka has no broker-side DLQ; the worker owns the retry and dlq topics.
+  redpanda-init:
+    image: redpandadata/redpanda:v24.3.18
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        rpk topic create documents.uploaded.v1 documents.uploaded.v1.retry
+        documents.uploaded.v1.dlq --brokers redpanda:9092 || true
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: "no"
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.35.0
+    command: >-
+      azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0
+      --location /data --skipApiVersionCheck
+    ports:
+      - "10000:10000"
+    volumes:
+      - azurite:/data
+
+  migrate:
+    <<: *go-build
+    command: ["/migrate", "up"]
+    environment:
+      DATABASE_URL: postgres://stratum:stratum@postgres:5432/stratum?sslmode=disable
+      MIGRATIONS_DIR: /migrations
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  seed:
+    <<: *go-build
+    command: ["/seed", "-slug", "demo", "-key", "dev-key-stratum"]
+    environment:
+      DATABASE_URL: postgres://stratum:stratum@postgres:5432/stratum?sslmode=disable
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  api:
+    <<: *go-build
+    command: ["/api"]
+    environment:
+      HTTP_ADDR: ":8080"
+      METRICS_ADDR: ":9090"
+      DATABASE_URL: *database-url
+      BROKER_BACKEND: kafka
+      KAFKA_BROKERS: redpanda:9092
+      STORAGE_BACKEND: azurite
+      STORAGE_CONNECTION_STRING: *azurite-connection
+      BLOB_CONTAINER: documents
+      EMBEDDING_PROVIDER: fake
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redpanda-init:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+      azurite:
+        condition: service_started
+    restart: unless-stopped
+
+  relay:
+    <<: *go-build
+    command: ["/relay"]
+    environment:
+      DATABASE_URL: *database-url
+      METRICS_ADDR: ":9090"
+      BROKER_BACKEND: kafka
+      KAFKA_BROKERS: redpanda:9092
+      STORAGE_BACKEND: azurite
+      STORAGE_CONNECTION_STRING: *azurite-connection
+      BLOB_CONTAINER: documents
+      RELAY_POLL_INTERVAL: 200ms
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "9091:9090"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redpanda-init:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: services/ai-worker/Dockerfile
+    image: stratum/ai-worker:dev
+    environment:
+      DATABASE_URL: *database-url
+      BROKER_BACKEND: kafka
+      KAFKA_BROKERS: redpanda:9092
+      STORAGE_BACKEND: azurite
+      STORAGE_CONNECTION_STRING: *azurite-connection
+      BLOB_CONTAINER: documents
+      EMBEDDING_PROVIDER: fake
+      LLM_PROVIDER: fake
+      METRICS_PORT: "9090"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "9092:9090"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redpanda-init:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+      azurite:
+        condition: service_started
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.130.0
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8889:8889"
+    depends_on:
+      - jaeger
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+    ports:
+      - "9190:9090"
+    depends_on:
+      - api
+      - relay
+      - worker
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - ./observability/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/default.yaml:ro
+      - ./observability/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/default.yaml:ro
+      - ./observability/grafana-dashboard.json:/var/lib/grafana/dashboards/stratum.json:ro
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
+  azurite:

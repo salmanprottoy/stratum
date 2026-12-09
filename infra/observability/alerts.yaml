@@ -1,0 +1,52 @@
+groups:
+  - name: stratum-slo
+    rules:
+      - alert: IngestAvailabilityBurnRate
+        expr: |
+          (
+            sum(rate(ingest_requests_total{status="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(ingest_requests_total[5m])), 0.001)
+          ) > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ingest error budget is burning 14.4x over 5m"
+          runbook: "docs/adr/0009-slo-split.md"
+
+      - alert: SearchLatencyHigh
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(search_request_duration_seconds_bucket[5m])) by (le)
+          ) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search API p95 is above the 200 ms objective"
+
+      - alert: DlqPoisonRateHigh
+        expr: |
+          (
+            sum(rate(dlq_messages_total[30m]))
+            /
+            clamp_min(
+              sum(rate(documents_indexed_total[30m])) + sum(rate(dlq_messages_total[30m])),
+              0.001
+            )
+          ) > 0.005
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 0.5% of documents are reaching the DLQ"
+
+      - alert: OutboxBacklogStuck
+        expr: outbox_unpublished_count > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The outbox has not drained for 15 minutes"

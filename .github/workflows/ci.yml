@@ -1,0 +1,129 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/ingest-api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/ingest-api/go.mod
+          cache-dependency-path: services/ingest-api/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  python:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/ai-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --extra dev
+      - run: uv run pytest -q
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/ingest-api/go.mod
+          cache-dependency-path: services/ingest-api/go.sum
+      - uses: astral-sh/setup-uv@v5
+      - name: Start dependencies
+        run: docker compose -f infra/docker-compose.yml up -d postgres pgbouncer redpanda redpanda-init azurite
+      - name: Migrate
+        run: docker compose -f infra/docker-compose.yml run --rm migrate
+      - name: Go integration tests
+        run: |
+          cd services/ingest-api
+          TEST_DATABASE_URL="postgres://stratum:stratum@localhost:5432/stratum?sslmode=disable" \
+          TEST_DATABASE_URL_PGBOUNCER="postgres://stratum:stratum@localhost:6432/stratum?sslmode=disable" \
+            go test -race -tags=integration ./...
+      - name: Python integration tests
+        working-directory: services/ai-worker
+        run: |
+          uv sync --extra dev
+          TEST_DATABASE_URL="postgres://stratum:stratum@localhost:5432/stratum?sslmode=disable" \
+            uv run pytest -q tests/test_repository.py
+      - name: Stop dependencies
+        if: always()
+        run: docker compose -f infra/docker-compose.yml down -v
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack
+        run: docker compose -f infra/docker-compose.yml up -d --build
+      - name: Wait for the seed and the API
+        run: |
+          for _ in $(seq 1 60); do
+            seed=$(docker compose -f infra/docker-compose.yml ps -q seed)
+            status=$(docker inspect -f '{{.State.Status}}' "$seed" 2>/dev/null || echo missing)
+            [ "$status" = "exited" ] && break
+            sleep 2
+          done
+          docker inspect -f '{{.State.ExitCode}}' "$(docker compose -f infra/docker-compose.yml ps -q seed)" | grep -qx 0
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:8080/readyz && exit 0
+            sleep 2
+          done
+          exit 1
+      - name: End-to-end smoke
+        run: bash scripts/smoke.sh
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -f infra/docker-compose.yml logs api relay worker otel-collector
+      - name: Stop
+        if: always()
+        run: docker compose -f infra/docker-compose.yml down -v
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint kind values
+        run: |
+          helm lint infra/helm/stratum \
+            -f infra/helm/stratum/values-kind.yaml \
+            --set database.url=postgres://user:pass@postgres:5432/stratum
+      - name: Render AKS values
+        run: |
+          helm template stratum infra/helm/stratum \
+            -f infra/helm/stratum/values-aks.yaml \
+            --set database.url=postgres://user:pass@postgres:5432/stratum > /dev/null
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform/azure
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.8"
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f services/ingest-api/Dockerfile -t stratum/ingest-api:ci .
+      - run: docker build -f services/ai-worker/Dockerfile -t stratum/ai-worker:ci .
