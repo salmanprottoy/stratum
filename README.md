@@ -77,6 +77,7 @@ The chart runs migrations as a pre-install hook and seeds `demo` /
 |---|---|---|
 | POST | `/v1/documents` | Upload (multipart `file`, `Idempotency-Key` required) |
 | GET | `/v1/documents/{id}` | Tenant-scoped document state |
+| DELETE | `/v1/documents/{id}` | Delete the row, chunks and blob |
 | POST | `/v1/search` | Hybrid search (`hybrid`, `vector`, `text`) |
 | GET | `/healthz`, `/readyz` | Liveness and readiness |
 

@@ -252,9 +252,63 @@ func TestGetDocumentIsTenantScoped(t *testing.T) {
 	}
 }
 
+func TestDeleteDocumentRemovesRowAndBlob(t *testing.T) {
+	h := newHarness(t)
+	created := decode[struct {
+		DocumentID uuid.UUID `json:"document_id"`
+	}](t, h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello")))
+	if h.blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1", h.blobs.ObjectCount())
+	}
 
+	resp := h.remove(t, "key-a", created.DocumentID.String())
+	if resp.StatusCode != http.StatusNoContent {
+		resp.Body.Close()
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if h.blobs.ObjectCount() != 0 {
+		t.Fatalf("blobs = %d, want 0", h.blobs.ObjectCount())
+	}
+	if len(h.repo.Documents) != 0 {
+		t.Fatalf("documents = %d, want 0", len(h.repo.Documents))
+	}
 
+	req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/v1/documents/"+created.DocumentID.String(), nil)
+	req.Header.Set("X-API-Key", "key-a")
+	got, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	assertProblem(t, got, http.StatusNotFound, "not_found")
 
+	assertProblem(t, h.remove(t, "key-a", created.DocumentID.String()), http.StatusNotFound, "not_found")
+}
+
+func TestDeleteDocumentIsTenantScoped(t *testing.T) {
+	h := newHarness(t)
+	created := decode[struct {
+		DocumentID uuid.UUID `json:"document_id"`
+	}](t, h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello")))
+
+	assertProblem(t, h.remove(t, "key-b", created.DocumentID.String()), http.StatusNotFound, "not_found")
+	if h.blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1", h.blobs.ObjectCount())
+	}
+	if len(h.repo.Documents) != 1 {
+		t.Fatalf("documents = %d, want 1", len(h.repo.Documents))
+	}
+}
+
+func TestDeleteDocumentRejectsMalformedID(t *testing.T) {
+	h := newHarness(t)
+	assertProblem(t, h.remove(t, "key-a", "not-a-uuid"), http.StatusBadRequest, "invalid_id")
+}
+
+func TestDeleteDocumentRequiresAPIKey(t *testing.T) {
+	h := newHarness(t)
+	assertProblem(t, h.remove(t, "", uuid.NewString()), http.StatusUnauthorized, "unauthorized")
+}
 
 func TestGetDocumentRejectsMalformedID(t *testing.T) {
 	h := newHarness(t)

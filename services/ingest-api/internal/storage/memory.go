@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -37,11 +36,15 @@ func (m *MemoryBlobStore) Delete(_ context.Context, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.Objects[key]; !ok {
-		return errors.New("blob not found")
+		return nil
 	}
 	delete(m.Objects, key)
 	m.Deletes++
 	return nil
+}
+
+func (m *MemoryBlobStore) DeleteURI(ctx context.Context, uri string) error {
+	return deleteURI(ctx, uri, m.container, m.Delete)
 }
 
 func (m *MemoryBlobStore) ObjectCount() int {

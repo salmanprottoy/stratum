@@ -186,6 +186,169 @@ func TestUploadSanitizesPathTraversalInFilename(t *testing.T) {
 	}
 }
 
+func TestDeleteRemovesDocumentAndBlob(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	doc, _, err := docs.Upload(context.Background(), command(uuid.New(), "data"))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+
+	if err := docs.Delete(context.Background(), doc.TenantID, doc.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, ok := repo.Documents[doc.ID]; ok {
+		t.Fatal("document row still exists")
+	}
+	if blobs.ObjectCount() != 0 {
+		t.Fatalf("blobs = %d, want 0", blobs.ObjectCount())
+	}
+	if repo.DeleteCalls != 1 {
+		t.Fatalf("DeleteDocument calls = %d, want 1", repo.DeleteCalls)
+	}
+}
+
+func TestDeleteMissingDocumentReturnsNotFound(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	err := docs.Delete(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if repo.DeleteCalls != 0 {
+		t.Fatalf("DeleteDocument calls = %d, want 0", repo.DeleteCalls)
+	}
+	if blobs.ObjectCount() != 0 {
+		t.Fatalf("blobs = %d, want 0", blobs.ObjectCount())
+	}
+}
+
+func TestDeleteIsTenantScoped(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	doc, _, err := docs.Upload(context.Background(), command(uuid.New(), "data"))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+
+	err = docs.Delete(context.Background(), uuid.New(), doc.ID)
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if _, ok := repo.Documents[doc.ID]; !ok {
+		t.Fatal("document row was removed for another tenant")
+	}
+	if blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1", blobs.ObjectCount())
+	}
+	if repo.DeleteCalls != 0 {
+		t.Fatalf("DeleteDocument calls = %d, want 0", repo.DeleteCalls)
+	}
+}
+
+func TestDeleteKeepsTheRowWhenTheBlobDeleteFails(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	base := storage.NewMemoryBlobStore("documents")
+	docs := &app.Documents{
+		Repo:           repo,
+		Blobs:          failingBlobStore{MemoryBlobStore: base, err: errors.New("blob unavailable")},
+		MaxUploadBytes: 1 << 20,
+	}
+	doc, _, err := docs.Upload(context.Background(), command(uuid.New(), "data"))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+
+	if err := docs.Delete(context.Background(), doc.TenantID, doc.ID); err == nil {
+		t.Fatal("Delete succeeded while the blob store was down")
+	}
+	if _, ok := repo.Documents[doc.ID]; !ok {
+		t.Fatal("document row was removed before the blob delete succeeded")
+	}
+	if base.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1", base.ObjectCount())
+	}
+
+	docs.Blobs = base
+	if err := docs.Delete(context.Background(), doc.TenantID, doc.ID); err != nil {
+		t.Fatalf("retry Delete: %v", err)
+	}
+	if _, ok := repo.Documents[doc.ID]; ok {
+		t.Fatal("document row still exists after retry")
+	}
+	if base.ObjectCount() != 0 {
+		t.Fatalf("blobs = %d, want 0", base.ObjectCount())
+	}
+}
+
+func TestDeleteKeepsTheRowWhenTheRowDeleteFails(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	doc, _, err := docs.Upload(context.Background(), command(uuid.New(), "data"))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+
+	repo.DeleteErr = errors.New("database unavailable")
+	if err := docs.Delete(context.Background(), doc.TenantID, doc.ID); err == nil {
+		t.Fatal("Delete succeeded while the row delete failed")
+	}
+	if _, ok := repo.Documents[doc.ID]; !ok {
+		t.Fatal("document row was removed despite the row delete failure")
+	}
+	if blobs.ObjectCount() != 0 {
+		t.Fatalf("blobs = %d, want 0 after the blob delete", blobs.ObjectCount())
+	}
+
+	repo.DeleteErr = nil
+	if err := docs.Delete(context.Background(), doc.TenantID, doc.ID); err != nil {
+		t.Fatalf("retry Delete: %v", err)
+	}
+	if _, ok := repo.Documents[doc.ID]; ok {
+		t.Fatal("document row still exists after retry")
+	}
+}
+
+func TestDeleteSucceedsWhenTheBlobIsAlreadyGone(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	doc, _, err := docs.Upload(context.Background(), command(uuid.New(), "data"))
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	for key := range blobs.Objects {
+		if err := blobs.Delete(context.Background(), key); err != nil {
+			t.Fatalf("remove blob: %v", err)
+		}
+	}
+
+	if err := docs.Delete(context.Background(), doc.TenantID, doc.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, ok := repo.Documents[doc.ID]; ok {
+		t.Fatal("document row still exists")
+	}
+}
+
+func TestDeleteRejectsMalformedBlobURI(t *testing.T) {
+	docs, repo, _ := newDocuments(t)
+	tenantID := uuid.New()
+	documentID := uuid.New()
+	repo.Seed(domain.Document{ID: documentID, TenantID: tenantID, BlobURI: "not-a-uri"})
+
+	if err := docs.Delete(context.Background(), tenantID, documentID); err == nil {
+		t.Fatal("Delete accepted a malformed blob URI")
+	}
+	if _, ok := repo.Documents[documentID]; !ok {
+		t.Fatal("document row was removed after a malformed blob URI")
+	}
+	if repo.DeleteCalls != 0 {
+		t.Fatalf("DeleteDocument calls = %d, want 0", repo.DeleteCalls)
+	}
+}
+
+type failingBlobStore struct {
+	*storage.MemoryBlobStore
+	err error
+}
+
+func (f failingBlobStore) DeleteURI(context.Context, string) error { return f.err }
+
 func checksum(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])

@@ -129,6 +129,50 @@ paths:
           description: Missing or invalid API key.
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+    delete:
+      operationId: deleteDocument
+      summary: Delete a document.
+      description: |
+        Deletes the document row, its chunks and the stored blob. Outbox
+        events are retained for audit. The row stays when the blob delete
+        fails, so the client can retry.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Document, chunks and blob removed.
+        '400':
+          description: The document ID is not a UUID.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid API key.
+        '404':
+          description: No document with that ID exists for this tenant.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: |
+            Internal error. If the blob delete fails, the row and blob remain.
+            If the row delete fails after the blob is deleted, the row remains;
+            retry the delete.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/search:
     post:
       operationId: search

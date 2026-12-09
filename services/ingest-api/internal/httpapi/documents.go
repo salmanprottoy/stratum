@@ -118,15 +118,14 @@ func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getDocument(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := tenant.IDFrom(r.Context())
-	documentID, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "invalid_id", "Invalid document ID", "The document ID must be a UUID.")
+	documentID, ok := parseDocumentID(w, r)
+	if !ok {
 		return
 	}
 	doc, err := s.Docs.Get(r.Context(), tenantID, documentID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			writeProblem(w, http.StatusNotFound, "not_found", "Not found", "No document with that ID exists for this tenant.")
+			writeDocumentNotFound(w)
 			return
 		}
 		s.log().Error("get document", "error", err)
@@ -148,6 +147,37 @@ func (s *Server) getDocument(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     doc.CreatedAt,
 		UpdatedAt:     doc.UpdatedAt,
 	})
+}
+
+func (s *Server) deleteDocument(w http.ResponseWriter, r *http.Request) {
+	tenantID, _ := tenant.IDFrom(r.Context())
+	documentID, ok := parseDocumentID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.Docs.Delete(r.Context(), tenantID, documentID); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeDocumentNotFound(w)
+			return
+		}
+		s.log().Error("delete document", "error", err)
+		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "The document could not be deleted.")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func parseDocumentID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, "invalid_id", "Invalid document ID", "The document ID must be a UUID.")
+		return uuid.Nil, false
+	}
+	return documentID, true
+}
+
+func writeDocumentNotFound(w http.ResponseWriter) {
+	writeProblem(w, http.StatusNotFound, "not_found", "Not found", "No document with that ID exists for this tenant.")
 }
 
 func writeUploadError(w http.ResponseWriter, err error) {
