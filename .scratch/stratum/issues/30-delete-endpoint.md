@@ -6,7 +6,8 @@
 
 **Status:** done
 
-**Scope:** Post-MVP follow-up requested on 2026-12-09.
+**Scope:** MVP. Originally requested as a follow-up on 2026-12-09; the user
+explicitly brought it into MVP scope on 2026-12-09.
 
 **Verification:** The handler returns 204 after removing the row, chunks and blob. Tests cover the owner, a second tenant, a malformed ID, a missing API key, a missing document, an already-missing blob, a blob delete failure, a row delete failure and the retry. `go vet`, `go test ./...`, `make check` and the focused Postgres integration test pass. The branch API image was rebuilt on 2026-12-09 and exercised live: DELETE returned 204, GET returned 404, the document and chunk counts went to 0, the blob count went from 1 to 0, and the upload outbox row remained. `make check` passed 52 tests with 6 skipped; `make test-integration` passed the Go integration packages, 3 repository tests and 3 E2E tests.
 

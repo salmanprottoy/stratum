@@ -34,7 +34,12 @@ type Repository interface {
 // BlobStore is the object storage port.
 type BlobStore interface {
 	Put(ctx context.Context, key string, r io.Reader, contentType string, size int64) (uri string, err error)
+	// Delete removes one key. Upload compensation retries it, so it is
+	// idempotent: a missing key is not an error.
 	Delete(ctx context.Context, key string) error
+	// DeleteURI checks that uri belongs to this store's container, then calls
+	// Delete. Document deletion uses it so a forged URI cannot reach another
+	// container.
 	DeleteURI(ctx context.Context, uri string) error
 }
 

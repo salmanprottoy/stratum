@@ -78,21 +78,30 @@ Tick a box only when a test or a recorded run proves it.
 - [x] Missing and unknown keys return `401`. Live run; `TestUploadRequiresAnAPIKey`
       and `TestUnknownAPIKeyReturns401`.
 - [x] A tenant can delete its own document. `DELETE /v1/documents/{id}` returns
-      `204`; the row, chunks and blob are gone; the outbox row remains; a second
-      delete returns `404`; a second tenant gets `404`; a malformed ID returns
-      `400`; a missing key returns `401`. Live run 2026-12-09 against the merged
-      `main`: document `8f2ccf42-4d0c-4d54-b806-d9674be7336c` returned `204`,
-      then `404`; row, chunk and blob counts went from `1` to `0`; the outbox
-      row stayed; malformed ID returned `400`; missing key returned `401`. `TestDeleteRemovesDocumentAndBlob`,
-      `TestDeleteMissingDocumentReturnsNotFound`, `TestDeleteIsTenantScoped`,
+      `204`; the row, chunks and blob are gone; the outbox row remains. A second
+      delete returns `404`; a real second tenant gets `404`; a malformed ID
+      returns `400`; a missing key returns `401`.
+
+      Live run 2026-12-09 on the merged `main`:
+      - Owner document `8f2ccf42-4d0c-4d54-b806-d9674be7336c`: `204`, then
+        `404`; row/chunk/blob counts `1/1/1` -> `0/0/1`; blob count `0`;
+        malformed ID `400`; missing key `401`.
+      - Owner document `060b8058-8061-4feb-aaca-6e2e06e81b57` (tenant
+        `1beba8c5-9d66-4b5e-b5cb-a85bc3a05a52`): the demo tenant's delete
+        returned `404`; the owner's delete returned `204`; after counts
+        `0/0/1`.
+
+      Tests: `TestDeleteRemovesDocumentAndBlob`,
+      `TestDeleteMissingDocumentReturnsNotFound`,
+      `TestDeleteIsTenantScoped`,
       `TestDeleteKeepsTheRowWhenTheBlobDeleteFails`,
       `TestDeleteKeepsTheRowWhenTheRowDeleteFails`,
       `TestDeleteSucceedsWhenTheBlobIsAlreadyGone`,
       `TestDeleteDocumentRemovesRowAndBlob`,
       `TestDeleteDocumentIsTenantScoped`,
       `TestDeleteDocumentRejectsMalformedID`,
-      `TestDeleteDocumentRequiresAPIKey` and
-      `TestDeleteDocumentRemovesChunksAndKeepsOutbox` cover it.
+      `TestDeleteDocumentRequiresAPIKey`,
+      `TestDeleteDocumentRemovesChunksAndKeepsOutbox`.
 - [x] `make check`, `make test-integration` and `make smoke` pass. On 2026-12-09:
       `make check` passed 52 tests with 6 skipped; `make test-integration` passed
       all Go integration packages, 3 repository tests and 3 E2E tests;
@@ -131,8 +140,8 @@ the verification, not a rebuild.
 The 50-client k6 spike has run and is recorded in
 `docs/benchmarks/2026-12-09-k6-spike.md`; its rollout and tuning remain parked.
 
-The delete endpoint was requested as a post-MVP follow-up in ticket 30. It is
-delivered on `main` and counts in the scope above.
+Ticket 30 called the delete endpoint a post-MVP follow-up. The user explicitly
+brought it into MVP scope on 2026-12-09; the ticket and this scope now match.
 
 ## Rules
 
