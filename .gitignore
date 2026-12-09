@@ -1,0 +1,41 @@
+# Build output
+/bin/
+/dist/
+
+# Local configuration and secrets
+.env
+.env.local
+*.local.tfvars
+
+# Go
+*.test
+*.out
+coverage.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / k6 output
+node_modules/
+loadtests/results/
+
+# Terraform
+infra/terraform/**/.terraform/
+infra/terraform/**/*.tfstate
+infra/terraform/**/*.tfstate.backup
+infra/terraform/**/.terraform.lock.hcl
+
+# Helm
+infra/helm/**/charts/*.tgz
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local ticket scratch space is intentionally tracked.

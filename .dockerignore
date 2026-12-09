@@ -1,0 +1,12 @@
+.git
+.github
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.terraform
+**/node_modules
+**/dist
+**/bin
+**/*.test
+loadtests/results
