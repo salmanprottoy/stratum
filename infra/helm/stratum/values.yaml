@@ -73,6 +73,7 @@ relay:
 worker:
   replicas: 1
   terminationGracePeriodSeconds: 60
+  claimLeaseSeconds: 600
   resources:
     requests:
       cpu: 200m
@@ -80,6 +81,17 @@ worker:
     limits:
       cpu: "2"
       memory: 2Gi
+
+sweeper:
+  intervalSeconds: 60
+  batchSize: 100
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
 
 seed:
   enabled: false

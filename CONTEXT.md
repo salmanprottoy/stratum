@@ -17,6 +17,7 @@
 | **Replay** | An operator action that returns a `FAILED` document to `PENDING` and queues a new outbox event in one transaction. |
 | **Retention** | The age after which published outbox rows and dead-letter messages are deleted. |
 | **Claim** | The atomic `PENDING -> PROCESSING` transition that gives one worker a lease on a document. |
+| **Lease sweep** | Recovering a document whose `PROCESSING` lease expired by returning it to `PENDING` with a new outbox event. |
 | **Extraction** | Text plus structured metadata (`title`, `summary`, `language`, `document_type`, `entities`). |
 | **Hybrid search** | Full-text and vector retrieval fused with Reciprocal Rank Fusion. |
 
