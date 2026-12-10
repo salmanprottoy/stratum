@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -80,4 +81,16 @@ func (s *PGStore) Unpublished(ctx context.Context) (int64, error) {
 	err := s.Pool.QueryRow(ctx,
 		`SELECT count(*) FROM outbox_events WHERE published_at IS NULL`).Scan(&n)
 	return n, err
+}
+
+// PrunePublished deletes audit rows older than the cutoff. Unpublished rows
+// are never deleted, even when they are old.
+func (s *PGStore) PrunePublished(ctx context.Context, before time.Time) (int64, error) {
+	tag, err := s.Pool.Exec(ctx,
+		`DELETE FROM outbox_events WHERE published_at IS NOT NULL AND published_at < $1`,
+		before)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

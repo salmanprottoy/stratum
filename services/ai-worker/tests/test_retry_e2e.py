@@ -14,6 +14,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 
 from stratum_worker.consumer import KafkaBroker, WorkerLoop
+from stratum_worker.dlq import DeadLetterAdmin, KafkaDLQ, replay_all, replay_document
 from stratum_worker.errors import TransientError
 from stratum_worker.events import DocumentUploaded, parse_document_uploaded
 from stratum_worker.extract import TextExtractor
@@ -106,7 +107,7 @@ def encode(event: DocumentUploaded) -> bytes:
     ).encode()
 
 
-async def seed(dsn: str, event: DocumentUploaded) -> None:
+async def seed(dsn: str, event: DocumentUploaded, status: str = "PENDING") -> None:
     connection = await asyncpg.connect(dsn)
     try:
         await connection.execute(
@@ -119,7 +120,7 @@ async def seed(dsn: str, event: DocumentUploaded) -> None:
             INSERT INTO documents
                 (id, tenant_id, idempotency_key, filename, content_type,
                  byte_size, content_sha256, blob_uri, status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """,
             event.document_id,
             event.tenant_id,
@@ -129,6 +130,41 @@ async def seed(dsn: str, event: DocumentUploaded) -> None:
             event.byte_size,
             event.content_sha256,
             event.blob_uri,
+            status,
+        )
+    finally:
+        await connection.close()
+
+
+async def seed_many(dsn: str, tenant_id: UUID, events: list[DocumentUploaded], status: str = "PENDING") -> None:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            "INSERT INTO tenants (id, slug) VALUES ($1, $2)",
+            tenant_id,
+            f"e2e-many-{tenant_id}",
+        )
+        await connection.executemany(
+            """
+            INSERT INTO documents
+                (id, tenant_id, idempotency_key, filename, content_type,
+                 byte_size, content_sha256, blob_uri, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            """,
+            [
+                (
+                    event.document_id,
+                    tenant_id,
+                    f"e2e-{event.document_id}",
+                    event.filename,
+                    event.content_type,
+                    event.byte_size,
+                    event.content_sha256,
+                    event.blob_uri,
+                    status,
+                )
+                for event in events
+            ],
         )
     finally:
         await connection.close()
@@ -479,6 +515,254 @@ async def test_transient_failure_exhausts_retries_and_goes_to_dlq(topic: str) ->
             await db.close()
         cleanup = await asyncpg.connect(dsn)
         try:
+            await cleanup.execute(
+                "DELETE FROM outbox_events WHERE tenant_id = $1", event.tenant_id
+            )
             await cleanup.execute("DELETE FROM tenants WHERE id = $1", event.tenant_id)
+        finally:
+            await cleanup.close()
+
+
+async def test_dlq_admin_lists_and_replays_a_failed_document(topic: str) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    brokers = [part.strip() for part in os.environ["TEST_KAFKA_BROKERS"].split(",") if part.strip()]
+    data = b"The invoice total for Acme is forty two euros."
+    event = make_event(data)
+    await seed(dsn, event, status="FAILED")
+
+    repo: Repository | None = None
+    producer: AIOKafkaProducer | None = None
+    worker_broker: KafkaBroker | None = None
+    consumer_task: asyncio.Task[None] | None = None
+    db = None
+    try:
+        producer = AIOKafkaProducer(
+            bootstrap_servers=brokers, acks="all", compression_type="gzip"
+        )
+        await producer.start()
+        await producer.send_and_wait(
+            f"{topic}.dlq",
+            value=encode(event),
+            key=str(event.document_id).encode(),
+            headers=[("x-error-code", b"blob_unavailable"), ("x-attempt", b"3")],
+        )
+
+        queue = KafkaDLQ(brokers, topic)
+        items = await queue.list(limit=10)
+        assert len(items) == 1
+        item = items[0]
+        assert item.error_code == "blob_unavailable"
+        assert item.attempt == 3
+        assert item.event is not None
+        assert item.event.document_id == event.document_id
+
+        repo = await Repository.connect(dsn)
+        report = await DeadLetterAdmin(repo).replay(items)
+        assert report.replayed == [event.document_id]
+        assert report.skipped == 0
+        assert report.failed == []
+
+        db = await asyncpg.connect(dsn)
+        row = await db.fetchrow(
+            "SELECT status, error_code FROM documents WHERE id = $1", event.document_id
+        )
+        assert row["status"] == "PENDING"
+        assert row["error_code"] is None
+
+        outbox = await db.fetchrow(
+            """
+            SELECT payload, published_at FROM outbox_events
+             WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1
+            """,
+            event.tenant_id,
+        )
+        assert outbox is not None
+        assert outbox["published_at"] is None
+        stored = outbox["payload"]
+        if isinstance(stored, str):
+            stored = json.loads(stored)
+        assert stored["payload"]["document_id"] == str(event.document_id)
+
+        # The relay publishes this row in production. Publish it here so the
+        # test still proves the queued event drives the real worker.
+        await producer.send_and_wait(
+            topic,
+            value=json.dumps(stored).encode(),
+            key=str(event.document_id).encode(),
+        )
+        queued_message = await read_many(topic, 1)
+        headers = dict(queued_message[0].headers)
+        assert "x-error-code" not in headers
+        assert (
+            parse_document_uploaded(queued_message[0].value).document_id
+            == event.document_id
+        )
+
+        pipeline = Pipeline(
+            repo=repo,
+            blobs=StaticBlobs(data),
+            extractor=TextExtractor(max_bytes=32 << 20),
+            embedder=FakeEmbedder(dim=1536),
+            metadata=FakeMetadataExtractor(),
+            chunk_size=1000,
+            chunk_overlap=100,
+            max_bytes=32 << 20,
+        )
+        worker = WorkerLoop(
+            pipeline=pipeline,
+            repo=repo,
+            max_attempts=3,
+            retry_base_seconds=0.1,
+        )
+        worker_broker = KafkaBroker(brokers, topic, f"e2e-worker-{uuid4().hex}")
+        await worker_broker.start()
+
+        async def consume() -> None:
+            async for delivery in worker_broker.messages():
+                await worker.handle(delivery)
+
+        consumer_task = asyncio.create_task(consume())
+        await wait_for_indexed(db, event.document_id)
+    finally:
+        if consumer_task is not None:
+            consumer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumer_task
+        if worker_broker is not None:
+            await worker_broker.stop()
+        if producer is not None:
+            await producer.stop()
+        if repo is not None:
+            await repo.close()
+        if db is not None:
+            await db.close()
+        cleanup = await asyncpg.connect(dsn)
+        try:
+            await cleanup.execute(
+                "DELETE FROM outbox_events WHERE tenant_id = $1", event.tenant_id
+            )
+            await cleanup.execute("DELETE FROM tenants WHERE id = $1", event.tenant_id)
+        finally:
+            await cleanup.close()
+
+
+async def test_dlq_admin_pages_through_more_than_one_page(topic: str) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    brokers = [part.strip() for part in os.environ["TEST_KAFKA_BROKERS"].split(",") if part.strip()]
+    tenant_id = uuid4()
+    events = [
+        make_event(
+            f"page test {index}".encode(),
+            tenant_id=tenant_id,
+            document_id=str(uuid4()),
+        )
+        for index in range(120)
+    ]
+    await seed_many(dsn, tenant_id, events, status="FAILED")
+
+    repo: Repository | None = None
+    producer: AIOKafkaProducer | None = None
+    db = None
+    try:
+        producer = AIOKafkaProducer(
+            bootstrap_servers=brokers, acks="all", compression_type="gzip"
+        )
+        await producer.start()
+        for event in events:
+            await producer.send(
+                f"{topic}.dlq",
+                value=encode(event),
+                key=str(event.document_id).encode(),
+                headers=[("x-error-code", b"blob_unavailable"), ("x-attempt", b"3")],
+            )
+        await producer.flush()
+
+        queue = KafkaDLQ(brokers, topic)
+        first = await queue.list_page(limit=100)
+        assert len(first.items) == 100
+        assert first.next_cursor is not None
+        assert first.remaining == 20
+
+        second = await queue.list_page(limit=100, after=first.next_cursor)
+        assert len(second.items) == 20
+        assert second.next_cursor is None
+        assert second.remaining == 0
+        listed = {
+            item.event.document_id
+            for item in first.items + second.items
+            if item.event is not None
+        }
+        assert listed == {event.document_id for event in events}
+
+        repo = await Repository.connect(dsn)
+        db = await asyncpg.connect(dsn)
+
+        tail = events[-1]
+        tail_report, found = await replay_document(
+            queue, repo, tail.document_id, page_size=100
+        )
+        assert found is True
+        assert tail_report.replayed == [tail.document_id]
+        assert tail_report.skipped == 0
+        assert tail_report.scanned == 120
+        assert await db.fetchval(
+            "SELECT status FROM documents WHERE tenant_id = $1 "
+            "AND id = $2",
+            tenant_id,
+            tail.document_id,
+        ) == "PENDING"
+        assert await db.fetchval(
+            "SELECT count(*) FROM outbox_events WHERE tenant_id = $1 "
+            "AND payload->'payload'->>'document_id' = $2",
+            tenant_id,
+            str(tail.document_id),
+        ) == 1
+
+        report = await replay_all(queue, repo, page_size=100)
+        assert len(report.replayed) == 119
+        assert report.skipped_not_failed == [tail.document_id]
+        assert report.failed == []
+        assert report.scanned == 120
+
+        statuses = await db.fetch(
+            "SELECT status FROM documents WHERE tenant_id = $1", tenant_id
+        )
+        assert len(statuses) == 120
+        assert all(row["status"] == "PENDING" for row in statuses)
+
+        rows = await db.fetch(
+            "SELECT payload FROM outbox_events WHERE tenant_id = $1", tenant_id
+        )
+        queued = [
+            (
+                json.loads(row["payload"])["payload"]["document_id"]
+                if isinstance(row["payload"], str)
+                else row["payload"]["payload"]["document_id"]
+            )
+            for row in rows
+        ]
+        assert len(queued) == 120
+        assert len(set(queued)) == 120
+
+        second_run = await replay_all(queue, repo, page_size=100)
+        assert second_run.replayed == []
+        assert len(second_run.skipped_not_failed) == 120
+        assert second_run.failed == []
+        assert await db.fetchval(
+            "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tenant_id
+        ) == 120
+    finally:
+        if producer is not None:
+            await producer.stop()
+        if repo is not None:
+            await repo.close()
+        if db is not None:
+            await db.close()
+        cleanup = await asyncpg.connect(dsn)
+        try:
+            await cleanup.execute(
+                "DELETE FROM outbox_events WHERE tenant_id = $1", tenant_id
+            )
+            await cleanup.execute("DELETE FROM tenants WHERE id = $1", tenant_id)
         finally:
             await cleanup.close()

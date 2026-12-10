@@ -24,6 +24,8 @@ spec:
         - protocol: TCP
           port: 9092
         - protocol: TCP
+          port: 5671
+        - protocol: TCP
           port: 443
         - protocol: TCP
           port: 10000
@@ -60,9 +62,44 @@ spec:
         - protocol: TCP
           port: 9092
         - protocol: TCP
+          port: 5671
+        - protocol: TCP
           port: 443
         - protocol: TCP
           port: 10000
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "stratum.fullname" . }}-relay
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "stratum.selector" . | nindent 6 }}
+      app.kubernetes.io/component: relay
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 5671
+        - protocol: TCP
+          port: 443
         - protocol: TCP
           port: 4317
         - protocol: TCP

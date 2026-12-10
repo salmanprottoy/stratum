@@ -9,6 +9,7 @@ import asyncpg
 import pytest
 
 from stratum_worker.consumer import WorkerLoop
+from stratum_worker.events import parse_document_uploaded
 from stratum_worker.pipeline import Pipeline
 from stratum_worker.providers import Metadata
 from stratum_worker.repository import Repository
@@ -43,6 +44,284 @@ async def seed_document(dsn: str) -> tuple:
     finally:
         await connection.close()
     return tenant_id, document_id
+
+
+async def mark_failed(dsn: str, document_id, error_code: str = "blob_unavailable") -> None:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            """
+            UPDATE documents
+               SET status = 'FAILED', error_code = $2, processing_started_at = NOW()
+             WHERE id = $1
+            """,
+            document_id,
+            error_code,
+        )
+    finally:
+        await connection.close()
+
+
+async def mark_processing(dsn: str, document_id, seconds_ago: int) -> None:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            """
+            UPDATE documents
+               SET status = 'PROCESSING',
+                   processing_started_at = NOW() - make_interval(secs => $2)
+             WHERE id = $1
+            """,
+            document_id,
+            seconds_ago,
+        )
+    finally:
+        await connection.close()
+
+
+async def set_status(dsn: str, document_id, status: str) -> None:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            """
+            UPDATE documents
+               SET status = $2,
+                   processing_started_at = NOW() - INTERVAL '601 seconds'
+             WHERE id = $1
+            """,
+            document_id,
+            status,
+        )
+    finally:
+        await connection.close()
+
+
+async def clear_expired_processing(dsn: str) -> None:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            """
+            DELETE FROM documents
+             WHERE status = 'PROCESSING'
+               AND processing_started_at < NOW() - INTERVAL '600 seconds'
+            """
+        )
+    finally:
+        await connection.close()
+
+
+async def delete_tenants(dsn: str, tenant_ids: list) -> None:
+    if not tenant_ids:
+        return
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            "DELETE FROM outbox_events WHERE tenant_id = ANY($1::uuid[])",
+            tenant_ids,
+        )
+        await connection.execute(
+            "DELETE FROM tenants WHERE id = ANY($1::uuid[])", tenant_ids
+        )
+    finally:
+        await connection.close()
+
+
+async def test_requeue_stale_resets_expired_processing_and_queues_one_event() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    await clear_expired_processing(dsn)
+    tenant_id, document_id = await seed_document(dsn)
+    fresh_tenant_id, fresh_document_id = await seed_document(dsn)
+    pending_tenant_id, pending_document_id = await seed_document(dsn)
+    indexed_tenant_id, indexed_document_id = await seed_document(dsn)
+    failed_tenant_id, failed_document_id = await seed_document(dsn)
+    tenant_ids = [
+        tenant_id,
+        fresh_tenant_id,
+        pending_tenant_id,
+        indexed_tenant_id,
+        failed_tenant_id,
+    ]
+    await mark_processing(dsn, document_id, 601)
+    await mark_processing(dsn, fresh_document_id, 5)
+    await set_status(dsn, indexed_document_id, "INDEXED")
+    await set_status(dsn, failed_document_id, "FAILED")
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert await repo.requeue_stale(limit=10) == 1
+        assert await repo.requeue_stale(limit=10) == 0
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            expired = await connection.fetchrow(
+                """
+                SELECT status, error_code, processing_started_at
+                  FROM documents WHERE id = $1
+                """,
+                document_id,
+            )
+            fresh = await connection.fetchrow(
+                """
+                SELECT status, processing_started_at
+                  FROM documents WHERE id = $1
+                """,
+                fresh_document_id,
+            )
+            pending = await connection.fetchrow(
+                "SELECT status FROM documents WHERE id = $1",
+                pending_document_id,
+            )
+            indexed = await connection.fetchrow(
+                "SELECT status FROM documents WHERE id = $1",
+                indexed_document_id,
+            )
+            failed = await connection.fetchrow(
+                "SELECT status FROM documents WHERE id = $1",
+                failed_document_id,
+            )
+            queued = await connection.fetch(
+                """
+                SELECT tenant_id, payload, correlation_id, trace_parent, published_at
+                  FROM outbox_events
+                 WHERE tenant_id = ANY($1::uuid[])
+                """,
+                [
+                    tenant_id,
+                    fresh_tenant_id,
+                    pending_tenant_id,
+                    indexed_tenant_id,
+                    failed_tenant_id,
+                ],
+            )
+        finally:
+            await connection.close()
+
+        assert expired["status"] == "PENDING"
+        assert expired["error_code"] is None
+        assert expired["processing_started_at"] is None
+        assert fresh["status"] == "PROCESSING"
+        assert fresh["processing_started_at"] is not None
+        assert pending["status"] == "PENDING"
+        assert indexed["status"] == "INDEXED"
+        assert failed["status"] == "FAILED"
+        assert len(queued) == 1
+        event_row = queued[0]
+        assert event_row["tenant_id"] == tenant_id
+        assert event_row["correlation_id"] == f"lease-sweep:{document_id}"
+        assert event_row["trace_parent"] == ""
+        assert event_row["published_at"] is None
+
+        event = parse_document_uploaded(event_row["payload"].encode())
+        assert event.document_id == document_id
+        assert event.tenant_id == tenant_id
+        assert event.blob_uri == "az://documents/a.txt"
+        assert event.filename == "a.txt"
+        assert event.content_type == "text/plain"
+        assert event.byte_size == 5
+        assert event.content_sha256 == hashlib.sha256(b"hello").hexdigest()
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, tenant_ids)
+
+
+async def test_requeue_stale_skips_a_row_locked_by_another_sweeper() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    await clear_expired_processing(dsn)
+    tenant_id, document_id = await seed_document(dsn)
+    await mark_processing(dsn, document_id, 601)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    locker = await asyncpg.connect(dsn)
+    transaction = locker.transaction()
+    active = False
+    try:
+        await transaction.start()
+        active = True
+        await locker.execute(
+            "SELECT 1 FROM documents WHERE id = $1 FOR UPDATE", document_id
+        )
+
+        assert await repo.requeue_stale(limit=10) == 0
+
+        check = await asyncpg.connect(dsn)
+        try:
+            assert await check.fetchval(
+                "SELECT status FROM documents WHERE id = $1", document_id
+            ) == "PROCESSING"
+        finally:
+            await check.close()
+
+        await transaction.rollback()
+        active = False
+        assert await repo.requeue_stale(limit=10) == 1
+
+        check = await asyncpg.connect(dsn)
+        try:
+            assert await check.fetchval(
+                "SELECT status FROM documents WHERE id = $1", document_id
+            ) == "PENDING"
+            assert await check.fetchval(
+                "SELECT count(*) FROM outbox_events WHERE tenant_id = $1",
+                tenant_id,
+            ) == 1
+        finally:
+            await check.close()
+    finally:
+        if active:
+            await transaction.rollback()
+        await locker.close()
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_requeue_stale_respects_the_batch_limit() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    await clear_expired_processing(dsn)
+    first_tenant_id, first_document_id = await seed_document(dsn)
+    second_tenant_id, second_document_id = await seed_document(dsn)
+    tenant_ids = [first_tenant_id, second_tenant_id]
+    await mark_processing(dsn, first_document_id, 601)
+    await mark_processing(dsn, second_document_id, 601)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert await repo.requeue_stale(limit=1) == 1
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            statuses = await connection.fetch(
+                "SELECT status FROM documents WHERE id = ANY($1::uuid[])",
+                [first_document_id, second_document_id],
+            )
+            queued = await connection.fetchval(
+                "SELECT count(*) FROM outbox_events "
+                "WHERE tenant_id = ANY($1::uuid[])",
+                tenant_ids,
+            )
+        finally:
+            await connection.close()
+        assert sorted(row["status"] for row in statuses) == [
+            "PENDING",
+            "PROCESSING",
+        ]
+        assert queued == 1
+
+        assert await repo.requeue_stale(limit=1) == 1
+        connection = await asyncpg.connect(dsn)
+        try:
+            statuses = await connection.fetch(
+                "SELECT status FROM documents WHERE id = ANY($1::uuid[])",
+                [first_document_id, second_document_id],
+            )
+            queued = await connection.fetchval(
+                "SELECT count(*) FROM outbox_events "
+                "WHERE tenant_id = ANY($1::uuid[])",
+                tenant_ids,
+            )
+        finally:
+            await connection.close()
+        assert [row["status"] for row in statuses] == ["PENDING", "PENDING"]
+        assert queued == 2
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, tenant_ids)
 
 
 async def test_claim_complete_and_duplicate_delivery() -> None:
@@ -81,6 +360,7 @@ async def test_claim_complete_and_duplicate_delivery() -> None:
         assert status == "INDEXED"
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_retry_replaces_the_chunk_set() -> None:
@@ -107,6 +387,7 @@ async def test_retry_replaces_the_chunk_set() -> None:
         assert json.loads(rows[0]["entities"]) == ["Acme"]
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_fail_marks_the_document() -> None:
@@ -128,6 +409,7 @@ async def test_fail_marks_the_document() -> None:
         assert row["error_code"] == "pdf_parse_failed"
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 class DeletingMetadata:
@@ -149,6 +431,107 @@ class DeletingMetadata:
         finally:
             await connection.close()
         return Metadata(title="Invoice", summary="deleted mid-flight", entities=["Invoice"])
+
+
+async def test_requeue_returns_a_failed_document_to_pending_and_queues_the_event() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    await mark_failed(dsn, document_id)
+    payload = b'{"payload":{"document_id":"replay"}}'
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert await repo.requeue(document_id, tenant_id, "corr-1", "", payload) is True
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                """
+                SELECT status, error_code, processing_started_at
+                  FROM documents WHERE id = $1
+                """,
+                document_id,
+            )
+            queued = await connection.fetch(
+                """
+                SELECT payload, correlation_id, published_at
+                  FROM outbox_events WHERE tenant_id = $1
+                """,
+                tenant_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "PENDING"
+        assert row["error_code"] is None
+        assert row["processing_started_at"] is None
+        assert len(queued) == 1
+        assert queued[0]["correlation_id"] == "corr-1"
+        assert queued[0]["published_at"] is None
+        assert json.loads(queued[0]["payload"]) == json.loads(payload)
+
+        assert await repo.requeue(document_id, tenant_id, "corr-2", "", payload) is False
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_requeue_is_tenant_scoped() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    other_tenant_id, _ = await seed_document(dsn)
+    await mark_failed(dsn, document_id)
+    payload = b'{"payload":{"document_id":"replay"}}'
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert (
+            await repo.requeue(document_id, other_tenant_id, "corr-1", "", payload)
+            is False
+        )
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            status = await connection.fetchval(
+                "SELECT status FROM documents WHERE id = $1", document_id
+            )
+            queued = await connection.fetchval(
+                "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tenant_id
+            )
+        finally:
+            await connection.close()
+        assert status == "FAILED"
+        assert queued == 0
+
+        assert await repo.requeue(document_id, tenant_id, "corr-1", "", payload) is True
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id, other_tenant_id])
+
+
+async def test_requeue_keeps_an_indexed_document() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        await repo.claim(document_id, tenant_id)
+        await repo.complete(document_id, tenant_id, [(0, "hello", [0.1] * 1536)], {})
+
+        assert await repo.requeue(document_id, tenant_id, "corr-1", "", b"{}") is False
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code FROM documents WHERE id = $1", document_id
+            )
+            queued = await connection.fetchval(
+                "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tenant_id
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "INDEXED"
+        assert row["error_code"] is None
+        assert queued == 0
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_deleted_during_processing_is_dead_lettered_and_worker_continues() -> None:
@@ -211,3 +594,4 @@ async def test_deleted_during_processing_is_dead_lettered_and_worker_continues()
         assert chunks >= 1
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id, other_tenant_id])

@@ -16,6 +16,9 @@ spec:
       labels:
         {{- include "stratum.selector" . | nindent 8 }}
         app.kubernetes.io/component: relay
+        {{- if .Values.workloadIdentity.enabled }}
+        azure.workload.identity/use: "true"
+        {{- end }}
       annotations:
         {{- toYaml .Values.podAnnotations | nindent 8 }}
     spec:
@@ -41,6 +44,8 @@ spec:
               value: ":9090"
             - name: RELAY_POLL_INTERVAL
               value: {{ .Values.relay.pollInterval | quote }}
+            - name: OUTBOX_RETENTION
+              value: {{ .Values.relay.outboxRetention | quote }}
           readinessProbe:
             tcpSocket:
               port: metrics
@@ -58,3 +63,37 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+        - name: sweeper
+          image: "{{ .Values.images.worker.repository }}:{{ .Values.images.worker.tag }}"
+          imagePullPolicy: {{ .Values.images.worker.pullPolicy }}
+          command: ["python", "-m", "stratum_worker.sweeper"]
+          envFrom:
+            - secretRef:
+                name: {{ include "stratum.fullname" . }}-env
+          env:
+            {{- include "stratum.env" . | nindent 12 }}
+            - name: CLAIM_LEASE_SECONDS
+              value: {{ .Values.worker.claimLeaseSeconds | quote }}
+            - name: LEASE_SWEEP_SECONDS
+              value: {{ .Values.sweeper.intervalSeconds | quote }}
+            - name: LEASE_SWEEP_BATCH
+              value: {{ .Values.sweeper.batchSize | quote }}
+          resources:
+            {{- toYaml .Values.sweeper.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -85,6 +85,11 @@ resource "azurerm_servicebus_queue" "documents" {
 
   max_delivery_count                   = 3
   dead_lettering_on_message_expiration = true
+  # A long indexing run must not lose its receive lock. Five minutes is the
+  # Service Bus maximum; the worker lease remains ten minutes.
+  lock_duration = "PT5M"
+  # Messages, including dead letters, expire after 30 days.
+  default_message_ttl = "P30D"
 }
 
 # ---------------------------------------------------------------------------
@@ -223,6 +228,12 @@ resource "azurerm_role_assignment" "worker_blob" {
 resource "azurerm_role_assignment" "worker_receive" {
   scope                = azurerm_servicebus_queue.documents.id
   role_definition_name = "Azure Service Bus Data Receiver"
+  principal_id         = azurerm_user_assigned_identity.worker.principal_id
+}
+
+resource "azurerm_role_assignment" "worker_send" {
+  scope                = azurerm_servicebus_queue.documents.id
+  role_definition_name = "Azure Service Bus Data Sender"
   principal_id         = azurerm_user_assigned_identity.worker.principal_id
 }
 

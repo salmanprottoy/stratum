@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 from pgvector import HalfVector
 from pgvector.asyncpg import register_vector
 
 from .errors import PermanentError
+from .events import EVENT_TYPE, SCHEMA_VERSION
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,126 @@ class Repository:
                     tenant_id,
                     json.dumps(metadata, default=str),
                 )
+
+    async def requeue(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        correlation_id: str,
+        trace_parent: str | None,
+        payload: bytes,
+    ) -> bool:
+        """Return a FAILED document to PENDING and queue a new outbox event.
+
+        The row lock and the insert share one transaction. A worker that tries
+        to claim the row waits, then sees PENDING only after the event exists.
+        If the transaction rolls back, the row stays FAILED. Only a FAILED row
+        changes, and an unknown or cross-tenant ID inserts nothing.
+        """
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                status = await connection.fetchval(
+                    "SELECT status FROM documents WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                    document_id,
+                    tenant_id,
+                )
+                if status != "FAILED":
+                    return False
+                await connection.execute(
+                    """
+                    UPDATE documents
+                       SET status = 'PENDING',
+                           processing_started_at = NULL,
+                           error_code = NULL
+                     WHERE id = $1 AND tenant_id = $2
+                    """,
+                    document_id,
+                    tenant_id,
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO outbox_events
+                        (tenant_id, event_type, correlation_id, trace_parent, payload)
+                    VALUES ($1, $2, $3, $4, $5::jsonb)
+                    """,
+                    tenant_id,
+                    EVENT_TYPE,
+                    correlation_id,
+                    trace_parent or "",
+                    payload.decode("utf-8"),
+                )
+                return True
+
+    async def requeue_stale(self, limit: int = 100) -> int:
+        """Return expired PROCESSING documents to PENDING with a new event.
+
+        A crash can leave a row PROCESSING until its lease ends. The row lock,
+        status reset and outbox insert share one transaction, so every reset
+        has an event. SKIP LOCKED lets worker replicas sweep concurrently
+        without taking the same row.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                rows = await connection.fetch(
+                    """
+                    SELECT id, tenant_id, filename, content_type, byte_size,
+                           content_sha256, blob_uri
+                      FROM documents
+                     WHERE status = 'PROCESSING'
+                       AND processing_started_at
+                           < NOW() - make_interval(secs => $1)
+                     ORDER BY processing_started_at ASC
+                     LIMIT $2
+                     FOR UPDATE SKIP LOCKED
+                    """,
+                    self.lease_seconds,
+                    limit,
+                )
+                for row in rows:
+                    event = {
+                        "event_id": str(uuid4()),
+                        "event_type": EVENT_TYPE,
+                        "schema_version": SCHEMA_VERSION,
+                        "tenant_id": str(row["tenant_id"]),
+                        "correlation_id": f"lease-sweep:{row['id']}",
+                        "traceparent": None,
+                        "occurred_at": datetime.now(timezone.utc).isoformat(),
+                        "payload": {
+                            "document_id": str(row["id"]),
+                            "blob_uri": row["blob_uri"],
+                            "filename": row["filename"],
+                            "content_type": row["content_type"],
+                            "byte_size": row["byte_size"],
+                            "content_sha256": row["content_sha256"],
+                        },
+                    }
+                    await connection.execute(
+                        """
+                        UPDATE documents
+                           SET status = 'PENDING',
+                               processing_started_at = NULL,
+                               error_code = NULL
+                         WHERE id = $1 AND tenant_id = $2
+                           AND status = 'PROCESSING'
+                        """,
+                        row["id"],
+                        row["tenant_id"],
+                    )
+                    await connection.execute(
+                        """
+                        INSERT INTO outbox_events
+                            (tenant_id, event_type, correlation_id, trace_parent, payload)
+                        VALUES ($1, $2, $3, $4, $5::jsonb)
+                        """,
+                        row["tenant_id"],
+                        EVENT_TYPE,
+                        event["correlation_id"],
+                        "",
+                        json.dumps(event),
+                    )
+                return len(rows)
 
     async def fail(self, document_id: UUID, tenant_id: UUID, error_code: str) -> None:
         async with self.pool.acquire() as connection:

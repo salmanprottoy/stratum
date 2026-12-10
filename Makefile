@@ -3,8 +3,7 @@ COMPOSE := docker compose -f infra/docker-compose.yml
 TEST_DB := postgres://stratum:stratum@localhost:5432/stratum_test?sslmode=disable
 TEST_DB_POOLED := postgres://stratum:stratum@localhost:6433/stratum_test?sslmode=disable
 TEST_DB_DOCKER := postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
-
-.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean
+.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean dlq-list dlq-replay
 
 help:
 	@echo "Stratum targets:"
@@ -15,6 +14,8 @@ help:
 	@echo "  make test             go test -race and pytest (unit only)"
 	@echo "  make test-integration go/pytest integration suites against compose"
 	@echo "  make test-e2e        run the worker retry end-to-end test in Docker"
+	@echo "  make dlq-list         list one DLQ page (LIMIT=N, AFTER=cursor, TIMEOUT=s)"
+	@echo "  make dlq-replay ALL=1  replay the whole DLQ (DOCUMENT=<id>, DRY=1, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make smoke            upload -> INDEXED -> search -> trace on a running stack"
 	@echo "  make check            vet, unit tests, contract tests"
 	@echo "  make load             run the k6 spike (requires k6 and make up)"
@@ -27,7 +28,7 @@ down:
 	$(COMPOSE) down -v --remove-orphans
 
 logs:
-	$(COMPOSE) logs -f api relay worker
+	$(COMPOSE) logs -f api relay worker sweeper
 
 ps:
 	$(COMPOSE) ps
@@ -54,9 +55,19 @@ test-integration:
 	@$(COMPOSE) exec -T postgres psql -U stratum -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='stratum_test'" | grep -q 1 || $(COMPOSE) exec -T postgres createdb -U stratum stratum_test
 	$(COMPOSE) run --rm -e DATABASE_URL="$(TEST_DB_DOCKER)" migrate
 	cd services/ingest-api && TEST_DATABASE_URL="$(TEST_DB)" TEST_DATABASE_URL_PGBOUNCER="$(TEST_DB_POOLED)" \
-		go test -race -p 1 -tags=integration ./...
+		go test -race -count=1 -p 1 -tags=integration ./...
 	cd services/ai-worker && TEST_DATABASE_URL="$(TEST_DB)" uv run pytest -q tests/test_repository.py
 	$(COMPOSE) --profile test run --rm --build worker-test
+
+dlq-list:
+	$(COMPOSE) run --rm --build --no-deps worker stratum-dlq list --limit $(or $(LIMIT),100) --timeout $(or $(TIMEOUT),5) $(if $(AFTER),--after $(AFTER))
+
+dlq-replay:
+	@if [ -z "$(DOCUMENT)" ] && [ "$(ALL)" != "1" ]; then \
+		echo "set DOCUMENT=<document_id> or ALL=1"; \
+		exit 2; \
+	fi
+	$(COMPOSE) run --rm --build --no-deps worker stratum-dlq replay $(if $(DOCUMENT),--document $(DOCUMENT),--all) --limit $(or $(LIMIT),100) --timeout $(or $(TIMEOUT),5) $(if $(AFTER),--after $(AFTER)) $(if $(DRY),--dry-run)
 
 test-e2e:
 	$(COMPOSE) up -d postgres redpanda redpanda-init
