@@ -16,6 +16,9 @@ spec:
       labels:
         {{- include "stratum.selector" . | nindent 8 }}
         app.kubernetes.io/component: relay
+        {{- if .Values.workloadIdentity.enabled }}
+        azure.workload.identity/use: "true"
+        {{- end }}
       annotations:
         {{- toYaml .Values.podAnnotations | nindent 8 }}
     spec:
