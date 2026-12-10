@@ -85,6 +85,8 @@ resource "azurerm_servicebus_queue" "documents" {
 
   max_delivery_count                   = 3
   dead_lettering_on_message_expiration = true
+  # Messages, including dead letters, expire after 30 days.
+  default_message_ttl = "P30D"
 }
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ from pgvector import HalfVector
 from pgvector.asyncpg import register_vector
 
 from .errors import PermanentError
+from .events import EVENT_TYPE
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,55 @@ class Repository:
                     tenant_id,
                     json.dumps(metadata, default=str),
                 )
+
+    async def requeue(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        correlation_id: str,
+        trace_parent: str | None,
+        payload: bytes,
+    ) -> bool:
+        """Return a FAILED document to PENDING and queue a new outbox event.
+
+        The row lock and the insert share one transaction. A worker that tries
+        to claim the row waits, then sees PENDING only after the event exists.
+        If the transaction rolls back, the row stays FAILED. Only a FAILED row
+        changes, and an unknown or cross-tenant ID inserts nothing.
+        """
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                status = await connection.fetchval(
+                    "SELECT status FROM documents WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                    document_id,
+                    tenant_id,
+                )
+                if status != "FAILED":
+                    return False
+                await connection.execute(
+                    """
+                    UPDATE documents
+                       SET status = 'PENDING',
+                           processing_started_at = NULL,
+                           error_code = NULL
+                     WHERE id = $1 AND tenant_id = $2
+                    """,
+                    document_id,
+                    tenant_id,
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO outbox_events
+                        (tenant_id, event_type, correlation_id, trace_parent, payload)
+                    VALUES ($1, $2, $3, $4, $5::jsonb)
+                    """,
+                    tenant_id,
+                    EVENT_TYPE,
+                    correlation_id,
+                    trace_parent or "",
+                    payload.decode("utf-8"),
+                )
+                return True
 
     async def fail(self, document_id: UUID, tenant_id: UUID, error_code: str) -> None:
         async with self.pool.acquire() as connection:

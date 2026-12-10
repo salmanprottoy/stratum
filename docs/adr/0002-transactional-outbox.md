@@ -21,4 +21,6 @@ then sets `published_at` in the same transaction.
   extraction.
 - A crash after publish and before commit republishes the batch. That is
   expected; duplicates are cheaper than lost documents.
-- The outbox retains published rows for audit. A retention job is future work.
+- The outbox retains published rows for audit. The relay deletes rows whose
+  `published_at` is older than `OUTBOX_RETENTION` (default 30 days). Unpublished
+  rows are never deleted.

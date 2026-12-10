@@ -61,6 +61,7 @@ api:
 relay:
   replicas: 1
   pollInterval: 500ms
+  outboxRetention: 720h
   resources:
     requests:
       cpu: 50m

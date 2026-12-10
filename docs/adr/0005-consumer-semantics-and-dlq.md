@@ -33,6 +33,32 @@ Snappy was the earlier default. The first live run crash-looped the consumer
 with `UnsupportedCodecError` until both sides used gzip. Change both sides
 together, and run `scripts/smoke.sh` after the change.
 
+## Replay and retention
+
+`stratum-dlq` reads the Kafka DLQ topic without committing an operator group
+offset. `list` reads one page and prints a per-partition cursor
+(`PARTITION:OFFSET,...`) when more events remain; `--after` resumes. A partial
+or timed-out page always prints the cursor, so it cannot look complete.
+
+`replay --all` follows the cursor until the topic end. `replay --document`
+scans pages until it finds that document, then replays the matching events on
+that page; the atomic requeue deduplicates them. A read that times out before
+the end is reported as incomplete and exits nonzero, never as an empty topic.
+A dry run does not query the database; it counts parseable events that would be
+attempted.
+
+Replay locks a `FAILED` document, returns it to `PENDING`, and inserts a new
+outbox row with the original payload in one transaction. The existing relay
+publishes that row; the worker sees attempt 1 because the row has no attempt
+header. A crash cannot leave the document `PENDING` without an event. A
+document that is `PENDING`, `INDEXED`, in flight or missing is skipped, so a
+second `--all` run adds no outbox row and reports why each event was skipped.
+
+Kafka keeps the DLQ topic for 30 days (topic `retention.ms`). Service Bus sets a
+30-day default message TTL, so dead letters expire there too. The admin command
+supports the Kafka backend; a native Service Bus DLQ uses the portal or Service
+Bus Explorer.
+
 ## Consequences
 
 - Poison documents cannot loop. The error code is stable and queryable.

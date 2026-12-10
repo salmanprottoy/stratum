@@ -182,7 +182,9 @@ spec:
             - >-
               rpk topic create documents.uploaded.v1
               documents.uploaded.v1.retry documents.uploaded.v1.dlq
-              --brokers redpanda:9092 || true
+              --brokers redpanda:9092 || true;
+              rpk topic alter-config documents.uploaded.v1.dlq
+              --set retention.ms=2592000000 --brokers redpanda:9092
 ---
 apiVersion: apps/v1
 kind: Deployment
