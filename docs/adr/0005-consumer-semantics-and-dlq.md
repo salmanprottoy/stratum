@@ -10,17 +10,24 @@ differently under poison messages.
 
 ## Decision
 
-The consumer port has three outcomes:
+The consumer port has three outcomes (`ack`, `retry`, `dead_letter`) and a
+separate settlement for a live lease (`reschedule`):
 
 - `ack` — delete or commit the message.
-- `retry(nextAttempt, delay)` — schedule the same event again. Kafka publishes
-  to `<topic>.retry` with `x-attempt` and `x-not-before` headers. Service Bus
-  abandons the message and uses its delivery count.
+- `retry(nextAttempt, delay)` — schedule an ordinary transient failure again.
+  Kafka publishes to `<topic>.retry` with `x-attempt` and `x-not-before`
+  headers. Service Bus abandons the message and uses its delivery count.
+- `reschedule(delay)` — delay a document whose lease another worker holds.
+  Kafka uses the retry topic and keeps the same attempt count. Service Bus
+  schedules a fresh copy and completes the current message. The copy starts at
+  delivery count 1, so a live lease cannot dead-letter a document that is still
+  indexing.
 - `dead_letter(code)` — park the message. Kafka publishes to `<topic>.dlq` with
   `x-error-code`. Service Bus calls `dead_letter_message(reason=code)`.
 
-The worker loop dead-letters when `attempt >= MAX_ATTEMPTS` (default 3). The
-document is marked `FAILED` with the same code first.
+The worker loop dead-letters an ordinary failure when `attempt >= MAX_ATTEMPTS`
+(default 3). The document is marked `FAILED` with the same code first. A
+`document_busy` outcome uses `reschedule` and never reaches this check.
 
 ## Compression
 
@@ -64,5 +71,9 @@ Bus Explorer.
 - Poison documents cannot loop. The error code is stable and queryable.
 - Kafka has two extra topics and a worker-side delay (capped at 30 s). A delay
   queue would remove the wait but adds a scheduler; deferred.
-- Service Bus has no delayed abandon in this design, so retries are immediate.
+- Service Bus has no delayed abandon in this design, so ordinary retries are
+  immediate. Busy retries use a scheduled copy, get a delay, and start with a
+  fresh delivery count.
+- The worker identity needs both Data Receiver and Data Sender on the Service
+  Bus queue. The sender role is used only for busy reschedules.
 - `x-attempt` starts at 1 on first delivery.

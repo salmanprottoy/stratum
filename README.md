@@ -201,13 +201,20 @@ sets a 30-day default message TTL, so its dead letters expire too.
 - Uploads are buffered in memory up to `MAX_UPLOAD_BYTES` so the checksum can
   be computed before the blob write. Streaming with a tee is future work.
 - Kafka retry delay is a worker-side wait (capped at 30 s), not a broker delay
-  queue. Service Bus uses `abandon` and its native delivery count.
-- A delivery that finds another live lease retries and never marks the document
-  FAILED. On Service Bus that abandon is immediate, so a busy document can
-  exhaust the delivery count while the first worker still runs.
+  queue. Service Bus uses `abandon` for an ordinary transient failure and its
+  native delivery count.
+- A delivery that finds another live lease is rescheduled after at least 30 s
+  and never marks the document FAILED. On Service Bus the worker schedules a
+  fresh copy and completes the current message. The copy starts at delivery
+  count 1, so a live lease cannot exhaust the broker count and dead-letter a
+  document that is still indexing.
 - Tracing covers the upload, outbox publish and worker process spans. Span
   attributes are basic; there is no per-chunk span yet.
 - `document.indexed.v1` is defined but not published yet.
+- The Service Bus adapter is unit-tested but has no live namespace test in
+  this repository. The worker identity needs both `Azure Service Bus Data
+  Receiver` and `Azure Service Bus Data Sender` on the queue. The sender role
+  is required for busy reschedules.
 - `stratum-dlq` supports the Kafka backend. A native Service Bus DLQ is read
   and replayed from the Azure portal or Service Bus Explorer.
 - The search SLO measures API time. The embedding-provider call is measured

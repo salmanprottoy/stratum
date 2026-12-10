@@ -106,6 +106,7 @@ class FakeDelivery:
         self.attempt = attempt
         self.acked = False
         self.retried: tuple[int, float] | None = None
+        self.rescheduled: float | None = None
         self.dead: str | None = None
 
     async def ack(self) -> None:
@@ -113,6 +114,9 @@ class FakeDelivery:
 
     async def retry(self, next_attempt: int, delay: float) -> None:
         self.retried = (next_attempt, delay)
+
+    async def reschedule(self, delay: float) -> None:
+        self.rescheduled = delay
 
     async def dead_letter(self, code: str) -> None:
         self.dead = code
