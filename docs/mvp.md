@@ -107,10 +107,10 @@ Tick a box only when a test or a recorded run proves it.
 - [x] An expired `PROCESSING` lease is returned to `PENDING` with one outbox
       event; a live lease is left alone. `test_requeue_stale_resets_expired_processing_and_queues_one_event`
       passes against real PostgreSQL.
-- [x] `make check`, `make test-integration` and `make smoke` pass. On 2026-12-09:
-      `make check` passed 52 tests with 6 skipped; `make test-integration` passed
-      all Go integration packages, 3 repository tests and 3 E2E tests;
-      `make smoke` passed.
+- [x] `make check`, `make test-integration` and `make smoke` pass. On 2026-12-10:
+      `make check` passed 96 tests with 15 skipped; `make test-integration` passed
+      all Go integration packages, 10 repository tests and 5 E2E tests;
+      `make smoke` passed with the relay sweeper in the local stack.
 - [x] The GitHub `smoke` job is green on `main`. Run `48367100982`, job
       `148528918907`, passed on 2026-12-09. The integration job found that its
       retry step did not create the test database; the step now runs
