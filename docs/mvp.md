@@ -27,7 +27,9 @@ from a failed document.
    its event to the dead-letter queue (DLQ). A transient error retries with
    backoff, then does the same after three attempts.
 8. **Operations.** Health and readiness endpoints, metrics, one trace across
-   the API, relay and worker, and the local compose stack.
+   the API, relay and worker, and the local compose stack. An always-on
+   sweeper next to the relay returns expired `PROCESSING` leases to `PENDING`
+   with a new outbox event.
 9. **Delete.** A tenant can delete its own document. `DELETE
    /v1/documents/{id}` removes the document row, its chunks and its blob;
    outbox events remain. The row stays if the blob delete fails, so the client
@@ -102,6 +104,9 @@ Tick a box only when a test or a recorded run proves it.
       `TestDeleteDocumentRejectsMalformedID`,
       `TestDeleteDocumentRequiresAPIKey`,
       `TestDeleteDocumentRemovesChunksAndKeepsOutbox`.
+- [x] An expired `PROCESSING` lease is returned to `PENDING` with one outbox
+      event; a live lease is left alone. `test_requeue_stale_resets_expired_processing_and_queues_one_event`
+      passes against real PostgreSQL.
 - [x] `make check`, `make test-integration` and `make smoke` pass. On 2026-12-09:
       `make check` passed 52 tests with 6 skipped; `make test-integration` passed
       all Go integration packages, 3 repository tests and 3 E2E tests;
@@ -127,8 +132,9 @@ the verification, not a rebuild.
 
 - **Product:** list documents with pagination; key rotation and revocation;
   rate limits and upload quotas; `document.indexed.v1` event and webhooks.
-- **Reliability:** backup and restore drill. Outbox and DLQ retention and the
-  `stratum-dlq` replay command are done (ticket 32).
+- **Reliability:** backup and restore drill. Outbox and DLQ retention, the
+  `stratum-dlq` replay command and stale-lease recovery are done (tickets 32
+  and 33).
 - **Quality:** 50-client k6 spike with p95, error rate and queue drain; search
   relevance set and RRF tuning; live OpenAI embeddings and extraction with a
   cost cap; OCR, malware scanning and PII redaction.
@@ -142,6 +148,7 @@ The 50-client k6 spike has run and is recorded in
 
 Ticket 30 called the delete endpoint a post-MVP follow-up. The user explicitly
 brought it into MVP scope on 2026-12-09; the ticket and this scope now match.
+Ticket 33 brings stale-lease recovery into MVP scope on 2026-12-10.
 
 ## Rules
 

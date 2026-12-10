@@ -14,6 +14,11 @@ Insert `documents` and `outbox_events` in one PostgreSQL transaction. A separate
 relay locks unpublished rows with `FOR UPDATE SKIP LOCKED`, publishes them,
 then sets `published_at` in the same transaction.
 
+The stale-lease sweeper uses the same pattern. It locks expired `PROCESSING`
+rows with `FOR UPDATE SKIP LOCKED`, resets them to `PENDING`, and inserts one
+replacement event in the same transaction. A crash cannot leave a reset row
+without an event.
+
 ## Consequences
 
 - Delivery is at-least-once. Consumers must be idempotent.

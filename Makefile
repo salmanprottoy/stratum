@@ -28,7 +28,7 @@ down:
 	$(COMPOSE) down -v --remove-orphans
 
 logs:
-	$(COMPOSE) logs -f api relay worker
+	$(COMPOSE) logs -f api relay worker sweeper
 
 ps:
 	$(COMPOSE) ps

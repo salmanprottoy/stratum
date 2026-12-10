@@ -65,6 +65,8 @@ class Settings:
     max_attempts: int = 3
     retry_base_seconds: float = 1.0
     claim_lease_seconds: int = 600
+    lease_sweep_seconds: int = 60
+    lease_sweep_batch: int = 100
     chunk_size: int = 1000
     chunk_overlap: int = 150
     max_document_bytes: int = 32 << 20
@@ -102,6 +104,8 @@ class Settings:
             max_attempts=_int("MAX_ATTEMPTS", 3),
             retry_base_seconds=_float("RETRY_BASE_SECONDS", 1.0),
             claim_lease_seconds=_int("CLAIM_LEASE_SECONDS", 600),
+            lease_sweep_seconds=_int("LEASE_SWEEP_SECONDS", 60),
+            lease_sweep_batch=_int("LEASE_SWEEP_BATCH", 100),
             chunk_size=_int("CHUNK_SIZE", 1000),
             chunk_overlap=_int("CHUNK_OVERLAP", 150),
             max_document_bytes=_int("MAX_DOCUMENT_BYTES", 32 << 20),
@@ -132,5 +136,11 @@ class Settings:
             raise ConfigError("EMBEDDING_DIM must be 1536 to match the schema")
         if self.max_attempts < 1:
             raise ConfigError("MAX_ATTEMPTS must be at least 1")
+        if self.claim_lease_seconds < 1:
+            raise ConfigError("CLAIM_LEASE_SECONDS must be at least 1")
+        if self.lease_sweep_seconds < 1:
+            raise ConfigError("LEASE_SWEEP_SECONDS must be at least 1")
+        if self.lease_sweep_batch < 1:
+            raise ConfigError("LEASE_SWEEP_BATCH must be at least 1")
         if self.chunk_overlap >= self.chunk_size:
             raise ConfigError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")

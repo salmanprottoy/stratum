@@ -102,7 +102,7 @@ trade-offs are recorded in [`docs/adr/`](docs/adr). The domain glossary is in
 
 ## Configuration
 
-The API, relay and worker read environment variables. The most important:
+The API, relay, worker and sweeper read environment variables. The most important:
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -118,9 +118,19 @@ The API, relay and worker read environment variables. The most important:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | – | Empty disables export |
 | `MAX_UPLOAD_BYTES` | 33554432 | API and worker |
 | `OUTBOX_RETENTION` | `720h` | Published outbox rows older than this are deleted; `0` keeps them |
+| `CLAIM_LEASE_SECONDS` | 600 | How long a `PROCESSING` claim stays live |
+| `LEASE_SWEEP_SECONDS` | 60 | How often the sweeper checks for expired claims |
+| `LEASE_SWEEP_BATCH` | 100 | Maximum documents requeued per sweep |
 
 On Azure, no static secret is used: `STORAGE_BACKEND=azure` and
 `BROKER_BACKEND=servicebus` authenticate with Workload Identity.
+
+An always-on sweeper next to the relay runs every `LEASE_SWEEP_SECONDS`;
+compose runs it as its own service. A `PROCESSING` document older than
+`CLAIM_LEASE_SECONDS` goes back to `PENDING`, and one new outbox event is queued
+in the same transaction. The relay publishes it. Keeping the sweeper outside
+the worker means KEDA can still scale workers to zero. `SKIP LOCKED` prevents
+multiple sweepers from taking the same row.
 
 ## Tests
 
