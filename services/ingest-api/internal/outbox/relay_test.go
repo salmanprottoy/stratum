@@ -14,12 +14,15 @@ import (
 )
 
 type fakeStore struct {
-	batch       *outbox.Batch
-	lockErr     error
-	markErr     error
-	marked      bool
-	released    bool
-	unpublished int64
+	batch        *outbox.Batch
+	lockErr      error
+	markErr      error
+	marked       bool
+	released     bool
+	unpublished  int64
+	prunedBefore time.Time
+	pruneCalls   int
+	pruned       chan time.Time
 }
 
 func (s *fakeStore) LockBatch(context.Context, int) (*outbox.Batch, error) {
@@ -34,6 +37,15 @@ func (s *fakeStore) MarkPublished(context.Context, *outbox.Batch) error {
 func (s *fakeStore) Release(context.Context, *outbox.Batch) { s.released = true }
 
 func (s *fakeStore) Unpublished(context.Context) (int64, error) { return s.unpublished, nil }
+
+func (s *fakeStore) PrunePublished(_ context.Context, before time.Time) (int64, error) {
+	s.pruneCalls++
+	s.prunedBefore = before
+	if s.pruned != nil {
+		s.pruned <- before
+	}
+	return 3, nil
+}
 
 type fakePublisher struct {
 	events []broker.Event
@@ -122,5 +134,58 @@ func TestTickReportsLockErrors(t *testing.T) {
 	relay := &outbox.Relay{Store: store, Publisher: &fakePublisher{}, BatchSize: 10}
 	if _, err := relay.Tick(context.Background()); err == nil {
 		t.Fatal("expected the lock error")
+	}
+}
+
+func TestPruneOnceUsesTheRetentionWindow(t *testing.T) {
+	store := &fakeStore{}
+	relay := &outbox.Relay{Store: store, Publisher: &fakePublisher{}, Retention: 24 * time.Hour}
+
+	n, err := relay.PruneOnce(context.Background())
+	if err != nil || n != 3 {
+		t.Fatalf("PruneOnce = %d, %v; want 3, nil", n, err)
+	}
+	if store.pruneCalls != 1 {
+		t.Fatalf("prune calls = %d, want 1", store.pruneCalls)
+	}
+	want := time.Now().Add(-24 * time.Hour)
+	if delta := store.prunedBefore.Sub(want); delta < -time.Minute || delta > time.Minute {
+		t.Fatalf("cutoff = %v, want about %v", store.prunedBefore, want)
+	}
+}
+
+func TestPruneOnceIsDisabledWithoutRetention(t *testing.T) {
+	store := &fakeStore{}
+	relay := &outbox.Relay{Store: store, Publisher: &fakePublisher{}}
+
+	n, err := relay.PruneOnce(context.Background())
+	if err != nil || n != 0 {
+		t.Fatalf("PruneOnce = %d, %v; want 0, nil", n, err)
+	}
+	if store.pruneCalls != 0 {
+		t.Fatalf("prune calls = %d, want 0", store.pruneCalls)
+	}
+}
+
+func TestRunPrunesOnStart(t *testing.T) {
+	store := &fakeStore{pruned: make(chan time.Time, 1)}
+	relay := &outbox.Relay{
+		Store:     store,
+		Publisher: &fakePublisher{},
+		Retention: time.Hour,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- relay.Run(ctx) }()
+
+	select {
+	case <-store.pruned:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("relay did not prune at startup")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 }

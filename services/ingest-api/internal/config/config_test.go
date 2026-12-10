@@ -3,6 +3,7 @@ package config_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/config"
 )
@@ -31,6 +32,31 @@ func TestLoadAcceptsTheLocalDefaults(t *testing.T) {
 	}
 	if cfg.MaxUploadBytes != 32<<20 {
 		t.Fatalf("max upload = %d", cfg.MaxUploadBytes)
+	}
+	if cfg.OutboxRetention != 720*time.Hour {
+		t.Fatalf("outbox retention = %v, want 720h", cfg.OutboxRetention)
+	}
+}
+
+func TestLoadRelayReadsOutboxRetention(t *testing.T) {
+	setValid(t)
+	t.Setenv("OUTBOX_RETENTION", "24h")
+
+	cfg, err := config.LoadRelay()
+	if err != nil {
+		t.Fatalf("LoadRelay: %v", err)
+	}
+	if cfg.OutboxRetention != 24*time.Hour {
+		t.Fatalf("outbox retention = %v, want 24h", cfg.OutboxRetention)
+	}
+}
+
+func TestLoadRelayRejectsInvalidOutboxRetention(t *testing.T) {
+	setValid(t)
+	t.Setenv("OUTBOX_RETENTION", "soon")
+
+	if _, err := config.LoadRelay(); err == nil || !strings.Contains(err.Error(), "OUTBOX_RETENTION") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

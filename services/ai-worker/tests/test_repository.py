@@ -45,6 +45,38 @@ async def seed_document(dsn: str) -> tuple:
     return tenant_id, document_id
 
 
+async def mark_failed(dsn: str, document_id, error_code: str = "blob_unavailable") -> None:
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            """
+            UPDATE documents
+               SET status = 'FAILED', error_code = $2, processing_started_at = NOW()
+             WHERE id = $1
+            """,
+            document_id,
+            error_code,
+        )
+    finally:
+        await connection.close()
+
+
+async def delete_tenants(dsn: str, tenant_ids: list) -> None:
+    if not tenant_ids:
+        return
+    connection = await asyncpg.connect(dsn)
+    try:
+        await connection.execute(
+            "DELETE FROM outbox_events WHERE tenant_id = ANY($1::uuid[])",
+            tenant_ids,
+        )
+        await connection.execute(
+            "DELETE FROM tenants WHERE id = ANY($1::uuid[])", tenant_ids
+        )
+    finally:
+        await connection.close()
+
+
 async def test_claim_complete_and_duplicate_delivery() -> None:
     dsn = os.environ["TEST_DATABASE_URL"]
     tenant_id, document_id = await seed_document(dsn)
@@ -81,6 +113,7 @@ async def test_claim_complete_and_duplicate_delivery() -> None:
         assert status == "INDEXED"
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_retry_replaces_the_chunk_set() -> None:
@@ -107,6 +140,7 @@ async def test_retry_replaces_the_chunk_set() -> None:
         assert json.loads(rows[0]["entities"]) == ["Acme"]
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_fail_marks_the_document() -> None:
@@ -128,6 +162,7 @@ async def test_fail_marks_the_document() -> None:
         assert row["error_code"] == "pdf_parse_failed"
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 class DeletingMetadata:
@@ -149,6 +184,107 @@ class DeletingMetadata:
         finally:
             await connection.close()
         return Metadata(title="Invoice", summary="deleted mid-flight", entities=["Invoice"])
+
+
+async def test_requeue_returns_a_failed_document_to_pending_and_queues_the_event() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    await mark_failed(dsn, document_id)
+    payload = b'{"payload":{"document_id":"replay"}}'
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert await repo.requeue(document_id, tenant_id, "corr-1", "", payload) is True
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                """
+                SELECT status, error_code, processing_started_at
+                  FROM documents WHERE id = $1
+                """,
+                document_id,
+            )
+            queued = await connection.fetch(
+                """
+                SELECT payload, correlation_id, published_at
+                  FROM outbox_events WHERE tenant_id = $1
+                """,
+                tenant_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "PENDING"
+        assert row["error_code"] is None
+        assert row["processing_started_at"] is None
+        assert len(queued) == 1
+        assert queued[0]["correlation_id"] == "corr-1"
+        assert queued[0]["published_at"] is None
+        assert json.loads(queued[0]["payload"]) == json.loads(payload)
+
+        assert await repo.requeue(document_id, tenant_id, "corr-2", "", payload) is False
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_requeue_is_tenant_scoped() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    other_tenant_id, _ = await seed_document(dsn)
+    await mark_failed(dsn, document_id)
+    payload = b'{"payload":{"document_id":"replay"}}'
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert (
+            await repo.requeue(document_id, other_tenant_id, "corr-1", "", payload)
+            is False
+        )
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            status = await connection.fetchval(
+                "SELECT status FROM documents WHERE id = $1", document_id
+            )
+            queued = await connection.fetchval(
+                "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tenant_id
+            )
+        finally:
+            await connection.close()
+        assert status == "FAILED"
+        assert queued == 0
+
+        assert await repo.requeue(document_id, tenant_id, "corr-1", "", payload) is True
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id, other_tenant_id])
+
+
+async def test_requeue_keeps_an_indexed_document() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        await repo.claim(document_id, tenant_id)
+        await repo.complete(document_id, tenant_id, [(0, "hello", [0.1] * 1536)], {})
+
+        assert await repo.requeue(document_id, tenant_id, "corr-1", "", b"{}") is False
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code FROM documents WHERE id = $1", document_id
+            )
+            queued = await connection.fetchval(
+                "SELECT count(*) FROM outbox_events WHERE tenant_id = $1", tenant_id
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "INDEXED"
+        assert row["error_code"] is None
+        assert queued == 0
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_deleted_during_processing_is_dead_lettered_and_worker_continues() -> None:
@@ -211,3 +347,4 @@ async def test_deleted_during_processing_is_dead_lettered_and_worker_continues()
         assert chunks >= 1
     finally:
         await repo.close()
+        await delete_tenants(dsn, [tenant_id, other_tenant_id])

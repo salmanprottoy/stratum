@@ -127,8 +127,8 @@ the verification, not a rebuild.
 
 - **Product:** list documents with pagination; key rotation and revocation;
   rate limits and upload quotas; `document.indexed.v1` event and webhooks.
-- **Reliability:** outbox and DLQ retention plus a replay command; backup and
-  restore drill; lease sweeper for a crashed worker.
+- **Reliability:** backup and restore drill. Outbox and DLQ retention and the
+  `stratum-dlq` replay command are done (ticket 32).
 - **Quality:** 50-client k6 spike with p95, error rate and queue drain; search
   relevance set and RRF tuning; live OpenAI embeddings and extraction with a
   cost cap; OCR, malware scanning and PII redaction.

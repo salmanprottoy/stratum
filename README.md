@@ -117,6 +117,7 @@ The API, relay and worker read environment variables. The most important:
 | `LLM_PROVIDER` | `fake` | Worker only |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | – | Empty disables export |
 | `MAX_UPLOAD_BYTES` | 33554432 | API and worker |
+| `OUTBOX_RETENTION` | `720h` | Published outbox rows older than this are deleted; `0` keeps them |
 
 On Azure, no static secret is used: `STORAGE_BACKEND=azure` and
 `BROKER_BACKEND=servicebus` authenticate with Workload Identity.
@@ -132,6 +133,59 @@ The unit suites use real Go code with in-memory adapters. Mocks are limited to
 the LLM/embedding provider and the broker. Integration tests run against the
 compose stack and skip when `TEST_DATABASE_URL` is unset.
 
+## Dead letters and retention
+
+Failed events stay on the Kafka `<topic>.dlq` topic for 30 days. On the local
+stack, list and replay them from the repository root. The targets run a
+one-shot worker container, so the broker name resolves on the compose network:
+
+```bash
+make dlq-list
+make dlq-replay DOCUMENT=<document_id>
+make dlq-replay ALL=1
+make dlq-replay ALL=1 DRY=1
+```
+
+A bare `make dlq-replay` exits with an error; set `DOCUMENT` or `ALL=1`.
+
+`make dlq-list` reads one page and does not commit an offset. If events
+remain, it prints a cursor on stderr:
+
+```text
+showing 100 of at least 120; continue with --after 0:100
+```
+
+Run the next page with `AFTER=0:100 make dlq-list`. `LIMIT` sets the page size.
+A cursor is a comma-separated `PARTITION:OFFSET` list and names the first event
+of the next page. A timed-out page says so on stderr and prints the cursor when
+one exists, so a partial list never looks complete.
+
+`make dlq-replay ALL=1` follows the cursor and walks the whole topic, page by
+page. `make dlq-replay DOCUMENT=<id>` scans pages until it finds that document,
+so an event beyond the first page is reachable. `DRY=1` queues nothing and does
+not query document state; it counts the parseable events that would be
+attempted. Run without `DRY=1` for the final skip summary.
+
+If a read does not reach the DLQ end, replay marks the walk incomplete, prints
+the cursor when available, and exits nonzero. Retry with `TIMEOUT=30` (or
+`--timeout`), or resume with `AFTER`. A list that reads nothing before the
+timeout also exits nonzero.
+
+Replay returns a `FAILED` document to `PENDING` and queues a new outbox event
+in the same transaction. The relay publishes it, so a crash cannot leave the
+document `PENDING` without an event. A document that is `PENDING`, `INDEXED` or
+otherwise not `FAILED` is skipped. A second `ALL=1` run therefore adds no
+outbox rows and prints a reason, for example:
+
+```text
+replayed 0; skipped 120; failed 0
+skipped 120: document is not FAILED (already PENDING, INDEXED, in flight or missing)
+```
+
+The relay deletes published outbox rows older than `OUTBOX_RETENTION` (720h by
+default; `0` keeps every row). Unpublished rows are never deleted. Service Bus
+sets a 30-day default message TTL, so its dead letters expire too.
+
 ## Known limits (v0.1.0)
 
 - Uploads are buffered in memory up to `MAX_UPLOAD_BYTES` so the checksum can
@@ -144,6 +198,8 @@ compose stack and skip when `TEST_DATABASE_URL` is unset.
 - Tracing covers the upload, outbox publish and worker process spans. Span
   attributes are basic; there is no per-chunk span yet.
 - `document.indexed.v1` is defined but not published yet.
+- `stratum-dlq` supports the Kafka backend. A native Service Bus DLQ is read
+  and replayed from the Azure portal or Service Bus Explorer.
 - The search SLO measures API time. The embedding-provider call is measured
   separately (ADR-009).
 - pgxpool does not expose a live waiter count, so the pool metric is

@@ -41,6 +41,8 @@ spec:
               value: ":9090"
             - name: RELAY_POLL_INTERVAL
               value: {{ .Values.relay.pollInterval | quote }}
+            - name: OUTBOX_RETENTION
+              value: {{ .Values.relay.outboxRetention | quote }}
           readinessProbe:
             tcpSocket:
               port: metrics
