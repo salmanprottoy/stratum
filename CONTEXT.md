@@ -14,7 +14,10 @@
 | **Envelope** | The wire format around every event: IDs, tenant, correlation, trace context, time and payload. |
 | **Attempt** | One delivery of one event to the worker, counted from 1. |
 | **Dead-letter queue (DLQ)** | Where poison messages go after the attempt limit or a permanent failure. |
+| **Replay** | An operator action that returns a `FAILED` document to `PENDING` and queues a new outbox event in one transaction. |
+| **Retention** | The age after which published outbox rows and dead-letter messages are deleted. |
 | **Claim** | The atomic `PENDING -> PROCESSING` transition that gives one worker a lease on a document. |
+| **Lease sweep** | Recovering a document whose `PROCESSING` lease expired by returning it to `PENDING` with a new outbox event. |
 | **Extraction** | Text plus structured metadata (`title`, `summary`, `language`, `document_type`, `entities`). |
 | **Hybrid search** | Full-text and vector retrieval fused with Reciprocal Rank Fusion. |
 
@@ -43,4 +46,6 @@ PENDING --claim--> PROCESSING --complete--> INDEXED
    +--permanent error? only after a claim, so FAILED is always preceded by PROCESSING
 ```
 
-`FAILED` is terminal for v0.1.0. A retry endpoint is future work.
+`FAILED` is terminal for the worker. An operator can replay it with
+`stratum-dlq replay`, which returns the row to `PENDING` and queues a new
+outbox event in one transaction. A client-facing retry endpoint is future work.

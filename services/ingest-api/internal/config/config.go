@@ -37,6 +37,7 @@ type Config struct {
 	MaxUploadBytes    int64
 	RelayBatchSize    int
 	RelayPollInterval time.Duration
+	OutboxRetention   time.Duration
 	MigrationsDir     string
 }
 
@@ -104,6 +105,7 @@ func fromEnv() (Config, error) {
 		MaxUploadBytes:          32 << 20,
 		RelayBatchSize:          50,
 		RelayPollInterval:       500 * time.Millisecond,
+		OutboxRetention:         720 * time.Hour,
 		MigrationsDir:           env("MIGRATIONS_DIR", "migrations"),
 	}
 	if raw := os.Getenv("MAX_UPLOAD_BYTES"); raw != "" {
@@ -126,6 +128,13 @@ func fromEnv() (Config, error) {
 			return Config{}, errors.New("RELAY_POLL_INTERVAL must be a positive duration")
 		}
 		cfg.RelayPollInterval = d
+	}
+	if raw := os.Getenv("OUTBOX_RETENTION"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return Config{}, errors.New("OUTBOX_RETENTION must be a non-negative duration")
+		}
+		cfg.OutboxRetention = d
 	}
 	return cfg, nil
 }

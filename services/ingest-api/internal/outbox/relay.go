@@ -30,6 +30,7 @@ type Store interface {
 	MarkPublished(ctx context.Context, b *Batch) error
 	Release(ctx context.Context, b *Batch)
 	Unpublished(ctx context.Context) (int64, error)
+	PrunePublished(ctx context.Context, before time.Time) (int64, error)
 }
 
 // Observer receives relay metrics without coupling the loop to Prometheus.
@@ -48,6 +49,9 @@ type Relay struct {
 	Log        *slog.Logger
 	Observer   Observer
 	MaxBackoff time.Duration
+	// Retention deletes published rows older than this. Zero keeps every row.
+	Retention     time.Duration
+	PruneInterval time.Duration
 }
 
 // Run ticks until the context is cancelled.
@@ -64,6 +68,19 @@ func (r *Relay) Run(ctx context.Context) error {
 	log := r.Log
 	if log == nil {
 		log = slog.Default()
+	}
+
+	if r.Retention > 0 {
+		if n, err := r.PruneOnce(ctx); err != nil {
+			log.Error("outbox prune failed", "error", err)
+		} else if n > 0 {
+			log.Info("outbox pruned", "rows", n, "retention", r.Retention)
+		}
+		interval := r.PruneInterval
+		if interval <= 0 {
+			interval = time.Hour
+		}
+		go r.pruneLoop(ctx, interval, log)
 	}
 
 	backoff := r.Interval
@@ -99,6 +116,29 @@ func (r *Relay) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return nil
 			case <-time.After(r.Interval):
+			}
+		}
+	}
+}
+
+// PruneOnce deletes published rows older than the retention window.
+func (r *Relay) PruneOnce(ctx context.Context) (int64, error) {
+	if r.Retention <= 0 {
+		return 0, nil
+	}
+	return r.Store.PrunePublished(ctx, time.Now().UTC().Add(-r.Retention))
+}
+
+func (r *Relay) pruneLoop(ctx context.Context, interval time.Duration, log *slog.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := r.PruneOnce(ctx); err != nil && ctx.Err() == nil {
+				log.Error("outbox prune failed", "error", err)
 			}
 		}
 	}

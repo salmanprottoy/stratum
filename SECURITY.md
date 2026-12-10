@@ -19,8 +19,11 @@ endpoint, a reproduction, and the impact.
 
 ## Credentials
 
-- API keys are stored as SHA-256 digests in `tenant_api_keys`. The plaintext is
-  printed once by `seed` and never persisted.
+- Generated API keys are 32 random bytes (256 bits). They are stored as
+  SHA-256 digests in `tenant_api_keys` for a fast, deterministic lookup. This is
+  not password storage; a slow hash is unnecessary at this entropy. The
+  plaintext is printed once by `seed` and never persisted. Do not register a
+  human-chosen key outside local demos.
 - Local Azurite uses the public emulator key. It is not a secret.
 - Azure deployments use Workload Identity (OIDC). No connection strings are
   mounted into pods. `DefaultAzureCredential` is used in Go and Python, and KEDA

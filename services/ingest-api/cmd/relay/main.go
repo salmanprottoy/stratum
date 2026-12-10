@@ -69,6 +69,7 @@ func main() {
 		Publisher: publisher,
 		BatchSize: cfg.RelayBatchSize,
 		Interval:  cfg.RelayPollInterval,
+		Retention: cfg.OutboxRetention,
 		Log:       logger,
 		Observer:  metrics,
 	}

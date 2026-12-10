@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 stratum-worker = "stratum_worker.__main__:main"
+stratum-dlq = "stratum_worker.dlq:main"
 
 [project.optional-dependencies]
 dev = [

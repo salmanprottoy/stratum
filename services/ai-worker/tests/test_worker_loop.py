@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 
-from stratum_worker.consumer import WorkerLoop
+import pytest
+
+from stratum_worker.consumer import WorkerLoop, run
 from stratum_worker.pipeline import ACK, Outcome
 from tests.fakes import FakeDelivery, FakePipeline, FakeRepo, make_event
 
@@ -46,15 +48,35 @@ def test_retry_exhaustion_fails_and_dead_letters() -> None:
     assert delivery.retried is None
 
 
-def test_busy_document_is_never_failed() -> None:
+def test_busy_document_is_rescheduled_without_counting_against_max_attempts() -> None:
     repo = FakeRepo()
     delivery = FakeDelivery(make_event(b"data"), attempt=3)
     asyncio.run(loop_with(Outcome("retry", "document_busy"), repo=repo).handle(delivery))
 
-    assert delivery.retried is not None
-    assert delivery.retried[0] == 4
+    assert delivery.rescheduled is not None
+    assert delivery.rescheduled >= 30.0
+    assert delivery.retried is None
     assert delivery.dead is None
     assert repo.failed == []
+
+
+def test_run_stops_the_broker_if_start_fails() -> None:
+    class BrokenBroker:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        async def start(self) -> None:
+            raise RuntimeError("start failed")
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    broker = BrokenBroker()
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run(broker, loop_with(ACK)))
+
+    assert broker.stopped is True
 
 
 def test_dead_letter_settles_without_failing_again() -> None:

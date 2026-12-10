@@ -46,6 +46,11 @@ func TestTickDrainsRealOutboxRows(t *testing.T) {
 	if _, err := pool.Exec(ctx, `TRUNCATE tenants CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
+	// outbox_events has no foreign key to tenants, so TRUNCATE CASCADE does
+	// not clear it. Start from a known empty table.
+	if _, err := pool.Exec(ctx, `TRUNCATE outbox_events`); err != nil {
+		t.Fatalf("truncate outbox: %v", err)
+	}
 
 	tenantID := uuid.New()
 	if _, err := pool.Exec(ctx,
@@ -87,5 +92,81 @@ func TestTickDrainsRealOutboxRows(t *testing.T) {
 	}
 	if unpublished != 0 {
 		t.Fatalf("%d rows still unpublished; MarkPublished did not commit", unpublished)
+	}
+}
+
+func TestPrunePublishedRemovesOnlyExpiredRows(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	defer pool.Close()
+	if _, err := migrate.Up(ctx, pool, "../../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE outbox_events`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	now := time.Now().UTC()
+	old := now.Add(-30 * 24 * time.Hour)
+	recent := now.Add(-time.Hour)
+
+	insert := func(id uuid.UUID, createdAt time.Time, publishedAt *time.Time) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO outbox_events
+				(id, tenant_id, event_type, correlation_id, trace_parent, payload, created_at, published_at)
+			VALUES ($1, $2, 'document.uploaded.v1', 'corr', '', '{}'::jsonb, $3, $4)`,
+			id, uuid.New(), createdAt, publishedAt); err != nil {
+			t.Fatalf("outbox insert: %v", err)
+		}
+	}
+
+	expiredPublished := uuid.New()
+	oldUnpublished := uuid.New()
+	recentPublished := uuid.New()
+	insert(expiredPublished, old, &old)
+	insert(oldUnpublished, old, nil)
+	insert(recentPublished, recent, &recent)
+
+	store := &outbox.PGStore{Pool: pool}
+	deleted, err := store.PrunePublished(ctx, now.Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("PrunePublished: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT id FROM outbox_events`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	remaining := map[uuid.UUID]bool{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		remaining[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	if remaining[expiredPublished] {
+		t.Fatal("expired published row was kept")
+	}
+	if !remaining[oldUnpublished] {
+		t.Fatal("unpublished row was deleted")
+	}
+	if !remaining[recentPublished] {
+		t.Fatal("recent published row was deleted")
 	}
 }

@@ -99,13 +99,16 @@ services:
       retries: 20
 
   # Kafka has no broker-side DLQ; the worker owns the retry and dlq topics.
+  # The DLQ keeps messages for 30 days.
   redpanda-init:
     image: redpandadata/redpanda:v24.3.18
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
         rpk topic create documents.uploaded.v1 documents.uploaded.v1.retry
-        documents.uploaded.v1.dlq --brokers redpanda:9092 || true
+        documents.uploaded.v1.dlq --brokers redpanda:9092 || true;
+        rpk topic alter-config documents.uploaded.v1.dlq
+        --set retention.ms=2592000000 --brokers redpanda:9092
     depends_on:
       redpanda:
         condition: service_healthy
@@ -208,6 +211,7 @@ services:
       BLOB_CONTAINER: documents
       EMBEDDING_PROVIDER: fake
       LLM_PROVIDER: fake
+      CLAIM_LEASE_SECONDS: "600"
       METRICS_PORT: "9090"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
     ports:
@@ -220,6 +224,30 @@ services:
       pgbouncer:
         condition: service_started
       azurite:
+        condition: service_started
+    restart: unless-stopped
+
+  # Always-on, so KEDA can scale the worker to zero without losing recovery.
+  sweeper:
+    build:
+      context: ..
+      dockerfile: services/ai-worker/Dockerfile
+    image: stratum/ai-worker:dev
+    command: ["python", "-m", "stratum_worker.sweeper"]
+    environment:
+      DATABASE_URL: *database-url
+      STORAGE_BACKEND: azurite
+      STORAGE_CONNECTION_STRING: *azurite-connection
+      BLOB_CONTAINER: documents
+      EMBEDDING_PROVIDER: fake
+      LLM_PROVIDER: fake
+      CLAIM_LEASE_SECONDS: "600"
+      LEASE_SWEEP_SECONDS: "60"
+      LEASE_SWEEP_BATCH: "100"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
         condition: service_started
     restart: unless-stopped
 

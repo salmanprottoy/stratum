@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
-from azure.identity import DefaultAzureCredential
-from azure.servicebus import ServiceBusClient
+from azure.identity.aio import DefaultAzureCredential
+from azure.servicebus import ServiceBusMessage
+from azure.servicebus.aio import ServiceBusClient
 
 from .config import Settings
 from .events import DocumentUploaded, InvalidEvent, parse_document_uploaded
@@ -24,7 +26,8 @@ class Delivery:
     """One broker message plus the ways to settle it.
 
     ack: remove the message.
-    retry: schedule the same event again with an incremented attempt count.
+    retry: schedule a transient failure with an incremented attempt count.
+    reschedule: delay a busy document without using a delivery attempt.
     dead_letter: park the message for an operator.
     """
 
@@ -32,6 +35,7 @@ class Delivery:
     attempt: int
     ack: Callable[[], Awaitable[None]]
     retry: Callable[[int, float], Awaitable[None]]
+    reschedule: Callable[[float], Awaitable[None]]
     dead_letter: Callable[[str], Awaitable[None]]
 
 
@@ -64,11 +68,11 @@ class WorkerLoop:
 
         if outcome.action == "retry":
             if code == "document_busy":
-                # Another worker holds a live lease. Failing the document here
-                # would corrupt state while that worker is still indexing it.
-                # Retry with a long delay and never count it as poison.
+                # Another worker holds a live lease. Never abandon this message
+                # on Service Bus: every abandon uses a delivery and can dead-letter
+                # a document that is still indexing. Reschedule a fresh copy.
                 delay = max(30.0, self.retry_base_seconds * (2 ** (delivery.attempt - 1)))
-                await delivery.retry(delivery.attempt + 1, delay)
+                await delivery.reschedule(delay)
                 return
             if delivery.attempt >= self.max_attempts:
                 await self.repo.fail(
@@ -157,6 +161,11 @@ class KafkaBroker:
                 retry=lambda next_attempt, delay, m=message: self._retry(
                     m, next_attempt, delay
                 ),
+                # A busy lease is not a failed delivery. Keep the same
+                # attempt count when the retry topic carries the event.
+                reschedule=lambda delay, m=message, a=attempt: self._retry(
+                    m, a, delay
+                ),
                 dead_letter=lambda code, m=message: self._dead_letter(m, code),
             )
 
@@ -198,7 +207,7 @@ class KafkaBroker:
 
 
 class ServiceBusBroker:
-    """Azure Service Bus adapter with native abandon and dead-letter."""
+    """Azure Service Bus adapter with native abandon, scheduling and dead-letter."""
 
     def __init__(self, fully_qualified_namespace: str, queue: str) -> None:
         self.fqdn = fully_qualified_namespace
@@ -206,33 +215,46 @@ class ServiceBusBroker:
         self._credential: DefaultAzureCredential | None = None
         self._client: ServiceBusClient | None = None
         self._receiver = None
+        self._sender = None
 
     async def start(self) -> None:
         self._credential = DefaultAzureCredential()
         self._client = ServiceBusClient(self.fqdn, self._credential)
-        self._receiver = self._client.get_queue_receiver(
+        receiver = self._client.get_queue_receiver(
             queue_name=self.queue, max_wait_time=5
         )
-        await self._receiver.__aenter__()
+        sender = self._client.get_queue_sender(queue_name=self.queue)
+        await receiver.__aenter__()
+        self._receiver = receiver
+        await sender.__aenter__()
+        self._sender = sender
 
     async def stop(self) -> None:
+        if self._sender is not None:
+            await self._sender.__aexit__(None, None, None)
+            self._sender = None
         if self._receiver is not None:
             await self._receiver.__aexit__(None, None, None)
+            self._receiver = None
         if self._client is not None:
             await self._client.close()
+            self._client = None
         if self._credential is not None:
             await self._credential.close()
+            self._credential = None
 
     async def messages(self) -> AsyncIterator[Delivery]:
         if self._receiver is None:
             raise RuntimeError("broker is not started")
         while True:
+            # Process one message at a time. Prefetched messages would wait
+            # behind the current pipeline and can lose their peek lock.
             batch = await self._receiver.receive_messages(
-                max_message_count=10, max_wait_time=5
+                max_message_count=1, max_wait_time=5
             )
             for message in batch:
                 attempt = max(1, int(message.delivery_count or 1))
-                body = message.body if isinstance(message.body, bytes) else bytes(message.body)
+                body = _message_body(message)
                 try:
                     event = parse_document_uploaded(body)
                 except InvalidEvent as exc:
@@ -244,10 +266,26 @@ class ServiceBusBroker:
                     attempt=attempt,
                     ack=lambda m=message: self._receiver.complete_message(m),
                     retry=lambda _next, _delay, m=message: self._receiver.abandon_message(m),
+                    reschedule=lambda delay, m=message: self._reschedule(m, delay),
                     dead_letter=lambda code, m=message: self._receiver.dead_letter_message(
                         m, reason=code
                     ),
                 )
+
+    async def _reschedule(self, message, delay: float) -> None:
+        """Delay a busy event without using a delivery attempt.
+
+        Abandoning increments the Service Bus delivery count. A scheduled copy
+        starts again at 1, so a live lease cannot dead-letter a document that is
+        still indexing. Schedule first, then complete the original.
+        """
+        if self._sender is None or self._receiver is None:
+            raise RuntimeError("broker is not started")
+        await self._sender.schedule_messages(
+            _retry_copy(message),
+            datetime.now(timezone.utc) + timedelta(seconds=delay),
+        )
+        await self._receiver.complete_message(message)
 
 
 def build_broker(settings: Settings) -> KafkaBroker | ServiceBusBroker:
@@ -257,8 +295,8 @@ def build_broker(settings: Settings) -> KafkaBroker | ServiceBusBroker:
 
 
 async def run(broker, worker: WorkerLoop) -> None:
-    await broker.start()
     try:
+        await broker.start()
         async for delivery in broker.messages():
             try:
                 await worker.handle(delivery)
@@ -266,6 +304,39 @@ async def run(broker, worker: WorkerLoop) -> None:
                 logger.exception("failed to settle message")
     finally:
         await broker.stop()
+
+
+def _message_body(message) -> bytes:
+    body = message.body
+    if isinstance(body, bytes):
+        return body
+    if isinstance(body, str):
+        return body.encode()
+    if isinstance(body, (bytearray, memoryview)):
+        return bytes(body)
+    if isinstance(body, Iterable):
+        chunks: list[bytes] = []
+        for chunk in body:
+            if isinstance(chunk, str):
+                chunks.append(chunk.encode())
+            elif isinstance(chunk, (bytes, bytearray, memoryview)):
+                chunks.append(bytes(chunk))
+            else:
+                raise TypeError("Service Bus body chunks must be bytes or str")
+        return b"".join(chunks)
+    return bytes(body)
+
+
+def _retry_copy(message) -> ServiceBusMessage:
+    copy = ServiceBusMessage(_message_body(message))
+    if message.correlation_id:
+        copy.correlation_id = str(message.correlation_id)
+    copy.content_type = message.content_type
+    copy.subject = message.subject
+    copy.application_properties = dict(message.application_properties or {})
+    if message.time_to_live is not None:
+        copy.time_to_live = message.time_to_live
+    return copy
 
 
 def _headers(raw) -> dict[str, bytes]:

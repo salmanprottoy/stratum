@@ -4,6 +4,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -147,6 +149,29 @@ func TestGetDocumentHidesOtherTenants(t *testing.T) {
 	}
 	if _, err := db.GetDocument(ctx, other, doc.ID); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("cross-tenant err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestAuthenticateFindsTheTenantAndRejectsUnknownKeys(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	key := "sk_stratum_" + strings.Repeat("a", 64)
+	sum := sha256.Sum256([]byte(key))
+	if _, err := admin.Exec(ctx,
+		`INSERT INTO tenant_api_keys (key_hash, tenant_id) VALUES ($1, $2)`,
+		hex.EncodeToString(sum[:]), tenantID); err != nil {
+		t.Fatalf("insert api key: %v", err)
+	}
+
+	got, err := db.Authenticate(ctx, key)
+	if err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	if got != tenantID {
+		t.Fatalf("tenant = %s, want %s", got, tenantID)
+	}
+
+	if _, err := db.Authenticate(ctx, key+"x"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown key err = %v, want ErrNotFound", err)
 	}
 }
 

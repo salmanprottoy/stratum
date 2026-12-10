@@ -51,6 +51,8 @@ spec:
               value: {{ .Values.llm.model | quote }}
             - name: MAX_ATTEMPTS
               value: "3"
+            - name: CLAIM_LEASE_SECONDS
+              value: {{ .Values.worker.claimLeaseSeconds | quote }}
           readinessProbe:
             tcpSocket:
               port: metrics
@@ -68,3 +70,15 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
