@@ -122,6 +122,15 @@ Tick a box only when a test or a recorded run proves it.
       key, private key or API secret. The only credentials are the public
       Azurite emulator key and the documented local demo API key.
 
+## Release
+
+Stratum `v0.1.0` is a source-only release:
+[GitHub release](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0).
+It does not publish container images or deploy Azure resources. The
+[release notes](releases/v0.1.0-notes.md) and
+[checklist](releases/v0.1.0-checklist.md) record the verification. The k6
+numbers are a pre-release baseline, not a release measurement.
+
 ## Parked after MVP
 
 Do not start these until the acceptance criteria pass. Use the existing ticket,
@@ -143,9 +152,6 @@ the verification, not a rebuild.
   is in [`deploy/aks-servicebus-runbook.md`](deploy/aks-servicebus-runbook.md);
   it has not been run.
 - **Observability:** dashboard review and SLO alert tuning.
-- **Release:** `v0.1.0` tag and release notes with measured numbers.
-  Draft: [`releases/v0.1.0-checklist.md`](releases/v0.1.0-checklist.md) and
-  [`releases/v0.1.0-notes.md`](releases/v0.1.0-notes.md).
 
 The 50-client k6 spike has run and is recorded in
 `docs/benchmarks/2026-12-09-k6-spike.md`; its rollout and tuning remain parked.

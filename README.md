@@ -14,6 +14,10 @@ recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-0
 The kind/KEDA run, Terraform apply, a live Service Bus run and AKS deployment
 are parked after the MVP.
 
+**Release:** [v0.1.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
+is a source-only release. It does not publish container images or deploy Azure
+resources.
+
 The MVP scope and acceptance criteria are in [`docs/mvp.md`](docs/mvp.md).
 
 ## Quickstart
