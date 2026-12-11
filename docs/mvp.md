@@ -139,9 +139,13 @@ the verification, not a rebuild.
   relevance set and RRF tuning; live OpenAI embeddings and extraction with a
   cost cap; OCR, malware scanning and PII redaction.
 - **Deployment:** Helm install, kind and KEDA scale run, Terraform plan and
-  apply, live Service Bus, HA and multi-region.
+  apply, live Service Bus, HA and multi-region. The AKS and Service Bus plan
+  is in [`deploy/aks-servicebus-runbook.md`](deploy/aks-servicebus-runbook.md);
+  it has not been run.
 - **Observability:** dashboard review and SLO alert tuning.
 - **Release:** `v0.1.0` tag and release notes with measured numbers.
+  Draft: [`releases/v0.1.0-checklist.md`](releases/v0.1.0-checklist.md) and
+  [`releases/v0.1.0-notes.md`](releases/v0.1.0-notes.md).
 
 The 50-client k6 spike has run and is recorded in
 `docs/benchmarks/2026-12-09-k6-spike.md`; its rollout and tuning remain parked.
