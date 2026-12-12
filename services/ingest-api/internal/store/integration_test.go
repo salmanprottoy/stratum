@@ -441,6 +441,54 @@ func TestSearchTextMatchesStemmedLexeme(t *testing.T) {
 	}
 }
 
+func TestSearchVectorRecallsASmallTenantAmongMany(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	fake := &embed.Fake{Dim: 1536}
+	vectors, err := fake.Embed(ctx, []string{"closest", "small tenant only"})
+	if err != nil {
+		t.Fatalf("embed: %v", err)
+	}
+
+	largeTenant := uuid.New()
+	if _, err := admin.Exec(ctx,
+		`INSERT INTO tenants (id, slug) VALUES ($1, $2)`, largeTenant, "large-"+largeTenant.String()[:8]); err != nil {
+		t.Fatalf("insert large tenant: %v", err)
+	}
+	largeDoc := sampleDocument(largeTenant, "idem-large-tenant")
+	if err := db.InsertDocumentWithOutbox(ctx, largeDoc, sampleEvent(largeTenant)); err != nil {
+		t.Fatalf("insert large document: %v", err)
+	}
+	// The large tenant owns every nearest neighbour of the query. A plain
+	// HNSW scan filtered after the fact cannot reach the small tenant's chunk.
+	for i := 0; i < 200; i++ {
+		if _, err := admin.Exec(ctx, `
+			INSERT INTO document_chunks (tenant_id, document_id, chunk_index, content, embedding)
+			VALUES ($1, $2, $3, $4, $5::halfvec)`,
+			largeTenant, largeDoc.ID, i, "large tenant chunk", encodeHalfvec(vectors[0])); err != nil {
+			t.Fatalf("insert large chunk %d: %v", i, err)
+		}
+	}
+
+	smallDoc := sampleDocument(tenantID, "idem-small-tenant")
+	if err := db.InsertDocumentWithOutbox(ctx, smallDoc, sampleEvent(tenantID)); err != nil {
+		t.Fatalf("insert small document: %v", err)
+	}
+	if _, err := admin.Exec(ctx, `
+		INSERT INTO document_chunks (tenant_id, document_id, chunk_index, content, embedding)
+		VALUES ($1, $2, 0, $3, $4::halfvec)`,
+		tenantID, smallDoc.ID, "small tenant chunk", encodeHalfvec(vectors[1])); err != nil {
+		t.Fatalf("insert small chunk: %v", err)
+	}
+
+	hits, err := db.SearchVector(ctx, tenantID, vectors[0], 5)
+	if err != nil {
+		t.Fatalf("small tenant search: %v", err)
+	}
+	if len(hits) != 1 || hits[0].DocumentID != smallDoc.ID {
+		t.Fatalf("small tenant hits = %+v, want only the small tenant chunk", hits)
+	}
+}
+
 func TestSearchThroughPgBouncer(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL_PGBOUNCER")
 	if dsn == "" {
