@@ -1,8 +1,21 @@
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from stratum_worker.chunker import split
+
+_WORDS = ("invoice", "ledger", "worker", "retry", "queue", "tenant", "outbox", "chunk")
+
+
+def generated_text(rng: random.Random) -> str:
+    """Sentence-based text whose sentences fit inside the smallest tested limit."""
+    sentences = []
+    for _ in range(rng.randint(8, 40)):
+        sentence = " ".join(rng.choice(_WORDS) for _ in range(rng.randint(3, 7)))
+        sentences.append(sentence.capitalize() + ".")
+    return " ".join(sentences)
 
 
 def test_short_text_is_one_chunk() -> None:
@@ -53,3 +66,36 @@ def test_rejects_invalid_parameters() -> None:
         split("text", max_chars=100, overlap_chars=100)
     with pytest.raises(ValueError):
         split("text", max_chars=100, overlap_chars=-1)
+
+
+def test_generated_text_never_exceeds_the_size_bound() -> None:
+    rng = random.Random(20261213)
+    for _ in range(100):
+        max_chars = rng.randint(80, 200)
+        chunks = split(
+            generated_text(rng), max_chars=max_chars, overlap_chars=max_chars // 4
+        )
+        assert all(len(chunk.text) <= max_chars for chunk in chunks)
+
+
+def test_generated_chunks_overlap_and_stay_ordered() -> None:
+    rng = random.Random(20261213)
+    for _ in range(100):
+        max_chars = rng.randint(80, 200)
+        chunks = split(
+            generated_text(rng), max_chars=max_chars, overlap_chars=max_chars // 4
+        )
+        assert [chunk.index for chunk in chunks] == list(range(len(chunks)))
+        if len(chunks) > 1:
+            for left, right in zip(chunks, chunks[1:]):
+                assert set(left.text.split()) & set(right.text.split())
+
+
+def test_generated_chunks_are_deterministic() -> None:
+    rng = random.Random(20261213)
+    for _ in range(50):
+        max_chars = rng.randint(80, 200)
+        text = generated_text(rng)
+        assert split(text, max_chars, max_chars // 4) == split(
+            text, max_chars, max_chars // 4
+        )
