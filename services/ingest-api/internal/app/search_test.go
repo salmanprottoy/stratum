@@ -41,6 +41,100 @@ func TestFuseDeduplicatesChunks(t *testing.T) {
 	}
 }
 
+func TestFuseKeepsVectorTopHitAhead(t *testing.T) {
+	vectorTop := domain.SearchHit{ChunkID: 1, Content: "vector top"}
+	vectorSecond := domain.SearchHit{ChunkID: 2, Content: "vector second"}
+	textTop := domain.SearchHit{ChunkID: 2, Content: "text top"}
+	textFifth := domain.SearchHit{ChunkID: 1, Content: "text fifth"}
+	text := []domain.SearchHit{
+		textTop,
+		{ChunkID: 3},
+		{ChunkID: 4},
+		{ChunkID: 5},
+		textFifth,
+	}
+
+	got := app.Fuse([]domain.SearchHit{vectorTop, vectorSecond}, text, 10)
+	if len(got) == 0 || got[0].ChunkID != 1 {
+		t.Fatalf("top hit = %+v, want the vector top hit", got)
+	}
+}
+
+func TestFuseKeepsUnsupportedTextTop(t *testing.T) {
+	textTop := domain.SearchHit{ChunkID: 1, DocumentID: uuid.New(), Content: "text top"}
+	vector := make([]domain.SearchHit, 10)
+	for i := range vector {
+		vector[i] = domain.SearchHit{ChunkID: int64(10 + i), DocumentID: uuid.New()}
+	}
+
+	got := app.Fuse(vector, []domain.SearchHit{textTop}, 10)
+	if len(got) == 0 || got[0].ChunkID != 1 {
+		t.Fatalf("top hit = %+v, want the unsupported text top hit", got)
+	}
+}
+
+func TestFuseWeakSupportTextTopBeatsVectorTop(t *testing.T) {
+	textTopDocument := uuid.New()
+	vectorTopDocument := uuid.New()
+	vector := []domain.SearchHit{{ChunkID: 1, DocumentID: vectorTopDocument}}
+	for i := int64(2); i <= 13; i++ {
+		vector = append(vector, domain.SearchHit{ChunkID: i, DocumentID: uuid.New()})
+	}
+	vector = append(vector, domain.SearchHit{ChunkID: 100, DocumentID: textTopDocument})
+	text := []domain.SearchHit{
+		{ChunkID: 100, DocumentID: textTopDocument},
+		{ChunkID: 1, DocumentID: vectorTopDocument},
+	}
+
+	got := app.Fuse(vector, text, 10)
+	if len(got) == 0 || got[0].DocumentID != textTopDocument {
+		t.Fatalf("top hit = %+v, want the weak-support text top", got)
+	}
+}
+
+func TestFuseDoesNotBoostSupportedTextTop(t *testing.T) {
+	sharedDocument := uuid.New()
+	vectorTop := domain.SearchHit{ChunkID: 1, DocumentID: sharedDocument}
+	textTop := domain.SearchHit{ChunkID: 2, DocumentID: sharedDocument}
+
+	got := app.Fuse([]domain.SearchHit{vectorTop}, []domain.SearchHit{textTop}, 10)
+	if len(got) == 0 || got[0].ChunkID != 1 {
+		t.Fatalf("top hit = %+v, want the vector top hit when text is supported", got)
+	}
+}
+
+func TestFuseTextTopSupportedAtDepthTenKeepsVectorTop(t *testing.T) {
+	textTopDocument := uuid.New()
+	vectorTopDocument := uuid.New()
+	vector := []domain.SearchHit{{ChunkID: 1, DocumentID: vectorTopDocument}}
+	for i := int64(2); i <= 9; i++ {
+		vector = append(vector, domain.SearchHit{ChunkID: i, DocumentID: uuid.New()})
+	}
+	vector = append(vector, domain.SearchHit{ChunkID: 10, DocumentID: textTopDocument})
+	text := []domain.SearchHit{{ChunkID: 100, DocumentID: textTopDocument}}
+
+	got := app.Fuse(vector, text, 10)
+	if len(got) == 0 || got[0].ChunkID != 1 {
+		t.Fatalf("top hit = %+v, want the vector top hit when text is supported at rank 10", got)
+	}
+}
+
+func TestFuseTextTopSupportedAtDepthElevenWins(t *testing.T) {
+	textTopDocument := uuid.New()
+	vectorTopDocument := uuid.New()
+	vector := []domain.SearchHit{{ChunkID: 1, DocumentID: vectorTopDocument}}
+	for i := int64(2); i <= 10; i++ {
+		vector = append(vector, domain.SearchHit{ChunkID: i, DocumentID: uuid.New()})
+	}
+	vector = append(vector, domain.SearchHit{ChunkID: 11, DocumentID: textTopDocument})
+	text := []domain.SearchHit{{ChunkID: 100, DocumentID: textTopDocument}}
+
+	got := app.Fuse(vector, text, 10)
+	if len(got) == 0 || got[0].ChunkID != 100 {
+		t.Fatalf("top hit = %+v, want the unsupported text top hit when support is at rank 11", got)
+	}
+}
+
 func TestFuseHonoursLimit(t *testing.T) {
 	vector := []domain.SearchHit{{ChunkID: 1}, {ChunkID: 2}, {ChunkID: 3}}
 	got := app.Fuse(vector, nil, 2)
