@@ -1,0 +1,458 @@
+{
+  "name": "stratum-docs-v1",
+  "description": "Project documentation corpus for the first Stratum retrieval quality baseline. Relevance is judged at document level. Grades: 2 = direct answer, 1 = useful supporting context.",
+  "k": 10,
+  "documents": [
+    {
+      "id": "readme",
+      "title": "README",
+      "path": "README.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "contributing",
+      "title": "Contributing",
+      "path": "CONTRIBUTING.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "security",
+      "title": "Security",
+      "path": "SECURITY.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "context",
+      "title": "Domain context",
+      "path": "CONTEXT.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "mvp",
+      "title": "MVP scope",
+      "path": "docs/mvp.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-broker",
+      "title": "ADR-001: Pluggable broker port",
+      "path": "docs/adr/0001-broker-port.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-outbox",
+      "title": "ADR-002: Transactional outbox",
+      "path": "docs/adr/0002-transactional-outbox.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-identity",
+      "title": "ADR-003: Workload Identity",
+      "path": "docs/adr/0003-workload-identity.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-keda",
+      "title": "ADR-004: KEDA on queue depth",
+      "path": "docs/adr/0004-keda-autoscaling.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-consumer",
+      "title": "ADR-005: Consumer semantics and DLQ",
+      "path": "docs/adr/0005-consumer-semantics-and-dlq.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-idempotency",
+      "title": "ADR-006: Idempotency and blob compensation",
+      "path": "docs/adr/0006-idempotency-and-blob-compensation.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-hybrid",
+      "title": "ADR-007: Hybrid search with RRF",
+      "path": "docs/adr/0007-hybrid-search-rrf.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-pgbouncer",
+      "title": "ADR-008: PgBouncer prepared statements",
+      "path": "docs/adr/0008-pgbouncer-prepared-statements.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "adr-slo",
+      "title": "ADR-009: Split search and provider latency",
+      "path": "docs/adr/0009-slo-split.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "benchmark-k6",
+      "title": "k6 ingest spike, 2026-12-09",
+      "path": "docs/benchmarks/2026-12-09-k6-spike.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "release-notes",
+      "title": "Stratum v0.1.0 release notes",
+      "path": "docs/releases/v0.1.0-notes.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "release-checklist",
+      "title": "Stratum v0.1.0 release checklist",
+      "path": "docs/releases/v0.1.0-checklist.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "kind-readme",
+      "title": "Local kind stack",
+      "path": "infra/kind/README.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "aks-runbook",
+      "title": "AKS and Service Bus runbook",
+      "path": "docs/deploy/aks-servicebus-runbook.md",
+      "content_type": "text/markdown"
+    },
+    {
+      "id": "openapi",
+      "title": "Stratum OpenAPI contract",
+      "path": "contracts/openapi.yaml",
+      "content_type": "text/plain"
+    }
+  ],
+  "queries": [
+    {
+      "id": "k01",
+      "type": "keyword",
+      "query": "transactional outbox",
+      "relevant": {
+        "adr-outbox": 2,
+        "readme": 1,
+        "mvp": 1,
+        "context": 1,
+        "release-notes": 1,
+        "openapi": 1
+      }
+    },
+    {
+      "id": "k02",
+      "type": "keyword",
+      "query": "PgBouncer MAX_PREPARED_STATEMENTS",
+      "relevant": {
+        "adr-pgbouncer": 2,
+        "readme": 1
+      }
+    },
+    {
+      "id": "k03",
+      "type": "keyword",
+      "query": "KEDA lagThreshold Redpanda",
+      "relevant": {
+        "adr-keda": 2,
+        "kind-readme": 1,
+        "readme": 1,
+        "aks-runbook": 1
+      }
+    },
+    {
+      "id": "k04",
+      "type": "keyword",
+      "query": "SHA-256 API key digest",
+      "relevant": {
+        "security": 2,
+        "context": 1
+      }
+    },
+    {
+      "id": "k05",
+      "type": "keyword",
+      "query": "halfvec 1536 cosine",
+      "relevant": {
+        "context": 2,
+        "adr-hybrid": 1,
+        "mvp": 1,
+        "readme": 1,
+        "release-notes": 1
+      }
+    },
+    {
+      "id": "k06",
+      "type": "keyword",
+      "query": "Idempotency-Key 422",
+      "relevant": {
+        "adr-idempotency": 2,
+        "openapi": 2,
+        "readme": 1
+      }
+    },
+    {
+      "id": "k07",
+      "type": "keyword",
+      "query": "FOR UPDATE SKIP LOCKED",
+      "relevant": {
+        "adr-outbox": 2,
+        "context": 1,
+        "readme": 1
+      }
+    },
+    {
+      "id": "k08",
+      "type": "keyword",
+      "query": "documents.uploaded.v1.retry",
+      "relevant": {
+        "adr-consumer": 2,
+        "readme": 1,
+        "aks-runbook": 1
+      }
+    },
+    {
+      "id": "k09",
+      "type": "keyword",
+      "query": "workload identity federated credential",
+      "relevant": {
+        "adr-identity": 2,
+        "aks-runbook": 2,
+        "readme": 1,
+        "security": 1
+      }
+    },
+    {
+      "id": "k10",
+      "type": "keyword",
+      "query": "p95 search SLO 200 ms",
+      "relevant": {
+        "adr-slo": 2,
+        "benchmark-k6": 1,
+        "release-notes": 1
+      }
+    },
+    {
+      "id": "p01",
+      "type": "paraphrase",
+      "query": "How does the system keep a saved document and its event from getting out of sync if the process dies?",
+      "relevant": {
+        "adr-outbox": 2,
+        "readme": 1,
+        "mvp": 1,
+        "context": 1
+      }
+    },
+    {
+      "id": "p02",
+      "type": "paraphrase",
+      "query": "What stops two uploads with the same client key from creating two records?",
+      "relevant": {
+        "adr-idempotency": 2,
+        "readme": 1,
+        "openapi": 1,
+        "mvp": 1
+      }
+    },
+    {
+      "id": "p03",
+      "type": "paraphrase",
+      "query": "How can a worker recover a document that another worker started but never finished?",
+      "relevant": {
+        "context": 2,
+        "readme": 1,
+        "mvp": 1,
+        "release-notes": 1,
+        "adr-outbox": 1
+      }
+    },
+    {
+      "id": "p04",
+      "type": "paraphrase",
+      "query": "Why does the service scale on messages waiting rather than processor use?",
+      "relevant": {
+        "adr-keda": 2,
+        "kind-readme": 1,
+        "readme": 1
+      }
+    },
+    {
+      "id": "p05",
+      "type": "paraphrase",
+      "query": "How does the cloud setup avoid storing passwords for storage and messaging?",
+      "relevant": {
+        "adr-identity": 2,
+        "aks-runbook": 2,
+        "readme": 1,
+        "security": 2
+      }
+    },
+    {
+      "id": "p06",
+      "type": "paraphrase",
+      "query": "What happens to a file that fails again and again?",
+      "relevant": {
+        "adr-consumer": 2,
+        "readme": 1,
+        "mvp": 1,
+        "release-notes": 1
+      }
+    },
+    {
+      "id": "p07",
+      "type": "paraphrase",
+      "query": "How does the system split a long file into smaller searchable parts?",
+      "relevant": {
+        "context": 2,
+        "readme": 1,
+        "mvp": 1
+      }
+    },
+    {
+      "id": "p08",
+      "type": "paraphrase",
+      "query": "How are the two search lists combined into one result?",
+      "relevant": {
+        "adr-hybrid": 2,
+        "readme": 1,
+        "mvp": 1
+      }
+    },
+    {
+      "id": "p09",
+      "type": "paraphrase",
+      "query": "What is kept to explain why a document was found?",
+      "relevant": {
+        "adr-hybrid": 1,
+        "openapi": 2,
+        "readme": 1
+      }
+    },
+    {
+      "id": "p10",
+      "type": "paraphrase",
+      "query": "What is the limit on file size and why is the file held in memory?",
+      "relevant": {
+        "readme": 2,
+        "security": 1,
+        "release-notes": 1,
+        "adr-idempotency": 1
+      }
+    },
+    {
+      "id": "m01",
+      "type": "multi",
+      "query": "How do idempotency, the outbox and the worker cooperate to avoid duplicate processing after a crash?",
+      "relevant": {
+        "adr-idempotency": 2,
+        "adr-outbox": 2,
+        "adr-consumer": 1,
+        "readme": 1,
+        "mvp": 1
+      }
+    },
+    {
+      "id": "m02",
+      "type": "multi",
+      "query": "Which components need Azure roles, and which roles do they need?",
+      "relevant": {
+        "adr-identity": 1,
+        "aks-runbook": 2,
+        "readme": 1,
+        "security": 1
+      }
+    },
+    {
+      "id": "m03",
+      "type": "multi",
+      "query": "How does the local stack differ from the cloud stack for broker, storage and identity?",
+      "relevant": {
+        "adr-broker": 1,
+        "adr-identity": 2,
+        "readme": 2,
+        "mvp": 1,
+        "aks-runbook": 1,
+        "security": 1
+      }
+    },
+    {
+      "id": "m04",
+      "type": "multi",
+      "query": "What happens from upload to a search result?",
+      "relevant": {
+        "readme": 2,
+        "mvp": 1,
+        "context": 1,
+        "adr-outbox": 1,
+        "adr-hybrid": 1,
+        "adr-idempotency": 1
+      }
+    },
+    {
+      "id": "m05",
+      "type": "multi",
+      "query": "How does the system protect one customer's documents from another customer?",
+      "relevant": {
+        "security": 2,
+        "readme": 1,
+        "mvp": 1,
+        "context": 1,
+        "adr-hybrid": 1
+      }
+    },
+    {
+      "id": "m06",
+      "type": "multi",
+      "query": "What happens when a document is deleted, and what remains?",
+      "relevant": {
+        "readme": 2,
+        "openapi": 2,
+        "mvp": 1,
+        "release-notes": 1
+      }
+    },
+    {
+      "id": "m07",
+      "type": "multi",
+      "query": "How do you deploy the API and worker to Kubernetes, and what scales the worker?",
+      "relevant": {
+        "kind-readme": 2,
+        "adr-keda": 2,
+        "aks-runbook": 2,
+        "mvp": 1,
+        "readme": 1
+      }
+    },
+    {
+      "id": "m08",
+      "type": "multi",
+      "query": "What was measured in the load test, and what was not measured?",
+      "relevant": {
+        "benchmark-k6": 2,
+        "release-notes": 2,
+        "readme": 1,
+        "mvp": 1
+      }
+    },
+    {
+      "id": "m09",
+      "type": "multi",
+      "query": "How do tracing and metrics help diagnose a slow search?",
+      "relevant": {
+        "adr-slo": 2,
+        "readme": 2,
+        "mvp": 1,
+        "release-notes": 1
+      }
+    },
+    {
+      "id": "m10",
+      "type": "multi",
+      "query": "What are the security gaps before a public deployment?",
+      "relevant": {
+        "security": 2,
+        "release-notes": 2,
+        "mvp": 1,
+        "aks-runbook": 1
+      }
+    }
+  ]
+}

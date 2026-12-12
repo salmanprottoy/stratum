@@ -3,7 +3,7 @@ COMPOSE := docker compose -f infra/docker-compose.yml
 TEST_DB := postgres://stratum:stratum@localhost:5432/stratum_test?sslmode=disable
 TEST_DB_POOLED := postgres://stratum:stratum@localhost:6433/stratum_test?sslmode=disable
 TEST_DB_DOCKER := postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
-.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean dlq-list dlq-replay
+.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean dlq-list dlq-replay test-retrieval retrieval-eval
 
 help:
 	@echo "Stratum targets:"
@@ -18,7 +18,9 @@ help:
 	@echo "  make dlq-replay ALL=1  replay the whole DLQ (DOCUMENT=<id>, DRY=1, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make smoke            upload -> INDEXED -> search -> trace on a running stack"
 	@echo "  make check            vet, unit tests, contract tests"
+	@echo "  make test-retrieval   run the retrieval harness and gold-set tests"
 	@echo "  make load             run the k6 spike (requires k6 and make up)"
+	@echo "  make retrieval-eval   run the retrieval harness (needs API_URL and RETRIEVAL_PROVIDER_LABEL)"
 
 up:
 	$(COMPOSE) up -d --build
@@ -82,13 +84,21 @@ fmt:
 vet:
 	cd services/ingest-api && go vet ./...
 
-check: vet test
+test-retrieval:
+	python3 -m unittest discover -s loadtests/retrieval -p 'test_*.py'
+
+check: vet test test-retrieval
 
 smoke:
 	bash scripts/smoke.sh
 
 load:
 	k6 run loadtests/ingest_spike.js
+
+retrieval-eval:
+	@: $${API_URL:?set API_URL to a stack with real embeddings}
+	@: $${RETRIEVAL_PROVIDER_LABEL:?set RETRIEVAL_PROVIDER_LABEL}
+	python3 loadtests/retrieval/run.py $(RETRIEVAL_ARGS)
 
 clean:
 	rm -rf services/ingest-api/bin services/ingest-api/coverage.out

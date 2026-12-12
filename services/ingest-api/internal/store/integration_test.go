@@ -286,6 +286,132 @@ func TestSearchIsTenantScoped(t *testing.T) {
 	}
 }
 
+func TestSearchTextFindsNaturalLanguageQuestion(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	fake := &embed.Fake{Dim: 1536}
+	vectors, err := fake.Embed(ctx, []string{"transactional outbox"})
+	if err != nil {
+		t.Fatalf("embed: %v", err)
+	}
+
+	doc := sampleDocument(tenantID, "idem-natural-language")
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	contents := []string{
+		"The transactional outbox keeps a saved document and its event in sync if the process dies.",
+		"The worker retries failed messages from the queue.",
+		"Unrelated billing invoice total.",
+		"A malformed PDF goes to documents.uploaded.v1.dlq and does not retry.",
+	}
+	for i, content := range contents {
+		if _, err := admin.Exec(ctx, `
+			INSERT INTO document_chunks (tenant_id, document_id, chunk_index, content, embedding)
+			VALUES ($1, $2, $3, $4, $5::halfvec)`,
+			tenantID, doc.ID, i, content, encodeHalfvec(vectors[0])); err != nil {
+			t.Fatalf("insert chunk: %v", err)
+		}
+	}
+
+	question := "How does the system keep a saved document and its event from getting out of sync if the process dies?"
+	hits, err := db.SearchText(ctx, tenantID, question, 10)
+	if err != nil {
+		t.Fatalf("natural-language search: %v", err)
+	}
+	if len(hits) == 0 || !strings.Contains(hits[0].Content, "transactional outbox") {
+		t.Fatalf("natural-language top hit = %+v, want the transactional outbox chunk", hits)
+	}
+
+	keywordHits, err := db.SearchText(ctx, tenantID, "transactional outbox", 10)
+	if err != nil {
+		t.Fatalf("keyword search: %v", err)
+	}
+	if len(keywordHits) == 0 || !strings.Contains(keywordHits[0].Content, "transactional outbox") {
+		t.Fatalf("keyword top hit = %+v, want the transactional outbox chunk", keywordHits)
+	}
+
+	stopWordHits, err := db.SearchText(ctx, tenantID, "the of and", 10)
+	if err != nil {
+		t.Fatalf("stop-word search: %v", err)
+	}
+	if len(stopWordHits) != 0 {
+		t.Fatalf("stop-word hits = %+v, want none", stopWordHits)
+	}
+
+	eventHits, err := db.SearchText(ctx, tenantID, "documents.uploaded.v1.retry", 10)
+	if err != nil {
+		t.Fatalf("dotted event search: %v", err)
+	}
+	foundEvent := false
+	for _, hit := range eventHits {
+		if strings.Contains(hit.Content, "documents.uploaded.v1.dlq") {
+			foundEvent = true
+			break
+		}
+	}
+	if !foundEvent {
+		t.Fatalf("dotted event hits = %+v, want the dlq chunk", eventHits)
+	}
+}
+
+func TestSearchTextRanksDottedAction(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	fake := &embed.Fake{Dim: 1536}
+	vectors, err := fake.Embed(ctx, []string{"retry action"})
+	if err != nil {
+		t.Fatalf("embed: %v", err)
+	}
+
+	direct := sampleDocument(tenantID, "idem-dotted-direct")
+	if err := db.InsertDocumentWithOutbox(ctx, direct, sampleEvent(tenantID)); err != nil {
+		t.Fatalf("insert direct: %v", err)
+	}
+	decoy := sampleDocument(tenantID, "idem-dotted-decoy")
+	if err := db.InsertDocumentWithOutbox(ctx, decoy, sampleEvent(tenantID)); err != nil {
+		t.Fatalf("insert decoy: %v", err)
+	}
+
+	chunks := []struct {
+		doc     uuid.UUID
+		content string
+	}{
+		{direct.ID, "The consumer retry outcome schedules a transient failure. A retry keeps the same document and attempt count. Retry is not a dead letter."},
+		{decoy.ID, "document document document document document retry"},
+	}
+	for i, chunk := range chunks {
+		if _, err := admin.Exec(ctx, `
+			INSERT INTO document_chunks (tenant_id, document_id, chunk_index, content, embedding)
+			VALUES ($1, $2, 0, $3, $4::halfvec)`,
+			tenantID, chunk.doc, chunk.content, encodeHalfvec(vectors[0])); err != nil {
+			t.Fatalf("insert chunk %d: %v", i, err)
+		}
+	}
+
+	hits, err := db.SearchText(ctx, tenantID, "documents.uploaded.v1.retry", 10)
+	if err != nil {
+		t.Fatalf("dotted action search: %v", err)
+	}
+	if len(hits) == 0 || hits[0].DocumentID != direct.ID {
+		t.Fatalf("dotted action top hit = %+v, want the direct retry explanation", hits)
+	}
+
+	trailingHits, err := db.SearchText(ctx, tenantID, "documents.uploaded.v1.retry what happens?", 10)
+	if err != nil {
+		t.Fatalf("dotted action with trailing words: %v", err)
+	}
+	if len(trailingHits) == 0 || trailingHits[0].DocumentID != direct.ID {
+		t.Fatalf("dotted action with trailing words top hit = %+v, want the direct retry explanation", trailingHits)
+	}
+
+	sentenceHits, err := db.SearchText(ctx, tenantID, "How does the consumer retry work.", 10)
+	if err != nil {
+		t.Fatalf("sentence-period search: %v", err)
+	}
+	if len(sentenceHits) == 0 {
+		t.Fatalf("sentence-period search returned no hits")
+	}
+}
+
 func TestSearchThroughPgBouncer(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL_PGBOUNCER")
 	if dsn == "" {

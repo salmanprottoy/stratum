@@ -1,0 +1,2593 @@
+{
+  "run_at": "2026-12-11T14:20:19.673105+00:00",
+  "run_id": "20261211T142009Z",
+  "api_url": "http://127.0.0.1:18080",
+  "corpus": "stratum-docs-v1",
+  "provider_label": "nomic-embed-text via local Ollama",
+  "document_count": 20,
+  "query_count": 30,
+  "limit": 50,
+  "k": 10,
+  "git_commit": "6ab58d6c30f21a138bc6b0f91eb58bf1f2701618",
+  "git_dirty": true,
+  "corpus_sha256": "041c44a2f1326a225b0d3ffd33bd1c19824f2b5fbdc6ba6db862ce49bc81472b",
+  "results_file": "loadtests/retrieval/results.json",
+  "document_ids": {
+    "readme": "b157b38a-7bf8-4750-958c-50ffa540fbda",
+    "contributing": "d41071b9-fb57-43ed-955d-e659e17f1e32",
+    "security": "8d825df8-4efd-4b1a-8f66-19e39b0a13aa",
+    "context": "b2e43071-ac5e-4e24-9264-575e30245e3e",
+    "mvp": "2c48aa48-f8e3-4aa1-9c01-1acf903226e6",
+    "adr-broker": "f474ad04-ffa3-48c3-9a00-c0ba84ca7765",
+    "adr-outbox": "bc12948f-f1e3-4af7-a074-852d23d224e4",
+    "adr-identity": "3dabd0da-24df-4235-97ac-9d5e773c88af",
+    "adr-keda": "a6f9f8ce-3210-4373-991b-2aadc0039e10",
+    "adr-consumer": "06eb5a0b-8ef3-455d-9355-26cdc3cac7eb",
+    "adr-idempotency": "e3b5aa28-38a9-4596-ab81-ad225ba300b6",
+    "adr-hybrid": "f422b19f-22ec-4e75-8242-7473c5a9f391",
+    "adr-pgbouncer": "10677fc7-5ff3-4116-8f02-a7dbf072c1e9",
+    "adr-slo": "9a429f35-0fe0-4320-84a8-bedbfbcdb38c",
+    "benchmark-k6": "ce1d71d7-80b0-49be-ad2d-a114cc8e6eec",
+    "release-notes": "429ffa17-e265-4596-9949-a96e8a23faa1",
+    "release-checklist": "6fbf40e9-a6ec-48c1-a17c-9c4862c75414",
+    "kind-readme": "3cb75c18-045b-404c-b5a0-062a9d033898",
+    "aks-runbook": "5cdf3b5b-f03b-4a17-bf4a-98cf11fbd1a1",
+    "openapi": "da217b44-6ba3-4f0a-a2af-6395f98ac8c9"
+  },
+  "summary": {
+    "overall": {
+      "text": {
+        "count": 30,
+        "hit@1": 0.7333333333333333,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.8611111111111112,
+        "ndcg@10": 0.7533365617128258,
+        "p50_ms": 3.4,
+        "p95_ms": 5.6
+      },
+      "vector": {
+        "count": 30,
+        "hit@1": 0.8,
+        "hit@3": 0.8666666666666667,
+        "hit@10": 1.0,
+        "mrr@10": 0.8614285714285714,
+        "ndcg@10": 0.7807521633848152,
+        "p50_ms": 26.1,
+        "p95_ms": 32.7
+      },
+      "hybrid": {
+        "count": 30,
+        "hit@1": 0.9,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.95,
+        "ndcg@10": 0.8572217072731798,
+        "p50_ms": 27.4,
+        "p95_ms": 32.6
+      }
+    },
+    "by_type": {
+      "text": {
+        "keyword": {
+          "count": 10,
+          "hit@1": 0.9,
+          "hit@3": 1.0,
+          "hit@10": 1.0,
+          "mrr@10": 0.9333333333333333,
+          "ndcg@10": 0.8736891070896359,
+          "p50_ms": 3.1,
+          "p95_ms": 11.4
+        },
+        "paraphrase": {
+          "count": 10,
+          "hit@1": 0.5,
+          "hit@3": 1.0,
+          "hit@10": 1.0,
+          "mrr@10": 0.75,
+          "ndcg@10": 0.6612157643340447,
+          "p50_ms": 3.8,
+          "p95_ms": 4.9
+        },
+        "multi": {
+          "count": 10,
+          "hit@1": 0.8,
+          "hit@3": 1.0,
+          "hit@10": 1.0,
+          "mrr@10": 0.9,
+          "ndcg@10": 0.7251048137147967,
+          "p50_ms": 3.2,
+          "p95_ms": 4.1
+        }
+      },
+      "vector": {
+        "keyword": {
+          "count": 10,
+          "hit@1": 0.9,
+          "hit@3": 0.9,
+          "hit@10": 1.0,
+          "mrr@10": 0.9142857142857143,
+          "ndcg@10": 0.8362996455268632,
+          "p50_ms": 27.5,
+          "p95_ms": 41.2
+        },
+        "paraphrase": {
+          "count": 10,
+          "hit@1": 0.7,
+          "hit@3": 0.8,
+          "hit@10": 1.0,
+          "mrr@10": 0.795,
+          "ndcg@10": 0.7003804240001279,
+          "p50_ms": 25.0,
+          "p95_ms": 32.6
+        },
+        "multi": {
+          "count": 10,
+          "hit@1": 0.8,
+          "hit@3": 0.9,
+          "hit@10": 1.0,
+          "mrr@10": 0.875,
+          "ndcg@10": 0.8055764206274552,
+          "p50_ms": 25.8,
+          "p95_ms": 31.9
+        }
+      },
+      "hybrid": {
+        "keyword": {
+          "count": 10,
+          "hit@1": 1.0,
+          "hit@3": 1.0,
+          "hit@10": 1.0,
+          "mrr@10": 1.0,
+          "ndcg@10": 0.9344760277185848,
+          "p50_ms": 27.3,
+          "p95_ms": 33.0
+        },
+        "paraphrase": {
+          "count": 10,
+          "hit@1": 0.8,
+          "hit@3": 1.0,
+          "hit@10": 1.0,
+          "mrr@10": 0.9,
+          "ndcg@10": 0.7753359689918959,
+          "p50_ms": 26.7,
+          "p95_ms": 31.1
+        },
+        "multi": {
+          "count": 10,
+          "hit@1": 0.9,
+          "hit@3": 1.0,
+          "hit@10": 1.0,
+          "mrr@10": 0.95,
+          "ndcg@10": 0.8618531251090588,
+          "p50_ms": 27.4,
+          "p95_ms": 32.6
+        }
+      }
+    }
+  },
+  "results": [
+    {
+      "query_id": "k01",
+      "type": "keyword",
+      "query": "transactional outbox",
+      "mode": "text",
+      "latency_ms": 11.4,
+      "chunks_returned": 36,
+      "ranked_documents": [
+        "adr-outbox",
+        "readme",
+        "release-notes",
+        "context",
+        "adr-pgbouncer",
+        "mvp",
+        "adr-consumer",
+        "openapi",
+        "security",
+        "adr-hybrid"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9865424276795249
+      }
+    },
+    {
+      "query_id": "k01",
+      "type": "keyword",
+      "query": "transactional outbox",
+      "mode": "vector",
+      "latency_ms": 41.2,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-outbox",
+        "release-notes",
+        "readme",
+        "mvp",
+        "context",
+        "security",
+        "adr-broker",
+        "adr-consumer",
+        "contributing",
+        "aks-runbook"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9328502177967409
+      }
+    },
+    {
+      "query_id": "k01",
+      "type": "keyword",
+      "query": "transactional outbox",
+      "mode": "hybrid",
+      "latency_ms": 26.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-outbox",
+        "release-notes",
+        "readme",
+        "context",
+        "mvp",
+        "adr-consumer",
+        "security",
+        "adr-pgbouncer",
+        "openapi",
+        "aks-runbook"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9895983671240994
+      }
+    },
+    {
+      "query_id": "k02",
+      "type": "keyword",
+      "query": "PgBouncer MAX_PREPARED_STATEMENTS",
+      "mode": "text",
+      "latency_ms": 3.0,
+      "chunks_returned": 21,
+      "ranked_documents": [
+        "adr-pgbouncer",
+        "readme",
+        "adr-keda",
+        "kind-readme",
+        "aks-runbook",
+        "contributing",
+        "adr-consumer",
+        "adr-idempotency",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 1.0
+      }
+    },
+    {
+      "query_id": "k02",
+      "type": "keyword",
+      "query": "PgBouncer MAX_PREPARED_STATEMENTS",
+      "mode": "vector",
+      "latency_ms": 25.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-pgbouncer",
+        "readme",
+        "openapi",
+        "adr-hybrid",
+        "adr-outbox",
+        "adr-idempotency",
+        "adr-keda",
+        "aks-runbook",
+        "mvp",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 1.0
+      }
+    },
+    {
+      "query_id": "k02",
+      "type": "keyword",
+      "query": "PgBouncer MAX_PREPARED_STATEMENTS",
+      "mode": "hybrid",
+      "latency_ms": 26.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-pgbouncer",
+        "readme",
+        "adr-keda",
+        "adr-idempotency",
+        "contributing",
+        "adr-consumer",
+        "aks-runbook",
+        "kind-readme",
+        "benchmark-k6",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 1.0
+      }
+    },
+    {
+      "query_id": "k03",
+      "type": "keyword",
+      "query": "KEDA lagThreshold Redpanda",
+      "mode": "text",
+      "latency_ms": 3.6,
+      "chunks_returned": 39,
+      "ranked_documents": [
+        "aks-runbook",
+        "kind-readme",
+        "readme",
+        "adr-keda",
+        "contributing",
+        "security",
+        "mvp",
+        "adr-broker",
+        "adr-identity",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7503846658256149
+      }
+    },
+    {
+      "query_id": "k03",
+      "type": "keyword",
+      "query": "KEDA lagThreshold Redpanda",
+      "mode": "vector",
+      "latency_ms": 25.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "kind-readme",
+        "adr-keda",
+        "aks-runbook",
+        "readme",
+        "contributing",
+        "release-notes",
+        "adr-broker",
+        "adr-consumer",
+        "adr-idempotency",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8381840863879982
+      }
+    },
+    {
+      "query_id": "k03",
+      "type": "keyword",
+      "query": "KEDA lagThreshold Redpanda",
+      "mode": "hybrid",
+      "latency_ms": 29.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "kind-readme",
+        "aks-runbook",
+        "adr-keda",
+        "readme",
+        "contributing",
+        "release-notes",
+        "adr-broker",
+        "security",
+        "mvp",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7807789774739649
+      }
+    },
+    {
+      "query_id": "k04",
+      "type": "keyword",
+      "query": "SHA-256 API key digest",
+      "mode": "text",
+      "latency_ms": 3.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "readme",
+        "security",
+        "context",
+        "mvp",
+        "adr-idempotency",
+        "adr-slo",
+        "release-notes",
+        "openapi",
+        "adr-identity"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.3333333333333333,
+        "ndcg@10": 0.531730627995306
+      }
+    },
+    {
+      "query_id": "k04",
+      "type": "keyword",
+      "query": "SHA-256 API key digest",
+      "mode": "vector",
+      "latency_ms": 25.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "security",
+        "aks-runbook",
+        "openapi",
+        "mvp",
+        "readme",
+        "context",
+        "benchmark-k6",
+        "adr-idempotency",
+        "release-notes",
+        "adr-consumer"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9243382314975351
+      }
+    },
+    {
+      "query_id": "k04",
+      "type": "keyword",
+      "query": "SHA-256 API key digest",
+      "mode": "hybrid",
+      "latency_ms": 26.5,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "security",
+        "aks-runbook",
+        "readme",
+        "context",
+        "mvp",
+        "openapi",
+        "adr-idempotency",
+        "benchmark-k6",
+        "release-notes",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.944847956559586
+      }
+    },
+    {
+      "query_id": "k05",
+      "type": "keyword",
+      "query": "halfvec 1536 cosine",
+      "mode": "text",
+      "latency_ms": 2.1,
+      "chunks_returned": 4,
+      "ranked_documents": [
+        "context",
+        "readme",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8347911247384279
+      }
+    },
+    {
+      "query_id": "k05",
+      "type": "keyword",
+      "query": "halfvec 1536 cosine",
+      "mode": "vector",
+      "latency_ms": 28.4,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "release-notes",
+        "adr-idempotency",
+        "adr-hybrid",
+        "aks-runbook",
+        "release-checklist",
+        "benchmark-k6",
+        "mvp",
+        "readme",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9453652281872229
+      }
+    },
+    {
+      "query_id": "k05",
+      "type": "keyword",
+      "query": "halfvec 1536 cosine",
+      "mode": "hybrid",
+      "latency_ms": 30.2,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "release-notes",
+        "readme",
+        "adr-idempotency",
+        "adr-hybrid",
+        "aks-runbook",
+        "release-checklist",
+        "benchmark-k6",
+        "mvp",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9738006196889082
+      }
+    },
+    {
+      "query_id": "k06",
+      "type": "keyword",
+      "query": "Idempotency-Key 422",
+      "mode": "text",
+      "latency_ms": 3.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "openapi",
+        "adr-idempotency",
+        "mvp",
+        "release-notes",
+        "context",
+        "security",
+        "adr-identity",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7031666714374551
+      }
+    },
+    {
+      "query_id": "k06",
+      "type": "keyword",
+      "query": "Idempotency-Key 422",
+      "mode": "vector",
+      "latency_ms": 32.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-idempotency",
+        "readme",
+        "openapi",
+        "aks-runbook",
+        "security",
+        "adr-identity",
+        "release-notes",
+        "mvp",
+        "context",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9514426589871553
+      }
+    },
+    {
+      "query_id": "k06",
+      "type": "keyword",
+      "query": "Idempotency-Key 422",
+      "mode": "hybrid",
+      "latency_ms": 31.9,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-idempotency",
+        "aks-runbook",
+        "readme",
+        "openapi",
+        "security",
+        "adr-identity",
+        "mvp",
+        "context",
+        "release-notes",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8885994691336017
+      }
+    },
+    {
+      "query_id": "k07",
+      "type": "keyword",
+      "query": "FOR UPDATE SKIP LOCKED",
+      "mode": "text",
+      "latency_ms": 2.7,
+      "chunks_returned": 22,
+      "ranked_documents": [
+        "adr-outbox",
+        "context",
+        "readme",
+        "adr-consumer",
+        "aks-runbook",
+        "contributing",
+        "mvp",
+        "adr-broker",
+        "adr-pgbouncer",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 1.0
+      }
+    },
+    {
+      "query_id": "k07",
+      "type": "keyword",
+      "query": "FOR UPDATE SKIP LOCKED",
+      "mode": "vector",
+      "latency_ms": 27.5,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "adr-pgbouncer",
+        "release-checklist",
+        "mvp",
+        "adr-consumer",
+        "adr-idempotency",
+        "adr-outbox",
+        "readme",
+        "release-notes",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 0.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.14285714285714285,
+        "ndcg@10": 0.31844280955114856
+      }
+    },
+    {
+      "query_id": "k07",
+      "type": "keyword",
+      "query": "FOR UPDATE SKIP LOCKED",
+      "mode": "hybrid",
+      "latency_ms": 30.7,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-outbox",
+        "adr-pgbouncer",
+        "aks-runbook",
+        "readme",
+        "release-checklist",
+        "contributing",
+        "adr-consumer",
+        "context",
+        "release-notes",
+        "mvp"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9068518852494014
+      }
+    },
+    {
+      "query_id": "k08",
+      "type": "keyword",
+      "query": "documents.uploaded.v1.retry",
+      "mode": "text",
+      "latency_ms": 5.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-consumer",
+        "readme",
+        "mvp",
+        "release-notes",
+        "openapi",
+        "aks-runbook",
+        "context",
+        "benchmark-k6",
+        "adr-idempotency",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9651911745127936
+      }
+    },
+    {
+      "query_id": "k08",
+      "type": "keyword",
+      "query": "documents.uploaded.v1.retry",
+      "mode": "vector",
+      "latency_ms": 32.7,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "context",
+        "release-checklist",
+        "adr-outbox",
+        "mvp",
+        "benchmark-k6",
+        "release-notes",
+        "adr-idempotency",
+        "adr-consumer"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.6047365560659389
+      }
+    },
+    {
+      "query_id": "k08",
+      "type": "keyword",
+      "query": "documents.uploaded.v1.retry",
+      "mode": "hybrid",
+      "latency_ms": 33.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-consumer",
+        "readme",
+        "mvp",
+        "context",
+        "release-notes",
+        "openapi",
+        "benchmark-k6",
+        "adr-outbox",
+        "adr-idempotency",
+        "aks-runbook"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9489376033325803
+      }
+    },
+    {
+      "query_id": "k09",
+      "type": "keyword",
+      "query": "workload identity federated credential",
+      "mode": "text",
+      "latency_ms": 2.9,
+      "chunks_returned": 37,
+      "ranked_documents": [
+        "adr-identity",
+        "aks-runbook",
+        "security",
+        "adr-broker",
+        "readme",
+        "release-checklist",
+        "kind-readme",
+        "context",
+        "mvp",
+        "adr-keda"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9924746272747981
+      }
+    },
+    {
+      "query_id": "k09",
+      "type": "keyword",
+      "query": "workload identity federated credential",
+      "mode": "vector",
+      "latency_ms": 32.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-identity",
+        "aks-runbook",
+        "context",
+        "security",
+        "release-notes",
+        "contributing",
+        "openapi",
+        "adr-idempotency",
+        "release-checklist",
+        "adr-broker"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9141404765548908
+      }
+    },
+    {
+      "query_id": "k09",
+      "type": "keyword",
+      "query": "workload identity federated credential",
+      "mode": "hybrid",
+      "latency_ms": 27.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-identity",
+        "aks-runbook",
+        "security",
+        "adr-broker",
+        "context",
+        "readme",
+        "kind-readme",
+        "mvp",
+        "release-checklist",
+        "adr-keda"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9872121905953124
+      }
+    },
+    {
+      "query_id": "k10",
+      "type": "keyword",
+      "query": "p95 search SLO 200 ms",
+      "mode": "text",
+      "latency_ms": 3.4,
+      "chunks_returned": 47,
+      "ranked_documents": [
+        "adr-slo",
+        "benchmark-k6",
+        "mvp",
+        "adr-hybrid",
+        "release-notes",
+        "openapi",
+        "readme",
+        "contributing",
+        "security",
+        "adr-outbox"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9726097514324383
+      }
+    },
+    {
+      "query_id": "k10",
+      "type": "keyword",
+      "query": "p95 search SLO 200 ms",
+      "mode": "vector",
+      "latency_ms": 24.5,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-slo",
+        "mvp",
+        "benchmark-k6",
+        "readme",
+        "adr-hybrid",
+        "release-notes",
+        "aks-runbook",
+        "openapi",
+        "adr-consumer",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9334961902400011
+      }
+    },
+    {
+      "query_id": "k10",
+      "type": "keyword",
+      "query": "p95 search SLO 200 ms",
+      "mode": "hybrid",
+      "latency_ms": 26.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-slo",
+        "mvp",
+        "adr-hybrid",
+        "benchmark-k6",
+        "release-notes",
+        "readme",
+        "openapi",
+        "aks-runbook",
+        "security",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.924133208028394
+      }
+    },
+    {
+      "query_id": "p01",
+      "type": "paraphrase",
+      "query": "How does the system keep a saved document and its event from getting out of sync if the process dies?",
+      "mode": "text",
+      "latency_ms": 3.9,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "context",
+        "mvp",
+        "adr-consumer",
+        "release-notes",
+        "openapi",
+        "readme",
+        "adr-outbox",
+        "security",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.5284668497384484
+      }
+    },
+    {
+      "query_id": "p01",
+      "type": "paraphrase",
+      "query": "How does the system keep a saved document and its event from getting out of sync if the process dies?",
+      "mode": "vector",
+      "latency_ms": 31.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "adr-idempotency",
+        "adr-outbox",
+        "context",
+        "aks-runbook",
+        "adr-consumer",
+        "release-notes",
+        "mvp",
+        "release-checklist",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7116224446139476
+      }
+    },
+    {
+      "query_id": "p01",
+      "type": "paraphrase",
+      "query": "How does the system keep a saved document and its event from getting out of sync if the process dies?",
+      "mode": "hybrid",
+      "latency_ms": 30.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "context",
+        "release-notes",
+        "adr-consumer",
+        "adr-outbox",
+        "mvp",
+        "adr-idempotency",
+        "openapi",
+        "aks-runbook",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.6900409959420831
+      }
+    },
+    {
+      "query_id": "p02",
+      "type": "paraphrase",
+      "query": "What stops two uploads with the same client key from creating two records?",
+      "mode": "text",
+      "latency_ms": 3.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "mvp",
+        "context",
+        "adr-idempotency",
+        "benchmark-k6",
+        "release-notes",
+        "release-checklist",
+        "openapi",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.6492424411565888
+      }
+    },
+    {
+      "query_id": "p02",
+      "type": "paraphrase",
+      "query": "What stops two uploads with the same client key from creating two records?",
+      "mode": "vector",
+      "latency_ms": 31.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "adr-idempotency",
+        "aks-runbook",
+        "security",
+        "adr-outbox",
+        "release-checklist",
+        "adr-identity",
+        "adr-consumer",
+        "mvp",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7001523231466039
+      }
+    },
+    {
+      "query_id": "p02",
+      "type": "paraphrase",
+      "query": "What stops two uploads with the same client key from creating two records?",
+      "mode": "hybrid",
+      "latency_ms": 28.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "adr-idempotency",
+        "security",
+        "mvp",
+        "adr-identity",
+        "benchmark-k6",
+        "release-checklist",
+        "release-notes",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.6962279110858294
+      }
+    },
+    {
+      "query_id": "p03",
+      "type": "paraphrase",
+      "query": "How can a worker recover a document that another worker started but never finished?",
+      "mode": "text",
+      "latency_ms": 4.9,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "adr-consumer",
+        "aks-runbook",
+        "context",
+        "mvp",
+        "openapi",
+        "security",
+        "benchmark-k6",
+        "release-notes",
+        "adr-keda"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.6021899758148394
+      }
+    },
+    {
+      "query_id": "p03",
+      "type": "paraphrase",
+      "query": "How can a worker recover a document that another worker started but never finished?",
+      "mode": "vector",
+      "latency_ms": 28.5,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "aks-runbook",
+        "adr-consumer",
+        "readme",
+        "adr-outbox",
+        "adr-idempotency",
+        "mvp",
+        "release-notes",
+        "security",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9025693590934267
+      }
+    },
+    {
+      "query_id": "p03",
+      "type": "paraphrase",
+      "query": "How can a worker recover a document that another worker started but never finished?",
+      "mode": "hybrid",
+      "latency_ms": 28.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "adr-consumer",
+        "aks-runbook",
+        "readme",
+        "mvp",
+        "release-notes",
+        "security",
+        "openapi",
+        "adr-outbox",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9042747329179259
+      }
+    },
+    {
+      "query_id": "p04",
+      "type": "paraphrase",
+      "query": "Why does the service scale on messages waiting rather than processor use?",
+      "mode": "text",
+      "latency_ms": 4.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-consumer",
+        "adr-keda",
+        "aks-runbook",
+        "release-notes",
+        "readme",
+        "security",
+        "adr-broker",
+        "adr-identity",
+        "release-checklist",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.6218229424129005
+      }
+    },
+    {
+      "query_id": "p04",
+      "type": "paraphrase",
+      "query": "Why does the service scale on messages waiting rather than processor use?",
+      "mode": "vector",
+      "latency_ms": 22.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "adr-keda",
+        "benchmark-k6",
+        "adr-consumer",
+        "adr-slo",
+        "readme",
+        "context",
+        "kind-readme",
+        "release-notes",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.6207951908141212
+      }
+    },
+    {
+      "query_id": "p04",
+      "type": "paraphrase",
+      "query": "Why does the service scale on messages waiting rather than processor use?",
+      "mode": "hybrid",
+      "latency_ms": 24.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "adr-keda",
+        "adr-consumer",
+        "readme",
+        "release-notes",
+        "kind-readme",
+        "context",
+        "adr-slo",
+        "mvp",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.6486852030294236
+      }
+    },
+    {
+      "query_id": "p05",
+      "type": "paraphrase",
+      "query": "How does the cloud setup avoid storing passwords for storage and messaging?",
+      "mode": "text",
+      "latency_ms": 3.9,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-identity",
+        "aks-runbook",
+        "adr-consumer",
+        "readme",
+        "security",
+        "context",
+        "adr-keda",
+        "adr-broker",
+        "contributing",
+        "mvp"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9502537878387615
+      }
+    },
+    {
+      "query_id": "p05",
+      "type": "paraphrase",
+      "query": "How does the cloud setup avoid storing passwords for storage and messaging?",
+      "mode": "vector",
+      "latency_ms": 23.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "security",
+        "adr-identity",
+        "aks-runbook",
+        "mvp",
+        "context",
+        "contributing",
+        "adr-pgbouncer",
+        "adr-idempotency",
+        "readme",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9809998956758247
+      }
+    },
+    {
+      "query_id": "p05",
+      "type": "paraphrase",
+      "query": "How does the cloud setup avoid storing passwords for storage and messaging?",
+      "mode": "hybrid",
+      "latency_ms": 24.4,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "security",
+        "adr-identity",
+        "aks-runbook",
+        "readme",
+        "mvp",
+        "context",
+        "adr-consumer",
+        "adr-keda",
+        "adr-broker",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 1.0
+      }
+    },
+    {
+      "query_id": "p06",
+      "type": "paraphrase",
+      "query": "What happens to a file that fails again and again?",
+      "mode": "text",
+      "latency_ms": 3.2,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "readme",
+        "mvp",
+        "contributing",
+        "context",
+        "benchmark-k6",
+        "openapi",
+        "security",
+        "release-notes",
+        "adr-consumer"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.5040229408486723
+      }
+    },
+    {
+      "query_id": "p06",
+      "type": "paraphrase",
+      "query": "What happens to a file that fails again and again?",
+      "mode": "vector",
+      "latency_ms": 24.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "context",
+        "adr-idempotency",
+        "adr-outbox",
+        "adr-consumer",
+        "mvp",
+        "security",
+        "release-notes",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.5925511115286762
+      }
+    },
+    {
+      "query_id": "p06",
+      "type": "paraphrase",
+      "query": "What happens to a file that fails again and again?",
+      "mode": "hybrid",
+      "latency_ms": 24.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "context",
+        "mvp",
+        "contributing",
+        "security",
+        "release-notes",
+        "adr-consumer",
+        "benchmark-k6",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.5941776507202743
+      }
+    },
+    {
+      "query_id": "p07",
+      "type": "paraphrase",
+      "query": "How does the system split a long file into smaller searchable parts?",
+      "mode": "text",
+      "latency_ms": 3.9,
+      "chunks_returned": 39,
+      "ranked_documents": [
+        "aks-runbook",
+        "mvp",
+        "openapi",
+        "readme",
+        "adr-slo",
+        "contributing",
+        "context",
+        "adr-identity",
+        "benchmark-k6",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.49906593300514435
+      }
+    },
+    {
+      "query_id": "p07",
+      "type": "paraphrase",
+      "query": "How does the system split a long file into smaller searchable parts?",
+      "mode": "vector",
+      "latency_ms": 24.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-slo",
+        "adr-hybrid",
+        "aks-runbook",
+        "mvp",
+        "context",
+        "readme",
+        "openapi",
+        "adr-outbox",
+        "kind-readme",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 0.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.25,
+        "ndcg@10": 0.47142950450836146
+      }
+    },
+    {
+      "query_id": "p07",
+      "type": "paraphrase",
+      "query": "How does the system split a long file into smaller searchable parts?",
+      "mode": "hybrid",
+      "latency_ms": 25.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-slo",
+        "mvp",
+        "readme",
+        "aks-runbook",
+        "context",
+        "openapi",
+        "adr-identity",
+        "contributing",
+        "benchmark-k6",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.5547148733996122
+      }
+    },
+    {
+      "query_id": "p08",
+      "type": "paraphrase",
+      "query": "How are the two search lists combined into one result?",
+      "mode": "text",
+      "latency_ms": 3.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "mvp",
+        "context",
+        "adr-hybrid",
+        "adr-slo",
+        "release-notes",
+        "adr-outbox",
+        "benchmark-k6",
+        "contributing",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7075790686744426
+      }
+    },
+    {
+      "query_id": "p08",
+      "type": "paraphrase",
+      "query": "How are the two search lists combined into one result?",
+      "mode": "vector",
+      "latency_ms": 26.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-hybrid",
+        "adr-slo",
+        "context",
+        "mvp",
+        "readme",
+        "openapi",
+        "aks-runbook",
+        "benchmark-k6",
+        "release-notes",
+        "adr-pgbouncer"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.924133208028394
+      }
+    },
+    {
+      "query_id": "p08",
+      "type": "paraphrase",
+      "query": "How are the two search lists combined into one result?",
+      "mode": "hybrid",
+      "latency_ms": 26.7,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-hybrid",
+        "readme",
+        "adr-slo",
+        "context",
+        "mvp",
+        "release-notes",
+        "openapi",
+        "adr-consumer",
+        "contributing",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9726097514324383
+      }
+    },
+    {
+      "query_id": "p09",
+      "type": "paraphrase",
+      "query": "What is kept to explain why a document was found?",
+      "mode": "text",
+      "latency_ms": 2.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "openapi",
+        "mvp",
+        "readme",
+        "context",
+        "adr-consumer",
+        "security",
+        "release-notes",
+        "aks-runbook",
+        "adr-outbox",
+        "adr-hybrid"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9172426190597878
+      }
+    },
+    {
+      "query_id": "p09",
+      "type": "paraphrase",
+      "query": "What is kept to explain why a document was found?",
+      "mode": "vector",
+      "latency_ms": 25.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "aks-runbook",
+        "adr-outbox",
+        "security",
+        "readme",
+        "mvp",
+        "adr-consumer",
+        "adr-idempotency",
+        "release-notes",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 0.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.2,
+        "ndcg@10": 0.303575069293783
+      }
+    },
+    {
+      "query_id": "p09",
+      "type": "paraphrase",
+      "query": "What is kept to explain why a document was found?",
+      "mode": "hybrid",
+      "latency_ms": 31.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "openapi",
+        "context",
+        "readme",
+        "security",
+        "adr-consumer",
+        "mvp",
+        "aks-runbook",
+        "release-notes",
+        "adr-outbox",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8472668887613066
+      }
+    },
+    {
+      "query_id": "p10",
+      "type": "paraphrase",
+      "query": "What is the limit on file size and why is the file held in memory?",
+      "mode": "text",
+      "latency_ms": 3.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "readme",
+        "mvp",
+        "openapi",
+        "release-notes",
+        "release-checklist",
+        "contributing",
+        "security",
+        "context",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.6322710847908616
+      }
+    },
+    {
+      "query_id": "p10",
+      "type": "paraphrase",
+      "query": "What is the limit on file size and why is the file held in memory?",
+      "mode": "vector",
+      "latency_ms": 32.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "adr-idempotency",
+        "aks-runbook",
+        "adr-outbox",
+        "adr-keda",
+        "mvp",
+        "adr-consumer",
+        "adr-hybrid",
+        "context",
+        "benchmark-k6"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7959761332981399
+      }
+    },
+    {
+      "query_id": "p10",
+      "type": "paraphrase",
+      "query": "What is the limit on file size and why is the file held in memory?",
+      "mode": "hybrid",
+      "latency_ms": 31.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "mvp",
+        "adr-idempotency",
+        "openapi",
+        "adr-hybrid",
+        "security",
+        "context",
+        "benchmark-k6",
+        "aks-runbook",
+        "release-checklist"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8453616826300665
+      }
+    },
+    {
+      "query_id": "m01",
+      "type": "multi",
+      "query": "How do idempotency, the outbox and the worker cooperate to avoid duplicate processing after a crash?",
+      "mode": "text",
+      "latency_ms": 3.7,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-outbox",
+        "context",
+        "readme",
+        "mvp",
+        "benchmark-k6",
+        "aks-runbook",
+        "adr-keda",
+        "adr-idempotency",
+        "release-notes",
+        "adr-consumer"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8318632788181696
+      }
+    },
+    {
+      "query_id": "m01",
+      "type": "multi",
+      "query": "How do idempotency, the outbox and the worker cooperate to avoid duplicate processing after a crash?",
+      "mode": "vector",
+      "latency_ms": 28.5,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "mvp",
+        "adr-outbox",
+        "readme",
+        "context",
+        "adr-idempotency",
+        "release-notes",
+        "adr-consumer",
+        "contributing",
+        "security",
+        "aks-runbook"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7868647826337434
+      }
+    },
+    {
+      "query_id": "m01",
+      "type": "multi",
+      "query": "How do idempotency, the outbox and the worker cooperate to avoid duplicate processing after a crash?",
+      "mode": "hybrid",
+      "latency_ms": 28.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "mvp",
+        "adr-outbox",
+        "context",
+        "readme",
+        "adr-idempotency",
+        "release-notes",
+        "adr-consumer",
+        "aks-runbook",
+        "security",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.7757021602143187
+      }
+    },
+    {
+      "query_id": "m02",
+      "type": "multi",
+      "query": "Which components need Azure roles, and which roles do they need?",
+      "mode": "text",
+      "latency_ms": 3.0,
+      "chunks_returned": 49,
+      "ranked_documents": [
+        "readme",
+        "aks-runbook",
+        "security",
+        "adr-broker",
+        "adr-identity",
+        "release-notes",
+        "adr-consumer",
+        "openapi",
+        "contributing",
+        "mvp"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.828576998918179
+      }
+    },
+    {
+      "query_id": "m02",
+      "type": "multi",
+      "query": "Which components need Azure roles, and which roles do they need?",
+      "mode": "vector",
+      "latency_ms": 25.8,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "adr-broker",
+        "readme",
+        "security",
+        "adr-identity",
+        "contributing",
+        "mvp",
+        "context",
+        "release-notes",
+        "adr-keda"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.946493202248989
+      }
+    },
+    {
+      "query_id": "m02",
+      "type": "multi",
+      "query": "Which components need Azure roles, and which roles do they need?",
+      "mode": "hybrid",
+      "latency_ms": 26.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "adr-broker",
+        "readme",
+        "security",
+        "adr-identity",
+        "contributing",
+        "mvp",
+        "release-notes",
+        "adr-keda",
+        "adr-consumer"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.946493202248989
+      }
+    },
+    {
+      "query_id": "m03",
+      "type": "multi",
+      "query": "How does the local stack differ from the cloud stack for broker, storage and identity?",
+      "mode": "text",
+      "latency_ms": 3.5,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-identity",
+        "adr-broker",
+        "readme",
+        "security",
+        "aks-runbook",
+        "mvp",
+        "release-checklist",
+        "kind-readme",
+        "release-notes",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9601220623210976
+      }
+    },
+    {
+      "query_id": "m03",
+      "type": "multi",
+      "query": "How does the local stack differ from the cloud stack for broker, storage and identity?",
+      "mode": "vector",
+      "latency_ms": 31.9,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-identity",
+        "adr-broker",
+        "aks-runbook",
+        "security",
+        "release-notes",
+        "contributing",
+        "readme",
+        "benchmark-k6",
+        "adr-slo",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8469632907745438
+      }
+    },
+    {
+      "query_id": "m03",
+      "type": "multi",
+      "query": "How does the local stack differ from the cloud stack for broker, storage and identity?",
+      "mode": "hybrid",
+      "latency_ms": 32.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-identity",
+        "adr-broker",
+        "security",
+        "aks-runbook",
+        "readme",
+        "kind-readme",
+        "release-notes",
+        "mvp",
+        "contributing",
+        "context"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9194557033586084
+      }
+    },
+    {
+      "query_id": "m04",
+      "type": "multi",
+      "query": "What happens from upload to a search result?",
+      "mode": "text",
+      "latency_ms": 3.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "mvp",
+        "benchmark-k6",
+        "adr-hybrid",
+        "adr-slo",
+        "release-notes",
+        "openapi",
+        "readme",
+        "aks-runbook",
+        "contributing",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.4712831789585393
+      }
+    },
+    {
+      "query_id": "m04",
+      "type": "multi",
+      "query": "What happens from upload to a search result?",
+      "mode": "vector",
+      "latency_ms": 23.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "context",
+        "benchmark-k6",
+        "adr-idempotency",
+        "mvp",
+        "aks-runbook",
+        "adr-outbox",
+        "openapi",
+        "release-checklist",
+        "release-notes"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9014313391995049
+      }
+    },
+    {
+      "query_id": "m04",
+      "type": "multi",
+      "query": "What happens from upload to a search result?",
+      "mode": "hybrid",
+      "latency_ms": 25.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "readme",
+        "benchmark-k6",
+        "mvp",
+        "aks-runbook",
+        "adr-hybrid",
+        "adr-slo",
+        "release-notes",
+        "openapi",
+        "context",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8439640442912023
+      }
+    },
+    {
+      "query_id": "m05",
+      "type": "multi",
+      "query": "How does the system protect one customer's documents from another customer?",
+      "mode": "text",
+      "latency_ms": 4.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "mvp",
+        "aks-runbook",
+        "openapi",
+        "adr-outbox",
+        "adr-consumer",
+        "release-notes",
+        "readme",
+        "security",
+        "contributing"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.5758327085047057
+      }
+    },
+    {
+      "query_id": "m05",
+      "type": "multi",
+      "query": "How does the system protect one customer's documents from another customer?",
+      "mode": "vector",
+      "latency_ms": 25.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "security",
+        "adr-consumer",
+        "context",
+        "adr-identity",
+        "readme",
+        "mvp",
+        "adr-broker",
+        "aks-runbook",
+        "adr-outbox",
+        "release-checklist"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8574507523270051
+      }
+    },
+    {
+      "query_id": "m05",
+      "type": "multi",
+      "query": "How does the system protect one customer's documents from another customer?",
+      "mode": "hybrid",
+      "latency_ms": 27.9,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "security",
+        "context",
+        "mvp",
+        "adr-consumer",
+        "adr-outbox",
+        "aks-runbook",
+        "readme",
+        "adr-broker",
+        "release-notes",
+        "adr-identity"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.902152160835826
+      }
+    },
+    {
+      "query_id": "m06",
+      "type": "multi",
+      "query": "What happens when a document is deleted, and what remains?",
+      "mode": "text",
+      "latency_ms": 3.7,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "openapi",
+        "mvp",
+        "readme",
+        "context",
+        "release-notes",
+        "security",
+        "adr-consumer",
+        "adr-outbox",
+        "adr-idempotency",
+        "aks-runbook"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9475083622890744
+      }
+    },
+    {
+      "query_id": "m06",
+      "type": "multi",
+      "query": "What happens when a document is deleted, and what remains?",
+      "mode": "vector",
+      "latency_ms": 27.0,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "context",
+        "adr-outbox",
+        "aks-runbook",
+        "readme",
+        "mvp",
+        "release-notes",
+        "security",
+        "adr-consumer",
+        "openapi",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 0.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.25,
+        "ndcg@10": 0.5045414100440808
+      }
+    },
+    {
+      "query_id": "m06",
+      "type": "multi",
+      "query": "What happens when a document is deleted, and what remains?",
+      "mode": "hybrid",
+      "latency_ms": 27.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "openapi",
+        "context",
+        "mvp",
+        "readme",
+        "release-notes",
+        "adr-outbox",
+        "adr-consumer",
+        "aks-runbook",
+        "security",
+        "adr-idempotency"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8893127636718536
+      }
+    },
+    {
+      "query_id": "m07",
+      "type": "multi",
+      "query": "How do you deploy the API and worker to Kubernetes, and what scales the worker?",
+      "mode": "text",
+      "latency_ms": 3.4,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "adr-keda",
+        "readme",
+        "kind-readme",
+        "adr-slo",
+        "release-checklist",
+        "security",
+        "benchmark-k6",
+        "release-notes",
+        "context"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9271183815384791
+      }
+    },
+    {
+      "query_id": "m07",
+      "type": "multi",
+      "query": "How do you deploy the API and worker to Kubernetes, and what scales the worker?",
+      "mode": "vector",
+      "latency_ms": 30.3,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "kind-readme",
+        "readme",
+        "release-notes",
+        "adr-keda",
+        "adr-broker",
+        "mvp",
+        "adr-identity",
+        "release-checklist",
+        "security"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9551146589967666
+      }
+    },
+    {
+      "query_id": "m07",
+      "type": "multi",
+      "query": "How do you deploy the API and worker to Kubernetes, and what scales the worker?",
+      "mode": "hybrid",
+      "latency_ms": 32.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "aks-runbook",
+        "kind-readme",
+        "readme",
+        "adr-keda",
+        "release-notes",
+        "release-checklist",
+        "security",
+        "benchmark-k6",
+        "mvp",
+        "adr-slo"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.9688682696193682
+      }
+    },
+    {
+      "query_id": "m08",
+      "type": "multi",
+      "query": "What was measured in the load test, and what was not measured?",
+      "mode": "text",
+      "latency_ms": 3.2,
+      "chunks_returned": 42,
+      "ranked_documents": [
+        "contributing",
+        "mvp",
+        "readme",
+        "release-notes",
+        "aks-runbook",
+        "adr-pgbouncer",
+        "release-checklist",
+        "security",
+        "adr-broker",
+        "adr-hybrid"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.4160682835940487
+      }
+    },
+    {
+      "query_id": "m08",
+      "type": "multi",
+      "query": "What was measured in the load test, and what was not measured?",
+      "mode": "vector",
+      "latency_ms": 24.2,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "benchmark-k6",
+        "aks-runbook",
+        "contributing",
+        "release-checklist",
+        "adr-hybrid",
+        "release-notes",
+        "readme",
+        "mvp",
+        "context",
+        "adr-consumer"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8100708269332857
+      }
+    },
+    {
+      "query_id": "m08",
+      "type": "multi",
+      "query": "What was measured in the load test, and what was not measured?",
+      "mode": "hybrid",
+      "latency_ms": 27.4,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "benchmark-k6",
+        "contributing",
+        "readme",
+        "mvp",
+        "release-checklist",
+        "release-notes",
+        "adr-hybrid",
+        "aks-runbook",
+        "security",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8584747081829928
+      }
+    },
+    {
+      "query_id": "m09",
+      "type": "multi",
+      "query": "How do tracing and metrics help diagnose a slow search?",
+      "mode": "text",
+      "latency_ms": 2.8,
+      "chunks_returned": 42,
+      "ranked_documents": [
+        "adr-hybrid",
+        "adr-slo",
+        "security",
+        "mvp",
+        "release-notes",
+        "release-checklist",
+        "readme",
+        "context",
+        "aks-runbook",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.637132378119575
+      }
+    },
+    {
+      "query_id": "m09",
+      "type": "multi",
+      "query": "How do tracing and metrics help diagnose a slow search?",
+      "mode": "vector",
+      "latency_ms": 23.6,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-slo",
+        "mvp",
+        "benchmark-k6",
+        "adr-hybrid",
+        "context",
+        "readme",
+        "contributing",
+        "openapi",
+        "aks-runbook",
+        "kind-readme"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8070024726055318
+      }
+    },
+    {
+      "query_id": "m09",
+      "type": "multi",
+      "query": "How do tracing and metrics help diagnose a slow search?",
+      "mode": "hybrid",
+      "latency_ms": 27.4,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "adr-slo",
+        "adr-hybrid",
+        "mvp",
+        "context",
+        "readme",
+        "security",
+        "release-notes",
+        "benchmark-k6",
+        "aks-runbook",
+        "openapi"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.8575463324478662
+      }
+    },
+    {
+      "query_id": "m10",
+      "type": "multi",
+      "query": "What are the security gaps before a public deployment?",
+      "mode": "text",
+      "latency_ms": 3.2,
+      "chunks_returned": 33,
+      "ranked_documents": [
+        "security",
+        "release-checklist",
+        "readme",
+        "mvp",
+        "aks-runbook",
+        "openapi",
+        "contributing",
+        "adr-broker",
+        "adr-identity",
+        "adr-slo"
+      ],
+      "metrics": {
+        "hit@1": 1.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 1.0,
+        "ndcg@10": 0.6555425040860987
+      }
+    },
+    {
+      "query_id": "m10",
+      "type": "multi",
+      "query": "What are the security gaps before a public deployment?",
+      "mode": "vector",
+      "latency_ms": 28.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "release-checklist",
+        "security",
+        "mvp",
+        "readme",
+        "aks-runbook",
+        "adr-identity",
+        "adr-pgbouncer",
+        "release-notes",
+        "adr-slo",
+        "adr-outbox"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.6398314705110996
+      }
+    },
+    {
+      "query_id": "m10",
+      "type": "multi",
+      "query": "What are the security gaps before a public deployment?",
+      "mode": "hybrid",
+      "latency_ms": 29.1,
+      "chunks_returned": 50,
+      "ranked_documents": [
+        "release-checklist",
+        "security",
+        "mvp",
+        "aks-runbook",
+        "readme",
+        "adr-identity",
+        "release-notes",
+        "adr-slo",
+        "contributing",
+        "adr-broker"
+      ],
+      "metrics": {
+        "hit@1": 0.0,
+        "hit@3": 1.0,
+        "hit@10": 1.0,
+        "mrr@10": 0.5,
+        "ndcg@10": 0.6565619062195633
+      }
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+# Isolated retrieval-evaluation stack.
+#
+# Use with:
+#   docker compose -p stratum-retrieval \
+#     -f infra/docker-compose.yml \
+#     -f loadtests/retrieval/compose.eval.yml up -d --build
+#
+# The API and worker use an OpenAI-compatible embedding endpoint. The default
+# points at the local proxy in this directory. Set the EVAL_* variables to use
+# another provider. The ports are moved so this stack can run beside a default
+# Stratum stack without stopping it.
+
+services:
+  api:
+    environment:
+      EMBEDDING_PROVIDER: ${EVAL_EMBEDDING_PROVIDER:-openai}
+      EMBEDDING_BASE_URL: ${EVAL_EMBEDDING_BASE_URL:-http://host.docker.internal:8099/v1}
+      EMBEDDING_API_KEY: ${EVAL_EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EVAL_EMBEDDING_MODEL:-nomic-embed-text}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports: !override
+      - "18080:8080"
+      - "19090:9090"
+
+  worker:
+    environment:
+      EMBEDDING_PROVIDER: ${EVAL_EMBEDDING_PROVIDER:-openai}
+      EMBEDDING_BASE_URL: ${EVAL_EMBEDDING_BASE_URL:-http://host.docker.internal:8099/v1}
+      EMBEDDING_API_KEY: ${EVAL_EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EVAL_EMBEDDING_MODEL:-nomic-embed-text}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports: !override
+      - "19093:9090"
+
+  relay:
+    ports: !override
+      - "19091:9090"
+
+  postgres:
+    ports: !override
+      - "15432:5432"
+
+  pgbouncer:
+    ports: !override
+      - "16432:5432"
+
+  pgbouncer-test:
+    ports: !override
+      - "16433:5432"
+
+  redpanda:
+    ports: !override
+      - "29092:9092"
+
+  azurite:
+    ports: !override
+      - "11000:10000"
+
+  jaeger:
+    ports: !override
+      - "16687:16686"
+
+  otel-collector:
+    ports: !override
+      - "14317:4317"
+      - "14318:4318"
+      - "18889:8889"
+
+  prometheus:
+    ports: !override
+      - "19190:9090"
+
+  grafana:
+    ports: !override
+      - "13000:3000"

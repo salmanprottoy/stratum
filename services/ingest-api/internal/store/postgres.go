@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -192,20 +193,82 @@ func (s *Store) SearchVector(ctx context.Context, tenantID uuid.UUID, embedding 
 	return hits, nil
 }
 
+// SearchText normalizes the query to English lexemes and ORs them. The
+// plainto_tsquery form is added as an all-term rank boost, so short keyword
+// queries still put chunks that contain every term first. The text search
+// configuration removes stop words. A query with only stop words returns no
+// hits. Dotted identifiers such as documents.uploaded.v1.retry are one lexeme
+// in PostgreSQL, so the query also contributes lexemes from the dot-split form.
+// This keeps the raw slash form (for example kafka/redpanda) and lets a dotted
+// event name match prose that uses "retry".
+//
+// Dotted queries use ts_rank and a small count boost for the last segment. The
+// last segment is the action (retry, dlq), and a direct prose explanation often
+// repeats it more than a checklist that only mentions it. Other queries keep
+// the cover-density rank used by the existing keyword and paraphrase paths.
 func (s *Store) SearchText(ctx context.Context, tenantID uuid.UUID, query string, limit int) ([]domain.SearchHit, error) {
+	action := textDottedAction(query)
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, document_id, content, ts_rank_cd(search_vector, plainto_tsquery('english', $2)) AS score
-		FROM document_chunks
+		WITH params AS (
+			SELECT $2::text AS query
+		), terms AS (
+			SELECT lexeme
+			FROM params, unnest(tsvector_to_array(to_tsvector('english', params.query))) AS lexeme
+			UNION
+			SELECT lexeme
+			FROM params, unnest(tsvector_to_array(to_tsvector('english', replace(params.query, '.', ' ')))) AS lexeme
+		), q AS (
+			SELECT
+				to_tsquery('english', string_agg(quote_literal(lexeme), ' | ')) AS any_terms,
+				plainto_tsquery('english', (SELECT query FROM params)) AS all_terms
+			FROM terms
+		)
+		SELECT id, document_id, content,
+			CASE WHEN $3 <> '' THEN
+				ts_rank(search_vector, q.any_terms)
+				+ ts_rank(search_vector, q.all_terms)
+				+ 0.01 * (length(lower(content)) - length(replace(lower(content), lower($3), '')))
+					/ length($3)
+			ELSE
+				ts_rank_cd(search_vector, q.any_terms)
+				+ ts_rank_cd(search_vector, q.all_terms)
+			END AS score
+		FROM document_chunks, q
 		WHERE tenant_id = $1
-		  AND search_vector @@ plainto_tsquery('english', $2)
+		  AND q.any_terms IS NOT NULL
+		  AND search_vector @@ q.any_terms
 		ORDER BY score DESC, id ASC
-		LIMIT $3`,
-		tenantID, query, limit)
+		LIMIT $4`,
+		tenantID, query, action, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanHits(rows)
+}
+
+var (
+	dottedIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$`)
+	dottedAction     = regexp.MustCompile(`^[A-Za-z]{2,}$`)
+)
+
+// textDottedAction returns the action segment of a valid dotted identifier in
+// the query, for example "retry" from documents.uploaded.v1.retry. The final
+// segment must be an alphabetic word of at least two letters. A sentence
+// period, decimal, version number, IP address, abbreviation, or malformed
+// segment does not activate the dotted ranking path.
+func textDottedAction(query string) string {
+	for _, field := range strings.Fields(query) {
+		token := strings.Trim(field, `.,;:!?()[]{}<>"'`)
+		if !dottedIdentifier.MatchString(token) {
+			continue
+		}
+		action := token[strings.LastIndex(token, ".")+1:]
+		if dottedAction.MatchString(action) {
+			return action
+		}
+	}
+	return ""
 }
 
 func scanHits(rows pgx.Rows) ([]domain.SearchHit, error) {
