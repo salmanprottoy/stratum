@@ -34,10 +34,12 @@ class FakeMessage:
     partition = 0
     offset = 4
     key = b"document-key"
-    headers: list[tuple[str, bytes]] = []
 
-    def __init__(self, value: bytes) -> None:
+    def __init__(
+        self, value: bytes, headers: list[tuple[str, bytes]] | None = None
+    ) -> None:
         self.value = value
+        self.headers = headers or []
 
 
 class FakeConsumer:
@@ -96,3 +98,65 @@ async def test_kafka_busy_reschedule_keeps_the_attempt_count() -> None:
     assert headers["x-attempt"] == b"1"
     assert 0 < float(headers["x-not-before"]) - time.time() < 60
     assert len(consumer.commits) == 1
+
+
+async def test_kafka_dead_letter_routes_to_dlq_topic_with_code_and_attempt() -> None:
+    event = make_event(b"data")
+    message = FakeMessage(event_body(event), headers=[("x-attempt", b"3")])
+    consumer = FakeConsumer(message)
+    producer = FakeProducer()
+    broker = KafkaBroker(["localhost:9092"], "documents.uploaded.v1", "stratum")
+    broker._consumer = consumer
+    broker._producer = producer
+
+    stream = broker.messages()
+    delivery = await anext(stream)
+    await delivery.dead_letter("blob_unavailable")
+    await stream.aclose()
+
+    assert len(producer.sent) == 1
+    topic, value, key, headers = producer.sent[0]
+    assert topic == "documents.uploaded.v1.dlq"
+    assert value == message.value
+    assert key == message.key
+    assert headers["x-error-code"] == b"blob_unavailable"
+    assert headers["x-attempt"] == b"3"
+    assert len(consumer.commits) == 1
+
+
+async def test_kafka_invalid_event_goes_straight_to_dlq_without_a_delivery() -> None:
+    message = FakeMessage(b"not-json")
+    consumer = FakeConsumer(message)
+    producer = FakeProducer()
+    broker = KafkaBroker(["localhost:9092"], "documents.uploaded.v1", "stratum")
+    broker._consumer = consumer
+    broker._producer = producer
+
+    deliveries = [delivery async for delivery in broker.messages()]
+
+    assert deliveries == []
+    assert len(producer.sent) == 1
+    topic, value, key, headers = producer.sent[0]
+    assert topic == "documents.uploaded.v1.dlq"
+    assert value == b"not-json"
+    assert key == message.key
+    assert headers["x-error-code"] == b"invalid_event"
+    assert headers["x-attempt"] == b"1"
+    assert len(consumer.commits) == 1
+
+
+async def test_kafka_malformed_headers_fall_back_to_attempt_one() -> None:
+    event = make_event(b"data")
+    message = FakeMessage(
+        event_body(event), headers=[("x-attempt", b"oops"), ("x-not-before", b"bad")]
+    )
+    consumer = FakeConsumer(message)
+    broker = KafkaBroker(["localhost:9092"], "documents.uploaded.v1", "stratum")
+    broker._consumer = consumer
+    broker._producer = FakeProducer()
+
+    stream = broker.messages()
+    delivery = await anext(stream)
+    await stream.aclose()
+
+    assert delivery.attempt == 1
