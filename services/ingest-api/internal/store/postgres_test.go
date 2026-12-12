@@ -13,6 +13,7 @@ func TestTextDottedAction(t *testing.T) {
 		{"uppercase action", "Documents.Uploaded.V1.Retry", "Retry"},
 		{"sentence period", "How does the consumer retry work.", ""},
 		{"abbreviation", "use e.g. this example", ""},
+		{"dotted abbreviation", "M.Sc. admission", ""},
 		{"decimal", "version 0.5 is old", ""},
 		{"version number", "release 17.12 now", ""},
 		{"ip address", "connect to 127.0.0.1 now", ""},

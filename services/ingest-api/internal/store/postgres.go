@@ -197,7 +197,9 @@ func (s *Store) SearchVector(ctx context.Context, tenantID uuid.UUID, embedding 
 // plainto_tsquery form is added as an all-term rank boost, so short keyword
 // queries still put chunks that contain every term first. The text search
 // configuration removes stop words. A query with only stop words returns no
-// hits. Dotted identifiers such as documents.uploaded.v1.retry are one lexeme
+// hits. The OR query uses the simple configuration so lexemes already produced
+// by to_tsvector are not stemmed a second time. Dotted identifiers such as
+// documents.uploaded.v1.retry are one lexeme
 // in PostgreSQL, so the query also contributes lexemes from the dot-split form.
 // This keeps the raw slash form (for example kafka/redpanda) and lets a dotted
 // event name match prose that uses "retry".
@@ -219,7 +221,7 @@ func (s *Store) SearchText(ctx context.Context, tenantID uuid.UUID, query string
 			FROM params, unnest(tsvector_to_array(to_tsvector('english', replace(params.query, '.', ' ')))) AS lexeme
 		), q AS (
 			SELECT
-				to_tsquery('english', string_agg(quote_literal(lexeme), ' | ')) AS any_terms,
+				to_tsquery('simple', string_agg(quote_literal(lexeme), ' | ')) AS any_terms,
 				plainto_tsquery('english', (SELECT query FROM params)) AS all_terms
 			FROM terms
 		)
@@ -248,13 +250,14 @@ func (s *Store) SearchText(ctx context.Context, tenantID uuid.UUID, query string
 }
 
 var (
-	dottedIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$`)
+	dottedIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]{2,})+$`)
 	dottedAction     = regexp.MustCompile(`^[A-Za-z]{2,}$`)
 )
 
 // textDottedAction returns the action segment of a valid dotted identifier in
-// the query, for example "retry" from documents.uploaded.v1.retry. The final
-// segment must be an alphabetic word of at least two letters. A sentence
+// the query, for example "retry" from documents.uploaded.v1.retry. Every
+// segment must be at least two characters, and the final segment must be an
+// alphabetic word of at least two letters. A sentence
 // period, decimal, version number, IP address, abbreviation, or malformed
 // segment does not activate the dotted ranking path.
 func textDottedAction(query string) string {

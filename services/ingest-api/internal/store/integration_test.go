@@ -412,6 +412,35 @@ func TestSearchTextRanksDottedAction(t *testing.T) {
 	}
 }
 
+func TestSearchTextMatchesStemmedLexeme(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	fake := &embed.Fake{Dim: 1536}
+	vectors, err := fake.Embed(ctx, []string{"agreeing"})
+	if err != nil {
+		t.Fatalf("embed: %v", err)
+	}
+
+	doc := sampleDocument(tenantID, "idem-stemmed-lexeme")
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	content := "They were agreeing on the plan."
+	if _, err := admin.Exec(ctx, `
+		INSERT INTO document_chunks (tenant_id, document_id, chunk_index, content, embedding)
+		VALUES ($1, $2, 0, $3, $4::halfvec)`,
+		tenantID, doc.ID, content, encodeHalfvec(vectors[0])); err != nil {
+		t.Fatalf("insert chunk: %v", err)
+	}
+
+	hits, err := db.SearchText(ctx, tenantID, "agreeing", 10)
+	if err != nil {
+		t.Fatalf("stemmed lexeme search: %v", err)
+	}
+	if len(hits) == 0 || !strings.Contains(hits[0].Content, "agreeing") {
+		t.Fatalf("stemmed lexeme top hit = %+v, want the agreeing chunk", hits)
+	}
+}
+
 func TestSearchThroughPgBouncer(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL_PGBOUNCER")
 	if dsn == "" {

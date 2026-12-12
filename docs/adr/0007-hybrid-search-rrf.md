@@ -21,11 +21,14 @@ out a small tenant's candidates and return fewer than `k` rows.
   text hit from displacing the vector top answer; the second keeps an
   unsupported text top from being buried by vector-supported support chunks.
 - Normalize text queries to English lexemes OR-ed together with an all-term
-  `plainto_tsquery` rank boost, and remove stop words. Dotted identifiers such
-  as `documents.uploaded.v1.retry` also contribute their dot-split lexemes and
-  use `ts_rank` with a count boost on the final action segment. Sentences,
-  decimals, version numbers, IP addresses and abbreviations keep the
-  cover-density rank.
+  `plainto_tsquery` rank boost, and remove stop words. Build the OR query with
+  `to_tsquery('simple', ...)` so already-stemmed lexemes are not stemmed a
+  second time. Dotted identifiers such as `documents.uploaded.v1.retry` also
+  contribute their dot-split lexemes and use `ts_rank` with a count boost on
+  the final action segment. Every segment must be at least two letters or
+  digits, so abbreviations such as `M.Sc` take the ordinary ranking path.
+  Sentences, decimals, version numbers and IP addresses keep the cover-density
+  rank.
 - For vector retrieval, set `hnsw.iterative_scan = strict_order` and
   `hnsw.ef_search = 100` inside a transaction, but only when
   `current_setting('hnsw.iterative_scan', true)` is not null. pgvector < 0.8

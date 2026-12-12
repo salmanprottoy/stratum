@@ -52,6 +52,8 @@ def request_json(
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", "replace")
         raise HarnessError(f"{method} {url} returned {exc.code}: {raw}") from exc
+    except TimeoutError as exc:
+        raise HarnessError(f"{method} {url} timed out") from exc
     except urllib.error.URLError as exc:
         raise HarnessError(f"{method} {url} failed: {exc.reason}") from exc
 
@@ -261,12 +263,17 @@ def build_report(results: dict[str, Any], report_path: Path) -> str:
         "",
         "- The corpus is Stratum's own documentation. It is a reproducible technical corpus, not customer data.",
         "- Relevance is judged at document level. Chunk quality is not graded.",
-        "- The local embedding model is not OpenAI `text-embedding-3-small`. Results are model-specific.",
+        "- Results depend on the embedding model selected for this run; see the provider label above.",
         "- One run on one machine. Latency includes the client, API, embedding call and database.",
         "- The harness does not measure answer quality, extraction quality or cost.",
         "",
     ]
     return "\n".join(lines)
+
+
+def retained_ranks(ranked: list[str], k: int) -> list[str]:
+    """Keep every rank the fixed @10 metrics can score, even for a smaller k."""
+    return ranked[: max(k, 10)]
 
 
 def relative_path(path: Path) -> str:
@@ -368,7 +375,7 @@ def main() -> int:
                     "mode": mode,
                     "latency_ms": round(latency_ms, 1),
                     "chunks_returned": len(hits),
-                    "ranked_documents": ranked[:k],
+                    "ranked_documents": retained_ranks(ranked, k),
                     "metrics": metrics,
                 }
             )

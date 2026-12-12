@@ -197,4 +197,5 @@ and `TestFuseDoesNotBoostSupportedTextTop` cover the fusion rules.
 - One run on one machine. Latency includes the client, API, embedding call and database.
 - The search and harness changes were uncommitted at run time; the code commit is the base commit.
 - The `0.005` and `0.010` fusion bonuses and the `0.01` dotted-action count boost are calibrated on this 30-query gold set. Recheck them when the model or corpus changes.
+- Two text-search correctness fixes landed after this run: already-stemmed lexemes are no longer stemmed a second time, and dotted abbreviations such as `M.Sc` no longer take the dotted-action ranking path. The numbers above were measured before those fixes; rerun the harness before using them as a current baseline.
 - The harness does not measure answer quality, extraction quality or cost.

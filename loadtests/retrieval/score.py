@@ -33,6 +33,14 @@ def corpus_fingerprint(documents: list[dict[str, Any]]) -> str:
     return digest.hexdigest()
 
 
+def display_path(path: Path) -> str:
+    """Show a path relative to the repository when possible, else as given."""
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def git_state() -> tuple[str, bool]:
     try:
         commit = subprocess.check_output(
@@ -91,12 +99,12 @@ def main() -> int:
     results.setdefault("git_commit", git_state()[0])
     results.setdefault("git_dirty", git_state()[1])
     results.setdefault("corpus_sha256", corpus_fingerprint(documents))
-    results.setdefault("results_file", str(out_path.relative_to(ROOT)) if out_path.is_relative_to(ROOT) else str(out_path))
+    results["results_file"] = display_path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2) + "\n")
 
-    print(f"rescored {len(results['results'])} rows from {results_path.relative_to(ROOT)}")
-    print(f"wrote {out_path.relative_to(ROOT)}")
+    print(f"rescored {len(results['results'])} rows from {display_path(results_path)}")
+    print(f"wrote {display_path(out_path)}")
     for mode in evaluate.MODES:
         row = results["summary"]["overall"][mode]
         print(
