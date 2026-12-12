@@ -24,6 +24,19 @@ const (
 	defaultLimit = 10
 	maxLimit     = 50
 	rrfK         = 60.0
+	// Vector has the best top-1 rate. A small bonus on its first-place vote
+	// keeps a support-only text hit from displacing the vector top answer. The
+	// value is empirical on the 30-query gold set; recheck it after a model,
+	// corpus or text-ranking change.
+	vectorTopRankBonus = 0.005
+	// When the text top document has no vector support in the top 10 chunks,
+	// the arms disagree. A small text bonus keeps the text answer from being
+	// buried by vector-supported support chunks. The value was raised from
+	// 0.0075 after the dotted-query ranking made the text top the exact answer
+	// for k08; it still must not overtake the vector top on other queries.
+	// Calibrated on the same set.
+	unsupportedTextTopBonus = 0.010
+	topSupportDepth         = 10
 )
 
 // SearchRequest is one POST /v1/search body.
@@ -105,6 +118,21 @@ func Fuse(vector, text []domain.SearchHit, limit int) []domain.SearchHit {
 		text int
 	}
 	entries := make(map[int64]*entry)
+	textTopUnsupported := false
+	if len(text) > 0 {
+		textTop := text[0].DocumentID
+		supported := false
+		for i, hit := range vector {
+			if i >= topSupportDepth {
+				break
+			}
+			if hit.DocumentID == textTop {
+				supported = true
+				break
+			}
+		}
+		textTopUnsupported = !supported
+	}
 
 	for i, hit := range vector {
 		rank := i + 1
@@ -138,6 +166,12 @@ func Fuse(vector, text []domain.SearchHit, limit int) []domain.SearchHit {
 			score += 1.0 / (rrfK + float64(e.text))
 			r := e.text
 			hit.TextRank = &r
+		}
+		if e.vec == 1 {
+			score += vectorTopRankBonus
+		}
+		if e.text == 1 && textTopUnsupported {
+			score += unsupportedTextTopBonus
 		}
 		hit.Score = score
 		out = append(out, hit)
