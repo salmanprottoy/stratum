@@ -4,9 +4,18 @@
 
 **Blocked by:** 21
 
-**Status:** done-unverified
+**Status:** done
 
-**Verification:** The collector, Jaeger, Prometheus and Grafana run; the trace is visible; all Prometheus targets are up. Grafana has the `Stratum pipeline` dashboard with request-rate and outbox-backlog panels, but I did not open the dashboard.
+**Verification:** Ran on 2026-12-14 from `main` at `12926e3`. `make up` started the
+collector, Jaeger, Prometheus and Grafana, and every Prometheus target reported
+`up`: `ingest-api`, `outbox-relay`, `ai-worker` and `otel-collector`. `make smoke`
+passed: upload to `INDEXED`, replay, hybrid search, and one trace with the
+`POST /v1/documents`, `document.process` and `outbox.publish` spans. Jaeger lists
+two traces for `stratum-ingest-api` in the same hour. The `Stratum pipeline`
+dashboard was opened in Grafana and shows data: `Ingest requests by status`
+(2xx), `Outbox backlog` (published/s), `Worker processing p95`,
+`Indexed vs failed documents` and `Search p95 (API side)`. `DLQ messages` shows
+"No data", as expected: no dead letter occurred in this run.
 
-- [ ] One trace is visible and the dashboard shows request rate and outbox backlog. — not met: the dashboard was not viewed.
+- [x] One trace is visible and the dashboard shows request rate and outbox backlog.
 - [x] `make check` is green.
