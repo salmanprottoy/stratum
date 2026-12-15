@@ -325,6 +325,28 @@ class BootstrapSafetyTest(unittest.TestCase):
         errors = check_deploy_safety.check_bootstrap_text(text)
         self.assertTrue(any("fail closed" in error for error in errors), errors)
 
+    def test_bootstrap_group_lookup_fails_closed(self) -> None:
+        text = read(BOOTSTRAP).replace(
+            'if ! STATE_GROUP_ID="$(az group show',
+            'STATE_GROUP_ID="$(az group show',
+            1,
+        )
+        self.assertNotEqual(text, read(BOOTSTRAP))
+        errors = check_deploy_safety.check_bootstrap_text(text)
+        self.assertTrue(any("az group show" in error for error in errors), errors)
+
+    def test_bootstrap_lock_lookup_matches_the_resource_group_lock_id(self) -> None:
+        text = read(BOOTSTRAP).replace(
+            "--query \"[?id=='${STATE_LOCK_ID}'].level | [0]\"",
+            "--query \"[?name=='${STATE_LOCK_NAME}'].level | [0]\"",
+            1,
+        )
+        self.assertNotEqual(text, read(BOOTSTRAP))
+        errors = check_deploy_safety.check_bootstrap_text(text)
+        self.assertTrue(
+            any("state lock id" in error.lower() for error in errors), errors
+        )
+
     def test_bootstrap_protects_state_blob_history(self) -> None:
         text = read(BOOTSTRAP).replace(
             "az storage account blob-service-properties update",
@@ -366,6 +388,9 @@ class BootstrapExecutionTest(unittest.TestCase):
         self,
         lock_level: Optional[str] = None,
         lock_error: bool = False,
+        group_id: Optional[str] = None,
+        group_error: bool = False,
+        child_lock: bool = False,
         with_gh: bool = True,
     ) -> Tuple[subprocess.CompletedProcess, str, str]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,11 +408,23 @@ case "$*" in
   "account set"*) exit 0 ;;
   "account show"*) echo tenant-123 ;;
   "group create"*) exit 0 ;;
+  "group show"*)
+    if [ -n "${FAKE_GROUP_ERROR:-}" ]; then echo "group lookup failed" >&2; exit 1; fi
+    echo "${FAKE_GROUP_ID:-/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/stratum-tfstate}"
+    exit 0 ;;
   "storage account"*) exit 0 ;;
   "storage container"*) exit 0 ;;
   "lock list"*)
     if [ -n "${FAKE_LOCK_ERROR:-}" ]; then echo "lookup failed" >&2; exit 1; fi
-    if [ -n "${FAKE_LOCK_LEVEL:-}" ]; then echo "$FAKE_LOCK_LEVEL"; fi
+    expected="id=='${FAKE_GROUP_ID:-/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/stratum-tfstate}/providers/Microsoft.Authorization/locks/stratum-state-protect'"
+    case "$*" in
+      *"$expected"*)
+        if [ -n "${FAKE_LOCK_LEVEL:-}" ]; then echo "$FAKE_LOCK_LEVEL"; fi
+        exit 0 ;;
+      *"name=='stratum-state-protect'"*)
+        if [ -n "${FAKE_CHILD_LOCK:-}" ]; then echo CanNotDelete; fi
+        exit 0 ;;
+    esac
     exit 0 ;;
   "lock show"*)
     if [ -n "${FAKE_LOCK_LEVEL:-}" ]; then echo "$FAKE_LOCK_LEVEL"; exit 0; fi
@@ -424,6 +461,9 @@ exit 0
             env = os.environ.copy()
             env.pop("FAKE_LOCK_LEVEL", None)
             env.pop("FAKE_LOCK_ERROR", None)
+            env.pop("FAKE_GROUP_ID", None)
+            env.pop("FAKE_GROUP_ERROR", None)
+            env.pop("FAKE_CHILD_LOCK", None)
             env.pop("GITHUB_ENVIRONMENT", None)
             env.pop("DEPLOY_SCOPE", None)
             path = f"{bin_dir}:{os.environ['PATH']}" if with_gh else str(bin_dir)
@@ -450,6 +490,12 @@ exit 0
                 env["FAKE_LOCK_LEVEL"] = lock_level
             if lock_error:
                 env["FAKE_LOCK_ERROR"] = "1"
+            if group_id is not None:
+                env["FAKE_GROUP_ID"] = group_id
+            if group_error:
+                env["FAKE_GROUP_ERROR"] = "1"
+            if child_lock:
+                env["FAKE_CHILD_LOCK"] = "1"
             result = subprocess.run(
                 ["bash", str(BOOTSTRAP)],
                 env=env,
@@ -489,6 +535,26 @@ exit 0
         self.assertIn("failed to read existing state resource group locks", result.stderr)
         self.assertNotIn("lock create", az_log)
 
+    def test_bootstrap_fails_when_group_lookup_fails(self) -> None:
+        result, az_log, _ = self.run_bootstrap(group_error=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("failed to resolve state resource group ID", result.stderr)
+        self.assertNotIn("lock create", az_log)
+
+    def test_bootstrap_uses_canonical_group_id_for_lock_lookup(self) -> None:
+        canonical = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/STRATUM-TFSTATE"
+        result, az_log, _ = self.run_bootstrap(
+            lock_level="CanNotDelete", group_id=canonical
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("lock list", az_log)
+        self.assertNotIn("lock create", az_log)
+
+    def test_bootstrap_ignores_same_name_child_lock(self) -> None:
+        result, az_log, _ = self.run_bootstrap(child_lock=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("lock create --name stratum-state-protect", az_log)
+
     def test_bootstrap_does_not_claim_variables_when_gh_is_missing(self) -> None:
         result, _, _ = self.run_bootstrap(with_gh=False)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -505,6 +571,14 @@ class SmokeSafetyTest(unittest.TestCase):
         self.assertNotEqual(text, read(SMOKE))
         errors = check_deploy_safety.check_smoke_text(text)
         self.assertTrue(any("--max-time" in error for error in errors), errors)
+
+    def test_smoke_zero_timeout_is_rejected(self) -> None:
+        for value in ("0", "0.0", "5s"):
+            with self.subTest(value=value):
+                text = read(SMOKE).replace("--max-time 5", f"--max-time {value}", 1)
+                self.assertNotEqual(text, read(SMOKE))
+                errors = check_deploy_safety.check_smoke_text(text)
+                self.assertTrue(any("--max-time" in error for error in errors), errors)
 
 
 class WorkflowSafetyTest(unittest.TestCase):
@@ -596,6 +670,12 @@ class WorkflowSafetyTest(unittest.TestCase):
             "curl -fsS http://127.0.0.1:18080/readyz",
             1,
         )
+        self.assertNotEqual(text, read(WORKFLOW))
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
+
+    def test_workflow_zero_timeout_is_rejected(self) -> None:
+        text = read(WORKFLOW).replace("--max-time 5", "--max-time 0", 1)
         self.assertNotEqual(text, read(WORKFLOW))
         errors = check_deploy_safety.check_workflow_text(text)
         self.assertTrue(any("--max-time" in error for error in errors), errors)

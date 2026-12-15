@@ -372,9 +372,44 @@ def check_bootstrap_text(text: str) -> List[str]:
             "bootstrap: state resource group lock lookup must fail closed with "
             '`if ! EXISTING_STATE_LOCK_LEVEL="$(az lock list ...`'
         )
-    elif '--resource-group "$STATE_RESOURCE_GROUP"' not in lock_lookup.group(0):
+    else:
+        command = lock_lookup.group(0)
+        if '--resource-group "$STATE_RESOURCE_GROUP"' not in command:
+            errors.append(
+                'bootstrap: state resource group lock lookup must target --resource-group "$STATE_RESOURCE_GROUP"'
+            )
+        if "--query \"[?id=='${STATE_LOCK_ID}'].level | [0]\"" not in command:
+            errors.append(
+                "bootstrap: state lock ID lookup must use "
+                "--query \"[?id=='${STATE_LOCK_ID}'].level | [0]\""
+            )
+    group_lookup = re.search(
+        r'if !\s+STATE_GROUP_ID="\$\(az group show'
+        r"(?:(?!\nfi\b).)*?\nfi\b",
+        text,
+        re.S,
+    )
+    if group_lookup is None:
         errors.append(
-            'bootstrap: state resource group lock lookup must target --resource-group "$STATE_RESOURCE_GROUP"'
+            "bootstrap: state resource group ID lookup must fail closed with az group show"
+        )
+    else:
+        command = group_lookup.group(0)
+        if '--name "$STATE_RESOURCE_GROUP"' not in command:
+            errors.append(
+                'bootstrap: state resource group ID lookup must use --name "$STATE_RESOURCE_GROUP"'
+            )
+        if "--query id" not in command:
+            errors.append(
+                "bootstrap: state resource group ID lookup must use --query id"
+            )
+    lock_id_definition = (
+        'STATE_LOCK_ID="${STATE_GROUP_ID}/providers/'
+        'Microsoft.Authorization/locks/${STATE_LOCK_NAME}"'
+    )
+    if lock_id_definition not in text:
+        errors.append(
+            "bootstrap: state lock ID must use the resolved resource group ID"
         )
     if re.search(r"az lock (?:show|list)[^\n]*\|\|\s*true", text):
         errors.append(
@@ -393,10 +428,14 @@ def _curl_timeout_errors(label: str, text: str) -> List[str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if re.search(r"(?<![\w-])curl(?:\s|$)", stripped) and not re.search(
-            r"--max-time\s+[0-9]+(?:\.[0-9]+)?", stripped
-        ):
-            errors.append(f"{label}: curl request must set --max-time: {stripped}")
+        if re.search(r"(?<![\w-])curl(?:\s|$)", stripped):
+            values = re.findall(
+                r"--max-time\s+([0-9]+(?:\.[0-9]+)?)(?=\s|$)", stripped
+            )
+            if not values or any(float(value) <= 0 for value in values):
+                errors.append(
+                    f"{label}: curl request must set a positive --max-time: {stripped}"
+                )
     return errors
 
 
