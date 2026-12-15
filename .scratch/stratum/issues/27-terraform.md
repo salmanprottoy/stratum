@@ -6,7 +6,7 @@
 
 **Status:** done-unverified
 
-**Verification:** `terraform fmt -check` and `terraform validate` pass. No plan was produced (no Azure credentials), so "no static secret in the plan" is unchecked.
+**Verification:** `terraform fmt -check` passes and `terraform validate` passes. No plan was produced (no Azure credentials), so "no static secret in the plan" is unchecked. The plan steps and checks are in runbook section 4. The operator needs Terraform 1.9.0 or later (CI uses 1.15.8). The plan check covers the resources Terraform creates: no Service Bus authorization rule, storage account key or SAS resource. The Service Bus namespace keeps SAS local auth at the provider default (`local_auth_enabled = true`); no key or connection string is passed to the pods.
 
-- [ ] `terraform fmt -check`, `init -backend=false` and `validate` pass; no static secret appears in the plan. — fmt/validate pass; no plan was produced.
+- [ ] `terraform fmt -check`, `init -backend=false` and `validate` pass; no static secret appears in the plan. — fmt/validate pass; no plan was produced. Record the plan resource types, the check for authorization-rule and `_sas` resources, the sensitive `administrator_password` line and the apply result.
 - [x] `make check` is green.
