@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 
 import pytest
@@ -184,6 +185,7 @@ async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
             assert original.attempt == 1
             original_sequence = recording.messages[-1].sequence_number
 
+            rescheduled_at = time.monotonic()
             await original.reschedule(SCHEDULED_DELAY_SECONDS)
         finally:
             await stream.aclose()
@@ -201,6 +203,8 @@ async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
         stream = broker.messages()
         try:
             copy = await asyncio.wait_for(anext(stream), timeout=15)
+            received_at = time.monotonic()
+            assert received_at >= rescheduled_at + SCHEDULED_DELAY_SECONDS
             assert copy.event == event
             assert copy.attempt == 1
 
