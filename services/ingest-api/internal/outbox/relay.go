@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/broker"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
@@ -170,15 +171,29 @@ func (r *Relay) Tick(ctx context.Context) (int, error) {
 		events = append(events, broker.EventFromOutbox(e))
 	}
 
-	// Continue the stored trace. Every event in a batch may carry a different
-	// traceparent; the first one makes the relay span part of the same trace as
-	// the upload that created the batch.
-	publishCtx, span := otel.Tracer("stratum/outbox-relay").Start(
-		telemetry.ExtractTraceparent(ctx, batch.Events[0].TraceParent), "outbox.publish")
-	defer span.End()
-	span.SetAttributes(attribute.Int("outbox.batch_size", len(events)))
+	// Every event in a batch may carry a different traceparent. Create one
+	// publish span per event so every upload trace has its publish span,
+	// independent of where the event falls in the relay batch.
+	tracer := otel.Tracer("stratum/outbox-relay")
+	spans := make([]trace.Span, 0, len(batch.Events))
+	for _, event := range batch.Events {
+		_, span := tracer.Start(
+			telemetry.ExtractTraceparent(ctx, event.TraceParent),
+			"outbox.publish",
+		)
+		span.SetAttributes(
+			attribute.Int("outbox.batch_size", len(events)),
+			attribute.String("outbox.event_id", event.ID.String()),
+		)
+		spans = append(spans, span)
+	}
+	defer func() {
+		for _, span := range spans {
+			span.End()
+		}
+	}()
 
-	if err := r.Publisher.Publish(publishCtx, events); err != nil {
+	if err := r.Publisher.Publish(ctx, events); err != nil {
 		// Rollback keeps every row unpublished. A partial broker success is
 		// retried, which is why consumers must be idempotent.
 		r.Store.Release(ctx, batch)

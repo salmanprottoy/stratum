@@ -34,6 +34,12 @@ DATA_RESOURCES = (
     ("azurerm_postgresql_flexible_server_database", "stratum"),
 )
 
+EXPECTED_BUDGET_NOTIFICATIONS = (
+    ("80", "Actual"),
+    ("100", "Forecasted"),
+    ("100", "Actual"),
+)
+
 RESOURCE_RE = re.compile(r'(?m)^\s*resource\s+"([^"]+)"\s+"([^"]+)"\s*\{')
 VARIABLE_RE = re.compile(r'(?m)^\s*variable\s+"([^"]+)"\s*\{')
 
@@ -78,6 +84,52 @@ def _brace_body(text: str, open_index: int) -> Optional[str]:
                 return text[open_index + 1 : index]
         index += 1
     return None
+
+
+def _strip_hcl_comments(text: str) -> str:
+    """Remove HCL comments while keeping strings and line structure."""
+    result: List[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == '"':
+            start = index
+            index += 1
+            while index < length:
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                if text[index] == '"':
+                    index += 1
+                    break
+                index += 1
+            result.append(text[start:index])
+            continue
+        if char == "#" or (
+            char == "/" and index + 1 < length and text[index + 1] == "/"
+        ):
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            result.append("\n")
+            index = newline + 1
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "*":
+            end = text.find("*/", index + 2)
+            if end == -1:
+                block = text[index:]
+                index = length
+            else:
+                block = text[index : end + 2]
+                index = end + 2
+            result.append(
+                "".join("\n" if item == "\n" else " " for item in block)
+            )
+            continue
+        result.append(char)
+        index += 1
+    return "".join(result)
 
 
 def _blocks(text: str, pattern: re.Pattern[str]) -> Dict[str, str]:
@@ -126,6 +178,8 @@ def _has_prevent_destroy(body: str) -> bool:
 
 def check_terraform_text(main_text: str, variables_text: str) -> List[str]:
     errors: List[str] = []
+    main_text = _strip_hcl_comments(main_text)
+    variables_text = _strip_hcl_comments(variables_text)
     resources = _resource_blocks(main_text)
     variables = _variable_blocks(variables_text)
 
@@ -159,24 +213,42 @@ def check_terraform_text(main_text: str, variables_text: str) -> List[str]:
                 "terraform: budget alert needs lifecycle ignore_changes = [time_period]"
             )
         notifications = _child_blocks(budget, "notification")
-        if not notifications:
+        if len(notifications) != len(EXPECTED_BUDGET_NOTIFICATIONS):
             errors.append(
-                "terraform: budget alert needs at least one notification block"
+                "terraform: budget alert needs three notifications "
+                "(80% actual, 100% forecasted, 100% actual)"
             )
-        elif not any(
-            _has_line(notification, "enabled", r"true")
-            and _has_line(notification, "threshold", r"\d+(?:\.\d+)?")
-            and _has_line(
+        pairs: List[Tuple[str, str]] = []
+        for notification in notifications:
+            threshold_match = re.search(
+                r"(?m)^\s*threshold\s*=\s*\"?([0-9]+(?:\.[0-9]+)?)\"?\s*(?:#.*)?$",
+                notification,
+            )
+            type_match = re.search(
+                r'(?m)^\s*threshold_type\s*=\s*"(Actual|Forecasted)"\s*(?:#.*)?$',
+                notification,
+            )
+            enabled_ok = _has_line(notification, "enabled", r"true")
+            operator_ok = _has_line(notification, "operator", r'"GreaterThan"')
+            email_ok = _has_line(
                 notification,
                 "contact_emails",
                 r"\[\s*var\.budget_alert_email\s*\]",
             )
-            for notification in notifications
-        ):
-            errors.append(
-                "terraform: budget alert notification must be enabled and use "
-                "contact_emails = [var.budget_alert_email]"
-            )
+            if not (enabled_ok and operator_ok and threshold_match and type_match and email_ok):
+                errors.append(
+                    "terraform: budget alert notification must be enabled with "
+                    'operator = "GreaterThan", a numeric threshold and '
+                    "contact_emails = [var.budget_alert_email]"
+                )
+            if threshold_match and type_match:
+                pairs.append((threshold_match.group(1), type_match.group(1)))
+        for threshold, threshold_type in EXPECTED_BUDGET_NOTIFICATIONS:
+            if (threshold, threshold_type) not in pairs:
+                errors.append(
+                    "terraform: budget alert needs notification "
+                    f'threshold = {threshold} with threshold_type = "{threshold_type}"'
+                )
 
     email_variable = variables.get("budget_alert_email")
     if email_variable is None:
@@ -289,9 +361,24 @@ def check_bootstrap_text(text: str) -> List[str]:
             errors.append(
                 'bootstrap: state resource group lock must target --resource-group "$STATE_RESOURCE_GROUP"'
             )
-    if "az lock show" not in text:
+    lock_lookup = re.search(
+        r'if !\s+EXISTING_STATE_LOCK_LEVEL="\$\(az lock list'
+        r"(?:(?!\nfi\b).)*?\nfi\b",
+        text,
+        re.S,
+    )
+    if lock_lookup is None:
         errors.append(
-            "bootstrap: state resource group lock check must use az lock show before creating the lock"
+            "bootstrap: state resource group lock lookup must fail closed with "
+            '`if ! EXISTING_STATE_LOCK_LEVEL="$(az lock list ...`'
+        )
+    elif '--resource-group "$STATE_RESOURCE_GROUP"' not in lock_lookup.group(0):
+        errors.append(
+            'bootstrap: state resource group lock lookup must target --resource-group "$STATE_RESOURCE_GROUP"'
+        )
+    if re.search(r"az lock (?:show|list)[^\n]*\|\|\s*true", text):
+        errors.append(
+            "bootstrap: state resource group lock lookup must not ignore errors with || true"
         )
     if re.search(r"(?m)^\s*az lock delete\b", text):
         errors.append(
@@ -300,8 +387,41 @@ def check_bootstrap_text(text: str) -> List[str]:
     return errors
 
 
+def _curl_timeout_errors(label: str, text: str) -> List[str]:
+    errors: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.search(r"(?<![\w-])curl(?:\s|$)", stripped) and not re.search(
+            r"--max-time\s+[0-9]+(?:\.[0-9]+)?", stripped
+        ):
+            errors.append(f"{label}: curl request must set --max-time: {stripped}")
+    return errors
+
+
+def check_smoke_text(text: str) -> List[str]:
+    return _curl_timeout_errors("smoke", text)
+
+
+def _step_condition_errors(step_name: str, step: str) -> List[str]:
+    errors: List[str] = []
+    if re.search(r"(?m)^        if\s*:", step):
+        errors.append(
+            f"workflow: {step_name} must not have a step condition that can disable it"
+        )
+    for match in re.finditer(r"(?m)^        continue-on-error\s*:\s*(.*?)\s*$", step):
+        value = match.group(1).strip().strip('"').strip("'").lower()
+        if value != "false":
+            errors.append(
+                f"workflow: {step_name} must not ignore failure with continue-on-error"
+            )
+    return errors
+
+
 def check_workflow_text(text: str) -> List[str]:
     errors: List[str] = []
+    errors.extend(_curl_timeout_errors("workflow", text))
 
     budget_env = (
         r"(?m)^      BUDGET_ALERT_EMAIL:\s*\$\{\{\s*vars\.BUDGET_ALERT_EMAIL\s*\}\}\s*$"
@@ -374,6 +494,7 @@ def check_workflow_text(text: str) -> List[str]:
                 errors.append(
                     f"workflow: Check rollback path is missing {fragment}"
                 )
+        errors.extend(_step_condition_errors("Check rollback path", step))
         if app_install_start != -1 and rollback_step.start() < app_install_start:
             errors.append(
                 "workflow: Check rollback path must run after the app chart deploy"
@@ -404,6 +525,7 @@ def check_workflow_text(text: str) -> List[str]:
                 errors.append(
                     f"workflow: Post-deploy smoke is missing {fragment}"
                 )
+        errors.extend(_step_condition_errors("Post-deploy smoke", step))
         if app_install_start != -1 and smoke_step.start() < app_install_start:
             errors.append(
                 "workflow: Post-deploy smoke must run after the app chart deploy"
@@ -447,6 +569,36 @@ def check_workflow_text(text: str) -> List[str]:
                 "workflow: Roll back on smoke failure must run after Post-deploy smoke"
             )
 
+    cleanup_step = re.search(
+        r"(?ms)^      - name: Clean up runner secret files\s*$.*?(?=^      - name: |\Z)",
+        text,
+    )
+    if cleanup_step is None:
+        errors.append("workflow: Clean up runner secret files step is required")
+    else:
+        step = cleanup_step.group(0)
+        if not re.search(r"(?m)^        if:\s*always\(\)\s*$", step):
+            errors.append(
+                "workflow: Clean up runner secret files must use if: always()"
+            )
+        if "rm -f" not in step:
+            errors.append(
+                "workflow: Clean up runner secret files must use rm -f"
+            )
+        for name in (
+            "stratum-aks-values.json",
+            "stratum.tfplan",
+            "stratum-tf-outputs.json",
+        ):
+            if f'"$RUNNER_TEMP/{name}"' not in step:
+                errors.append(
+                    f"workflow: Clean up runner secret files must remove {name}"
+                )
+        if failure_step is not None and cleanup_step.start() < failure_step.start():
+            errors.append(
+                "workflow: Clean up runner secret files must run after Roll back on smoke failure"
+            )
+
     return errors
 
 
@@ -472,6 +624,7 @@ def check_repo(repo: Path = REPO) -> List[str]:
         )
         errors.extend(check_bootstrap_text(paths["bootstrap"].read_text()))
         errors.extend(check_workflow_text(paths["workflow"].read_text()))
+        errors.extend(check_smoke_text(paths["smoke"].read_text()))
     return errors
 
 

@@ -265,13 +265,13 @@ jobs:
           PF_PID=$!
           trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
           for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:19090/-/ready >/dev/null 2>&1; then
+            if curl -fsS --max-time 5 http://127.0.0.1:19090/-/ready >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:19090/-/ready >/dev/null
-          curl -fsS http://127.0.0.1:19090/api/v1/rules \
+          curl -fsS --max-time 5 http://127.0.0.1:19090/-/ready >/dev/null
+          curl -fsS --max-time 5 http://127.0.0.1:19090/api/v1/rules \
             | grep -q 'IngestAvailabilityBurnRate'
           API_REPLICAS="$(kubectl -n "$NAMESPACE" get deployment "$RELEASE_NAME-stratum-api" -o jsonpath='{.spec.replicas}')"
           RELAY_REPLICAS="$(kubectl -n "$NAMESPACE" get deployment "$RELEASE_NAME-stratum-relay" -o jsonpath='{.spec.replicas}')"
@@ -282,7 +282,7 @@ jobs:
             --relay-replicas "$RELAY_REPLICAS" \
             --timeout 60 \
             --request-timeout 5
-          curl -fsS http://127.0.0.1:19090/api/v1/alertmanagers \
+          curl -fsS --max-time 5 http://127.0.0.1:19090/api/v1/alertmanagers \
             | grep -q 'alertmanager'
 
       - name: Verify deployment
@@ -334,19 +334,19 @@ jobs:
           JAEGER_PID=$!
           trap 'kill "$API_PID" "$JAEGER_PID" 2>/dev/null || true' EXIT
           for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
+            if curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:18080/readyz >/dev/null
+          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null
           for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:16686/ >/dev/null 2>&1; then
+            if curl -fsS --max-time 5 http://127.0.0.1:16686/ >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:16686/ >/dev/null
+          curl -fsS --max-time 5 http://127.0.0.1:16686/ >/dev/null
           API_URL=http://127.0.0.1:18080 \
             JAEGER_URL=http://127.0.0.1:16686 \
             API_KEY="$API_KEY" \
@@ -373,3 +373,14 @@ jobs:
           fi
           echo "::error::Post-deploy smoke failed; the application release used the verified rollback path."
           exit 1
+
+      - name: Clean up runner secret files
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f \
+            "$RUNNER_TEMP/stratum-aks-values.json" \
+            "$RUNNER_TEMP/stratum.tfplan" \
+            "$RUNNER_TEMP/stratum-tf-outputs.json" \
+            "$RUNNER_TEMP/stratum-app-history.json" \
+            "$RUNNER_TEMP/stratum-observability-history.json"
