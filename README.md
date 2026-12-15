@@ -139,13 +139,25 @@ multiple sweepers from taking the same row.
 ## Tests
 
 ```bash
-make check         # vet, go test -race, pytest, contract tests
-make test-integration  # migrations up/down, repository, real relay and PgBouncer searches
+make check             # vet, go test -race, pytest, contract tests
+make test-servicebus   # Service Bus emulator publisher, consumer and busy-retry contract tests
+make test-integration  # migrations up/down, repository, real relay, Service Bus and PgBouncer searches
 ```
+
+`make test-servicebus` starts the test-only Service Bus emulator and SQL Edge
+containers from `infra/docker-compose.yml`, waits for the emulator health
+endpoint, and runs the Go publisher test plus the Python consumer and scheduled
+busy-retry tests. The emulator accepts only a static test connection string,
+which the tests read from `TEST_SERVICEBUS_CONNECTION_STRING`; production
+config and the Helm chart still use workload identity and never read a Service
+Bus connection string. The emulator queue mirrors the Terraform queue settings
+except `DefaultMessageTimeToLive`: the emulator caps it at `PT1H` while
+production uses `P30D`. The emulator is for development and test use only and
+accepts the Microsoft EULA in the `test` profile.
 
 The unit suites use real Go code with in-memory adapters. Mocks are limited to
 the LLM/embedding provider and the broker. Integration tests run against the
-compose stack and skip when `TEST_DATABASE_URL` is unset.
+compose stack and skip when their `TEST_*` variables are unset.
 
 ## Dead letters and retention
 
@@ -215,10 +227,11 @@ sets a 30-day default message TTL, so its dead letters expire too.
 - Tracing covers the upload, outbox publish and worker process spans. Span
   attributes are basic; there is no per-chunk span yet.
 - `document.indexed.v1` is defined but not published yet.
-- The Service Bus adapter is unit-tested but has no live namespace test in
-  this repository. The worker identity needs both `Azure Service Bus Data
-  Receiver` and `Azure Service Bus Data Sender` on the queue. The sender role
-  is required for busy reschedules.
+- The Service Bus adapter has unit tests and local emulator contract tests for
+  the publisher, consumer and scheduled busy retry, but no live Azure namespace
+  test in this repository. The worker identity needs both `Azure Service Bus
+  Data Receiver` and `Azure Service Bus Data Sender` on the queue. The sender
+  role is required for busy reschedules.
 - `stratum-dlq` supports the Kafka backend. A native Service Bus DLQ is read
   and replayed from the Azure portal or Service Bus Explorer.
 - The search SLO measures API time. The embedding-provider call is measured
