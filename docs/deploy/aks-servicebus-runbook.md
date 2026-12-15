@@ -1151,12 +1151,25 @@ state resource group. The normal `terraform plan -destroy` path fails until an
 operator deliberately removes the guardrails. For a disposable environment,
 get release owner approval and back up the data first.
 
-In a reviewed change, remove the `prevent_destroy` blocks from the six data
-resources and `azurerm_management_lock.resource_group`, remove that lock
-resource from `main.tf`, and apply the change so Azure deletes the lock. Keep
-the state resource group lock for audit. If you must remove it after a state
-backup, set `TF_STATE_RESOURCE_GROUP` to the state resource group from the
-bootstrap and `STATE_LOCK_NAME` (default `stratum-state-protect`), then run
+CI runs `scripts/ci/check_deploy_safety.py` on every change and requires these
+guardrails. CI has no teardown bypass. Do the removal on a reviewed teardown
+branch and update the checker and its tests in the same change so CI passes;
+do not merge that branch to `main` if the repository will deploy a protected
+environment later. In that reviewed change:
+
+- Remove the `prevent_destroy` blocks from the six data resources and
+  `azurerm_management_lock.resource_group`.
+- Remove the `azurerm_management_lock.resource_group` resource from
+  `infra/terraform/azure/main.tf`.
+- Remove the `resource_group_lock` output from
+  `infra/terraform/azure/outputs.tf`; it references the deleted resource.
+- Update `scripts/ci/check_deploy_safety.py` and its tests for the teardown
+  state.
+
+Apply the reviewed change so Azure deletes the lock. Keep the state resource
+group lock for audit. If you must remove it after a state backup, set
+`TF_STATE_RESOURCE_GROUP` to the state resource group from the bootstrap and
+`STATE_LOCK_NAME` (default `stratum-state-protect`), then run
 `az lock delete --name "$STATE_LOCK_NAME" --resource-group "$TF_STATE_RESOURCE_GROUP"`
 only with approval. Then remove the Helm releases and destroy the Terraform
 resources. Read the destroy plan before you apply it.

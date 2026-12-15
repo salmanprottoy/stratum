@@ -195,11 +195,13 @@ az storage account blob-service-properties update \
   --output none
 
 echo "Protecting the Terraform state resource group with a CanNotDelete lock..."
-EXISTING_STATE_LOCK_LEVEL="$(az lock show \
-  --name "$STATE_LOCK_NAME" \
+if ! EXISTING_STATE_LOCK_LEVEL="$(az lock list \
   --resource-group "$STATE_RESOURCE_GROUP" \
-  --query level \
-  -o tsv 2>/dev/null || true)"
+  --query "[?name=='${STATE_LOCK_NAME}'].level | [0]" \
+  -o tsv)"; then
+  echo "error: failed to read existing state resource group locks; refusing to create a lock" >&2
+  exit 1
+fi
 if [ -z "$EXISTING_STATE_LOCK_LEVEL" ]; then
   az lock create \
     --name "$STATE_LOCK_NAME" \
@@ -283,6 +285,7 @@ assign_role "Contributor" "$DEPLOY_SCOPE"
 assign_role "User Access Administrator" "$DEPLOY_SCOPE"
 assign_role "Storage Blob Data Contributor" "$STATE_CONTAINER_ID"
 
+VARIABLES_STATUS="Set BUDGET_ALERT_EMAIL and MONTHLY_BUDGET_AMOUNT with gh variable set; the bootstrap did not set them because gh was not available."
 if command -v gh >/dev/null 2>&1; then
   echo "Setting GitHub repository variables..."
   gh variable set AZURE_CLIENT_ID --body "$APP_ID" --repo "$GITHUB_REPOSITORY"
@@ -301,6 +304,7 @@ if command -v gh >/dev/null 2>&1; then
   else
     echo "Create the GitHub environment ${GITHUB_ENVIRONMENT} with required reviewers and deployment branches limited to main."
   fi
+  VARIABLES_STATUS="The bootstrap set BUDGET_ALERT_EMAIL and MONTHLY_BUDGET_AMOUNT. Change them with gh variable set if needed."
 else
   echo "gh not found. Set these repository variables manually:"
   printf '  AZURE_CLIENT_ID=%s\n' "$APP_ID"
@@ -338,9 +342,9 @@ Next steps:
      gh secret set POSTGRES_ADMIN_PASSWORD --env ${GITHUB_ENVIRONMENT} --repo ${GITHUB_REPOSITORY}
      gh secret set SEED_API_KEY --env ${GITHUB_ENVIRONMENT} --repo ${GITHUB_REPOSITORY}
      gh secret set OPENAI_API_KEY --env ${GITHUB_ENVIRONMENT} --repo ${GITHUB_REPOSITORY} # only when a provider is openai
-3. The bootstrap set BUDGET_ALERT_EMAIL and MONTHLY_BUDGET_AMOUNT. Change them
-   with gh variable set if needed. Set the optional repository variables
-   EMBEDDING_PROVIDER, LLM_PROVIDER, EMBEDDING_BASE_URL, EMBEDDING_MODEL,
-   LLM_BASE_URL, LLM_MODEL and OTEL_ENDPOINT. The providers default to fake.
-4. Run the deploy workflow from main and approve the aks environment.
+3. ${VARIABLES_STATUS}
+   Set the optional repository variables EMBEDDING_PROVIDER, LLM_PROVIDER,
+   EMBEDDING_BASE_URL, EMBEDDING_MODEL, LLM_BASE_URL, LLM_MODEL and
+   OTEL_ENDPOINT. The providers default to fake.
+4. Run the deploy workflow from main and approve the ${GITHUB_ENVIRONMENT} environment.
 EOF

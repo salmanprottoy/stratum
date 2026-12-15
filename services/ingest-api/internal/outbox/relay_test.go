@@ -7,6 +7,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/broker"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
@@ -96,6 +101,51 @@ func TestTickPublishesAndMarksTheBatch(t *testing.T) {
 	}
 	if pub.events[0].Key != "8a1c3f90-2d1a-4c32-a910-771122334455" {
 		t.Fatalf("partition key = %q, want the document ID", pub.events[0].Key)
+	}
+}
+
+func TestTickPublishesASpanForEveryEventTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		_ = provider.Shutdown(context.Background())
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+	})
+
+	firstTrace := "11111111111111111111111111111111"
+	secondTrace := "22222222222222222222222222222222"
+	first := event()
+	first.TraceParent = "00-" + firstTrace + "-1111111111111111-01"
+	second := event()
+	second.TraceParent = "00-" + secondTrace + "-2222222222222222-01"
+	store := &fakeStore{batch: &outbox.Batch{Events: []domain.OutboxEvent{first, second}}}
+	relay := &outbox.Relay{Store: store, Publisher: &fakePublisher{}, BatchSize: 10}
+
+	if _, err := relay.Tick(context.Background()); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	byTrace := map[trace.TraceID]int{}
+	for _, span := range recorder.Ended() {
+		if span.Name() != "outbox.publish" {
+			continue
+		}
+		byTrace[span.SpanContext().TraceID()]++
+	}
+	firstID, err := trace.TraceIDFromHex(firstTrace)
+	if err != nil {
+		t.Fatalf("first trace ID: %v", err)
+	}
+	secondID, err := trace.TraceIDFromHex(secondTrace)
+	if err != nil {
+		t.Fatalf("second trace ID: %v", err)
+	}
+	if byTrace[firstID] != 1 || byTrace[secondID] != 1 {
+		t.Fatalf("outbox.publish spans by trace = %v, want one span for each event trace", byTrace)
 	}
 }
 

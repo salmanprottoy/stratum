@@ -44,10 +44,13 @@ The job:
    verified application rollback revision (or `uninstall` for a first install).
 10. Runs the post-deploy smoke test through port-forwards to the API and
     Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one trace.
-    It uses `SEED_API_KEY` and removes the port-forwards when the step exits.
+    It uses `SEED_API_KEY`, removes the port-forwards when the step exits, and
+    gives every readiness and smoke request a `curl --max-time` limit.
 11. If the smoke test fails, rolls the application back to the verified
     revision and checks the API and relay rollouts, or uninstalls the first
     install. The job still fails so an operator reviews the result.
+12. Always removes the runner temporary secret files, including the values
+    overlay, Terraform plan and Terraform outputs.
 
 The workflow has `contents: read` and `id-token: write` only. It has a
 non-cancelling concurrency group. It never uses a client secret, a storage key
@@ -114,9 +117,10 @@ The script:
 - Enables blob versioning and 30-day blob delete retention on the state
   account so a deleted or overwritten state blob can be recovered.
 - Adds a `CanNotDelete` lock to the state resource group. A rerun uses
-  `az lock show` and fails if the existing lock level is not `CanNotDelete`.
-  The lock protects the state account and container from control-plane
-  deletion and is not managed by the application Terraform state.
+  `az lock list` and fails if the lookup fails or the existing lock level is
+  not `CanNotDelete`. The lock protects the state account and container from
+  control-plane deletion and is not managed by the application Terraform
+  state.
 - Reuses `AZURE_CLIENT_ID` from the environment or the repository variable when
   present. If neither is set, it creates a new Entra app and service principal
   and prints the client ID. It never selects an app by display name.
@@ -230,6 +234,27 @@ az aks get-credentials --resource-group "$RESOURCE_GROUP" \
 kubelogin convert-kubeconfig -l azurecli
 ```
 
+The signed-in operator needs `Storage Blob Data Contributor` on the state
+container; the bootstrap grants that role only to the deploy principal.
+Runbook section 4 has the one-time role grant command. Initialize the remote
+backend in this fresh shell before reading outputs:
+
+```bash
+export TF_STATE_RESOURCE_GROUP="<state resource group>"
+export TF_STATE_STORAGE_ACCOUNT="<state storage account>"
+export TF_STATE_CONTAINER="tfstate"
+export TF_STATE_KEY="stratum/azure.tfstate"
+cd infra/terraform/azure
+terraform init -input=false \
+  -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+  -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+  -backend-config="container_name=$TF_STATE_CONTAINER" \
+  -backend-config="key=$TF_STATE_KEY"
+```
+
+Run the `terraform output` commands in this section from
+`infra/terraform/azure`; the shell stays in that directory after `cd`.
+
 Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deployment.md):
 
 - Workflow run URL, commit SHA and environment approval.
@@ -324,12 +349,18 @@ kubectl -n "$NAMESPACE" port-forward \
   storage account and container, the Service Bus namespace and queue, and the
   resource group lock. The budget sends email only and does not stop spending.
 - **Post-deploy verification.** The smoke step port-forwards the API and
-  Jaeger without exposing an Ingress. It passes `SEED_API_KEY` through the
-  step environment and does not echo it. The rollback path check validates
-  Helm history and previous revision manifests. If smoke fails, the workflow
-  runs the verified application rollback target or uninstalls a first install,
-  checks the application rollouts, and fails the job. An operator removes the
-  guardrails only in a reviewed teardown.
+  Jaeger without exposing an Ingress. Every readiness and smoke request has a
+  `curl --max-time` limit, so a stalled request fails the smoke step and can
+  trigger rollback. It passes `SEED_API_KEY` through the step environment and
+  does not echo it. The seed key is visible in `curl -H` arguments on the
+  runner while smoke runs, is written to the mode-0600 values overlay in
+  `$RUNNER_TEMP` (removed by the final cleanup step), is stored in the Helm
+  release Secret, and is in the seed Job command; restrict namespace and
+  release Secret access and delete the seed Job after the first run. The
+  rollback path check validates Helm history and previous revision manifests.
+  If smoke fails, the workflow runs the verified application rollback target or
+  uninstalls a first install, checks the application rollouts, and fails the
+  job. An operator removes the guardrails only in a reviewed teardown.
 - **Non-interactive AKS auth.** The workflow installs `kubelogin` v0.2.22 into
   `$HOME/.local/bin`, adds that directory to `$GITHUB_PATH`, and converts the
   kubeconfig to `azurecli` login mode so `kubectl` uses the OIDC Azure CLI
@@ -381,10 +412,23 @@ when the old code works with the current schema. The migration hook is
 `pre-install,pre-upgrade` only.
 
 The guardrails intentionally block `terraform destroy`. For a disposable
-environment, get release owner approval and back up what you need. In a
-reviewed change, remove the `prevent_destroy` blocks from the six data
-resources and the resource group lock, remove the `azurerm_management_lock`
-resource, and apply that change to delete the lock. Then run
+environment, get release owner approval and back up what you need. CI runs
+`scripts/ci/check_deploy_safety.py` on every change and has no teardown
+bypass. Do the removal on a reviewed teardown branch and update the checker
+and its tests in the same change so CI passes; do not merge that branch to
+`main` if the repository will deploy a protected environment later. In that
+reviewed change:
+
+- Remove the `prevent_destroy` blocks from the six data resources and the
+  resource group lock.
+- Remove the `azurerm_management_lock.resource_group` resource from
+  `infra/terraform/azure/main.tf`.
+- Remove the `resource_group_lock` output from
+  `infra/terraform/azure/outputs.tf`; it references the deleted resource.
+- Update `scripts/ci/check_deploy_safety.py` and its tests for the teardown
+  state so the reviewed change passes the deploy safety check.
+
+Apply that reviewed change to delete the lock. Then run
 `terraform plan -destroy -out=...` and apply the saved destroy plan. The state
 resource group lock is managed by the bootstrap and is not in the Terraform
 state; keep it for audit, or remove it manually only after state backup and
