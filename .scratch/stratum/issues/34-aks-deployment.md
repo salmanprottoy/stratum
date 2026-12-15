@@ -27,5 +27,8 @@ workflow or the manual runbook on an approved test subscription.
 - [ ] Record the evidence from runbook section 10.4, including the code
       commit, KEDA chart version, image digests, queue roles, dead-letter
       count, and worker scale-out and scale-in.
+- [ ] Verify the observability stack: observability Pods Ready, Prometheus
+      targets up, the four SLO rules loaded, Alertmanager receiving alerts,
+      Grafana `Stratum pipeline` dashboard, and one Jaeger trace.
 - [ ] Update ticket 27 with the Terraform plan and apply result.
 - [ ] Update ticket 28 with the live Service Bus result.

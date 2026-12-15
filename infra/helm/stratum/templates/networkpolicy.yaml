@@ -11,7 +11,14 @@ spec:
       {{- include "stratum.selector" . | nindent 6 }}
       app.kubernetes.io/component: worker
   policyTypes: ["Ingress", "Egress"]
-  ingress: []
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 9090
   egress:
     - ports:
         - protocol: UDP
@@ -50,6 +57,13 @@ spec:
     - ports:
         - protocol: TCP
           port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 9090
   egress:
     - ports:
         - protocol: UDP
@@ -84,7 +98,14 @@ spec:
       {{- include "stratum.selector" . | nindent 6 }}
       app.kubernetes.io/component: relay
   policyTypes: ["Ingress", "Egress"]
-  ingress: []
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 9090
   egress:
     - ports:
         - protocol: UDP

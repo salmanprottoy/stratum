@@ -1,0 +1,6 @@
+apiVersion: v2
+name: stratum-observability
+description: OpenTelemetry collector, Jaeger, Prometheus SLO alerts and Grafana dashboards for Stratum
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -29,9 +29,13 @@ The repository has these assets:
   `terraform validate`, the Terraform secret policy check, `helm lint`, an
   AKS values render and the AKS render checks. `.terraform-version` pins
   Terraform 1.15.8 for CI and version managers that read it.
+- The observability chart in `infra/observability` deploys the OpenTelemetry
+  collector, Jaeger, Prometheus with the SLO alert rules, Alertmanager and
+  Grafana with the Stratum pipeline dashboard.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
-  pushes both images, applies Terraform with remote state, installs KEDA and
-  deploys the chart. It has not run against Azure.
+  pushes both images, applies Terraform with remote state, installs the
+  observability stack and KEDA, and deploys the chart. It has not run against
+  Azure.
 
 These gaps block a first run:
 
@@ -53,8 +57,6 @@ These gaps block a first run:
 - The chart puts the database URL and the provider API keys in a Kubernetes
   Secret. It does not use Key Vault or External Secrets.
 - The chart has no Ingress. The smoke test uses a port-forward.
-- Terraform does not install the observability stack. The AKS values point at
-  a collector that does not exist yet.
 - The Service Bus adapter has unit tests only. This run is its first live test.
 - `stratum-dlq` supports Kafka only. Read and replay Service Bus dead letters
   in the Azure portal or Service Bus Explorer.
@@ -68,7 +70,7 @@ These gaps block a first run:
 | Terraform state | Remote backend (bootstrap) | Use the bootstrap state account and backend config |
 | PostgreSQL access | Public, Azure services rule | Accept it for a test, or change to private access |
 | Public API | None | Port-forward only, or add Ingress and TLS |
-| Observability | Collector URL, no collector | Install a collector, or set `otel.endpoint` to empty |
+| Observability | `infra/observability` chart; collector URL in `values-aks.yaml` | Install the chart before the app chart (section 7.1) |
 | Worker capacity | KEDA max 10, two nodes | Set a max that fits, or enable node autoscaling |
 | Providers | OpenAI in the AKS values | Use `fake` for the first infrastructure run, or set keys and a cost cap |
 | Images | Not pushed | Push `0.1.0` to ACR and record both digests |
@@ -170,7 +172,7 @@ The `Secret` column says where the value is stored.
 | `llm.provider` | Run decision | No | `openai` or `fake` |
 | `llm.baseUrl`, `llm.model` | Run decision | No | `https://api.openai.com/v1`, `gpt-4o-mini` |
 | `llm.apiKey` | OpenAI key | Chart Secret | Key; empty only when the provider is `fake` |
-| `otel.endpoint` | Observability decision | No | Collector URL, or empty |
+| `otel.endpoint` | `values-aks.yaml` default | No | `http://otel-collector.observability.svc.cluster.local:4317`; leave the default |
 | `seed.enabled` | First-run decision | No | `true` |
 | `seed.tenantSlug` | Operator | No | `demo` |
 | `seed.apiKey` | Random key | Helm release Secret; Seed Job | Random `sk_stratum_` key; not in the chart Secret |
@@ -577,6 +579,71 @@ The kind run used KEDA 2.21.1. If the annotation is empty, reinstall with the
 three `podIdentity.azureWorkload` flags. A KEDA operator without a federated
 token cannot read the Service Bus queue.
 
+### 7.1 Install the observability stack
+
+Install the chart in the `observability` namespace before the app chart. Its
+collector Service is `otel-collector.observability.svc.cluster.local:4317`,
+matching `values-aks.yaml`.
+
+```bash
+helm upgrade --install stratum-observability infra/observability \
+  --namespace observability \
+  --create-namespace \
+  --set apps.namespace="$NAMESPACE" \
+  --set apps.releaseName="$RELEASE_NAME" \
+  --atomic \
+  --timeout 10m
+
+kubectl -n observability rollout status deployment/otel-collector --timeout=5m
+kubectl -n observability rollout status deployment/jaeger --timeout=5m
+kubectl -n observability rollout status deployment/prometheus --timeout=5m
+kubectl -n observability rollout status deployment/alertmanager --timeout=5m
+kubectl -n observability rollout status deployment/grafana --timeout=5m
+```
+
+Checks:
+
+```bash
+kubectl -n observability get pods,svc
+```
+
+Expected:
+
+- `otel-collector`, `jaeger`, `prometheus`, `alertmanager` and `grafana` are
+  Ready.
+- The `otel-collector` Service exposes port 4317.
+- The Prometheus ConfigMap contains all four rules from
+  `infra/observability/alerts.yaml`, the app scrape targets and the
+  Alertmanager target.
+- `promtool check config` and `promtool check rules` pass inside the
+  Prometheus Pod:
+  ```bash
+  kubectl -n observability exec deployment/prometheus -- \
+    /bin/promtool check config /etc/prometheus/prometheus.yml
+  kubectl -n observability exec deployment/prometheus -- \
+    /bin/promtool check rules /etc/prometheus/alerts.yaml
+  ```
+
+Grafana generates an admin password in the `grafana-admin` Secret on the first
+install. Read it without printing it into shell history:
+
+```bash
+kubectl -n observability get secret grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+Port-forward Prometheus, Alertmanager, Grafana and Jaeger when you need them:
+
+```bash
+kubectl -n observability port-forward svc/prometheus 9090:9090
+kubectl -n observability port-forward svc/alertmanager 9093:9093
+kubectl -n observability port-forward svc/grafana 3000:3000
+kubectl -n observability port-forward svc/jaeger 16686:16686
+```
+
+Alertmanager uses a default receiver with no external notification
+integration. Add a receiver before you depend on paging.
+
 ## 8. Prepare and render the chart values
 
 ```bash
@@ -883,6 +950,10 @@ the kind/KEDA run and is not the AKS record.
 - The smoke result and the search result.
 - The dead letter count for the malformed PDF.
 - The worker scale-out maximum and the idle count after the drain.
+- The observability release history, Pod state and collector Service.
+- Prometheus targets (`ingest-api`, `outbox-relay`, `ai-worker`,
+  `otel-collector`), the four loaded SLO alert rules, the Alertmanager target,
+  the Grafana `Stratum pipeline` dashboard and one trace in Jaeger.
 - Every item from section 1 that the run did not cover.
 
 ## 11. Rollback
@@ -895,6 +966,7 @@ to fix an application error.
 | Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
 | Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
 | The new application revision is bad | Roll back the Helm release | None |
+| The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |
 | A migration must be undone | Run `/migrate -down` in a one-off Job | Drops all tables and rows |
@@ -1027,6 +1099,7 @@ the destroy plan before you apply it.
 
 ```bash
 helm uninstall stratum -n stratum
+helm uninstall stratum-observability -n observability
 helm uninstall keda -n kube-system
 
 cd infra/terraform/azure

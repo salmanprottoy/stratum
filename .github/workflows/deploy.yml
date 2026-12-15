@@ -196,6 +196,22 @@ jobs:
           done
           kubectl get nodes
 
+      - name: Deploy observability stack
+        run: |
+          set -euo pipefail
+          helm upgrade --install stratum-observability infra/observability \
+            --namespace observability \
+            --create-namespace \
+            --set apps.namespace="$NAMESPACE" \
+            --set apps.releaseName="$RELEASE_NAME" \
+            --atomic \
+            --timeout 10m
+          kubectl -n observability rollout status deployment/otel-collector --timeout=5m
+          kubectl -n observability rollout status deployment/jaeger --timeout=5m
+          kubectl -n observability rollout status deployment/prometheus --timeout=5m
+          kubectl -n observability rollout status deployment/alertmanager --timeout=5m
+          kubectl -n observability rollout status deployment/grafana --timeout=5m
+
       - name: Install KEDA
         run: |
           set -euo pipefail
@@ -231,9 +247,37 @@ jobs:
             --atomic \
             --timeout 15m
 
+      - name: Verify observability
+        run: |
+          set -euo pipefail
+          kubectl -n observability get service otel-collector
+          kubectl -n observability get service alertmanager
+          kubectl -n observability exec deployment/prometheus -- \
+            /bin/promtool check config /etc/prometheus/prometheus.yml
+          kubectl -n observability exec deployment/prometheus -- \
+            /bin/promtool check rules /etc/prometheus/alerts.yaml
+          kubectl -n observability port-forward svc/prometheus 19090:9090 \
+            >"$RUNNER_TEMP/prometheus-port-forward.log" 2>&1 &
+          PF_PID=$!
+          trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:19090/-/ready >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:19090/-/ready >/dev/null
+          curl -fsS http://127.0.0.1:19090/api/v1/rules \
+            | grep -q 'IngestAvailabilityBurnRate'
+          curl -fsS http://127.0.0.1:19090/api/v1/targets \
+            | grep -q 'stratum-stratum-api'
+          curl -fsS http://127.0.0.1:19090/api/v1/alertmanagers \
+            | grep -q 'alertmanager'
+
       - name: Verify deployment
         run: |
           set -euo pipefail
+          kubectl -n observability get pods,svc
           kubectl -n "$NAMESPACE" get pods -o wide
           kubectl -n "$NAMESPACE" get jobs
           kubectl -n "$NAMESPACE" get scaledobject
