@@ -6,7 +6,7 @@ import os
 from contextlib import asynccontextmanager
 
 import pytest
-from azure.servicebus import ServiceBusMessage
+from azure.servicebus import ServiceBusMessage, ServiceBusReceivedMessage
 from azure.servicebus.aio import ServiceBusClient
 
 from stratum_worker.consumer import ServiceBusBroker, _message_body
@@ -124,6 +124,29 @@ async def drain(receiver) -> None:
             await receiver.complete_message(message)
 
 
+SCHEDULED_DELAY_SECONDS = 3.0
+
+
+async def peek_queue() -> list[ServiceBusReceivedMessage]:
+    """Open a fresh receiver and peek the queue after releasing old locks."""
+    async with open_broker() as (_, recording, _client):
+        return await recording.inner.peek_messages(
+            max_message_count=10, timeout=5
+        )
+
+
+async def assert_queue_empty_after_lock_release() -> None:
+    """Open a fresh receiver after the old lock is released and check the queue.
+
+    An empty receive on the receiver that still holds a peek lock cannot prove
+    that the message was completed: a locked message is hidden for the lock
+    duration. Closing the receiver releases the lock, and peek includes locked
+    and scheduled messages, so the original sequence would reappear if it was
+    not completed.
+    """
+    assert await peek_queue() == []
+
+
 async def test_consumer_receives_and_acks_emulator_message() -> None:
     event = make_event(b"hello")
     async with open_broker() as (broker, recording, client):
@@ -142,12 +165,7 @@ async def test_consumer_receives_and_acks_emulator_message() -> None:
         assert delivery.attempt == 1
         await delivery.ack()
 
-        assert (
-            await recording.receive_messages(
-                max_message_count=1, max_wait_time=1
-            )
-            == []
-        )
+    await assert_queue_empty_after_lock_release()
 
 
 async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
@@ -164,18 +182,24 @@ async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
             original = await asyncio.wait_for(anext(stream), timeout=15)
             assert original.event == event
             assert original.attempt == 1
+            original_sequence = recording.messages[-1].sequence_number
 
-            await original.reschedule(3.0)
+            await original.reschedule(SCHEDULED_DELAY_SECONDS)
+        finally:
+            await stream.aclose()
 
-            # The original is completed, not abandoned: nothing is available
-            # while the scheduled copy is still in the future.
-            assert (
-                await recording.receive_messages(
-                    max_message_count=1, max_wait_time=1
-                )
-                == []
-            )
+    # The old receiver is closed, so a leaked original would reappear in the
+    # queue. Peek must show only the new scheduled copy, never the original.
+    async with open_broker() as (broker, recording, _client):
+        peeked = await recording.inner.peek_messages(
+            max_message_count=10, timeout=5
+        )
+        assert original_sequence not in {
+            message.sequence_number for message in peeked
+        }
 
+        stream = broker.messages()
+        try:
             copy = await asyncio.wait_for(anext(stream), timeout=15)
             assert copy.event == event
             assert copy.attempt == 1
@@ -198,11 +222,7 @@ async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
             }
 
             await copy.ack()
-            assert (
-                await recording.receive_messages(
-                    max_message_count=1, max_wait_time=1
-                )
-                == []
-            )
         finally:
             await stream.aclose()
+
+    await assert_queue_empty_after_lock_release()

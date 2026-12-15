@@ -69,7 +69,7 @@ jobs:
         run: make test-e2e
       - name: Stop dependencies
         if: always()
-        run: docker compose -f infra/docker-compose.yml down -v
+        run: docker compose -f infra/docker-compose.yml --profile test down -v
 
   smoke:
     runs-on: ubuntu-latest

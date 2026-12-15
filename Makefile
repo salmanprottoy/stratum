@@ -31,7 +31,7 @@ up:
 	$(COMPOSE) ps
 
 down:
-	$(COMPOSE) down -v --remove-orphans
+	$(COMPOSE) --profile test down -v --remove-orphans
 
 logs:
 	$(COMPOSE) logs -f api relay worker sweeper
@@ -56,10 +56,12 @@ test-py:
 servicebus-up:
 	$(COMPOSE) --profile test up -d servicebus-sql servicebus-emulator
 	@echo "Waiting for the Service Bus emulator health endpoint..."
-	@for i in $$(seq 1 90); do \
-		if curl -fsS http://localhost:5300/health >/dev/null 2>&1; then \
+	@deadline=$$((SECONDS + 180)); \
+	for i in $$(seq 1 90); do \
+		if curl -fsS --max-time 5 http://localhost:5300/health >/dev/null 2>&1; then \
 			echo "Service Bus emulator is healthy"; exit 0; \
 		fi; \
+		if [ "$$SECONDS" -ge "$$deadline" ]; then break; fi; \
 		sleep 2; \
 	done; \
 	echo "Service Bus emulator did not become healthy"; \
