@@ -195,9 +195,17 @@ az storage account blob-service-properties update \
   --output none
 
 echo "Protecting the Terraform state resource group with a CanNotDelete lock..."
+if ! STATE_GROUP_ID="$(az group show \
+  --name "$STATE_RESOURCE_GROUP" \
+  --query id \
+  -o tsv)"; then
+  echo "error: failed to resolve state resource group ID; refusing to create a lock" >&2
+  exit 1
+fi
+STATE_LOCK_ID="${STATE_GROUP_ID}/providers/Microsoft.Authorization/locks/${STATE_LOCK_NAME}"
 if ! EXISTING_STATE_LOCK_LEVEL="$(az lock list \
   --resource-group "$STATE_RESOURCE_GROUP" \
-  --query "[?name=='${STATE_LOCK_NAME}'].level | [0]" \
+  --query "[?id=='${STATE_LOCK_ID}'].level | [0]" \
   -o tsv)"; then
   echo "error: failed to read existing state resource group locks; refusing to create a lock" >&2
   exit 1
