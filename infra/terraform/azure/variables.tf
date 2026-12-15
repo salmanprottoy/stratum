@@ -45,6 +45,12 @@ variable "postgres_admin_password" {
   sensitive   = true
 }
 
+variable "deploy_principal_id" {
+  description = "Object ID of the Microsoft Entra service principal that runs the GitHub deploy workflow. When set, Terraform grants AcrPush on the registry and Azure Kubernetes Service RBAC Cluster Admin on the cluster. Leave empty to skip those assignments."
+  type        = string
+  default     = ""
+}
+
 variable "tags" {
   description = "Tags applied to every resource."
   type        = map(string)

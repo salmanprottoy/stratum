@@ -6,8 +6,28 @@ output "cluster_name" {
   value = azurerm_kubernetes_cluster.main.name
 }
 
+output "acr_name" {
+  value = azurerm_container_registry.main.name
+}
+
 output "acr_login_server" {
   value = azurerm_container_registry.main.login_server
+}
+
+output "tenant_id" {
+  value = data.azurerm_client_config.current.tenant_id
+}
+
+output "namespace" {
+  value = var.namespace
+}
+
+output "release_name" {
+  value = var.release_name
+}
+
+output "postgres_admin_login" {
+  value = var.postgres_admin_login
 }
 
 output "servicebus_namespace" {

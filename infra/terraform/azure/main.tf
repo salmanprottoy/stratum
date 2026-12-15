@@ -67,6 +67,24 @@ resource "azurerm_role_assignment" "aks_acr_pull" {
   principal_id         = azurerm_kubernetes_cluster.main.kubelet_identity[0].object_id
 }
 
+# The GitHub deploy principal pushes images and deploys the chart. These
+# assignments are optional so a local operator can apply without the workflow.
+resource "azurerm_role_assignment" "deploy_acr_push" {
+  count                = var.deploy_principal_id == "" ? 0 : 1
+  scope                = azurerm_container_registry.main.id
+  role_definition_name = "AcrPush"
+  principal_id         = var.deploy_principal_id
+  principal_type       = "ServicePrincipal"
+}
+
+resource "azurerm_role_assignment" "deploy_aks_cluster_admin" {
+  count                = var.deploy_principal_id == "" ? 0 : 1
+  scope                = azurerm_kubernetes_cluster.main.id
+  role_definition_name = "Azure Kubernetes Service RBAC Cluster Admin"
+  principal_id         = var.deploy_principal_id
+  principal_type       = "ServicePrincipal"
+}
+
 # ---------------------------------------------------------------------------
 # Service Bus: native DLQ, max delivery count 3
 # ---------------------------------------------------------------------------

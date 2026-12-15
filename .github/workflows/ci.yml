@@ -125,6 +125,8 @@ jobs:
             > /tmp/stratum-aks.yaml
       - name: Guardrail unit tests
         run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+      - name: Check deploy workflow
+        run: python3 scripts/ci/check_deploy_workflow.py
       - name: Check AKS render
         run: python3 scripts/ci/check_aks_render.py /tmp/stratum-aks.yaml
 
