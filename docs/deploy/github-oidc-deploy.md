@@ -1,8 +1,9 @@
 # Deploy Stratum to AKS with GitHub OIDC
 
 **Status:** Implemented, not executed against Azure. The workflow, bootstrap
-script and guardrail tests pass locally. No Azure subscription, AKS cluster or
-Terraform state was available for a live run. Ticket 34 holds the live evidence.
+script, observability chart and guardrail tests pass locally. No Azure
+subscription, AKS cluster or Terraform state was available for a live run.
+Ticket 34 holds the live evidence.
 
 **Use this document to:** bootstrap remote Terraform state and a GitHub OIDC
 identity, configure the `aks` environment, run the deploy workflow, verify the
@@ -29,8 +30,11 @@ The job:
 5. Logs in to Azure with GitHub OIDC, pushes both `linux/amd64` images to ACR
    with the commit SHA as the tag, and connects to AKS with non-interactive
    `kubelogin` Azure CLI authentication.
-6. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
-7. Renders a private values overlay from the Terraform outputs and environment
+6. Installs the observability stack from `infra/observability` in the
+   `observability` namespace: OpenTelemetry collector, Jaeger, Prometheus with
+   the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
+7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
+8. Renders a private values overlay from the Terraform outputs and environment
    secrets, then runs `helm upgrade --install` with `--atomic`.
 
 The workflow has `contents: read` and `id-token: write` only. It has a
@@ -154,7 +158,7 @@ The workflow reads these repository variables:
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | LLM endpoint |
 | `LLM_MODEL` | `gpt-4o-mini` | LLM model |
-| `OTEL_ENDPOINT` | empty | OTLP endpoint; empty disables export |
+| `OTEL_ENDPOINT` | `values-aks.yaml` collector URL | Optional OTLP endpoint override; empty keeps `http://otel-collector.observability.svc.cluster.local:4317` |
 
 Set them with `gh variable set`, for example:
 
@@ -205,6 +209,35 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
   az acr repository show --name "$ACR_NAME" \
     --image stratum/ai-worker:"$GITHUB_SHA" --query digest -o tsv
   ```
+- Observability release, Pods and Services:
+  ```bash
+  helm history stratum-observability -n observability
+  kubectl -n observability get pods,svc
+  ```
+  The collector Service must be `otel-collector` on port 4317. Check targets,
+  rules, alerts and the dashboard:
+  ```bash
+  kubectl -n observability port-forward svc/prometheus 9090:9090
+  # Open http://127.0.0.1:9090/targets and http://127.0.0.1:9090/alerts.
+  kubectl -n observability port-forward svc/alertmanager 9093:9093
+  # Open http://127.0.0.1:9093 to see routed alerts.
+  kubectl -n observability port-forward svc/grafana 3000:3000
+  kubectl -n observability get secret grafana-admin \
+    -o jsonpath='{.data.admin-password}' | base64 -d; echo
+  # Log in as admin and open the Stratum folder -> Stratum pipeline.
+  kubectl -n observability port-forward svc/jaeger 16686:16686
+  ```
+  The app targets are `ingest-api`, `outbox-relay`, `ai-worker` and
+  `otel-collector`. Prometheus discovers the app Pods through the headless
+  `*-metrics` Services, which publish not-ready Pod addresses, so it scrapes
+  every API, relay and worker Pod, including unhealthy Pods. The worker target
+  is down while KEDA keeps it at zero replicas. Prometheus must list the four
+  rules from `alerts.yaml` and send them to Alertmanager. The workflow also
+  runs `promtool check config` and `promtool check rules` inside the Prometheus
+  Pod. It waits up to 60 seconds, with a 5-second timeout per request, until
+  the healthy API and relay target counts match their Deployment replicas; the
+  worker may be absent. The default Alertmanager receiver has no external
+  notification integration.
 - KEDA chart version and the `keda-operator` service account annotations.
 - Helm release status and the migrate and seed Job results:
   ```bash
@@ -256,6 +289,16 @@ kubectl -n "$NAMESPACE" port-forward \
   content. Record the digest for each run; a new commit gets a new tag.
 - **Plan then apply.** The workflow saves the plan and applies that file. It
   does not apply an unreviewed fresh plan.
+- **Observability access.** Collector, Prometheus, Alertmanager, Grafana and
+  Jaeger are ClusterIP Services with no Ingress. The app NetworkPolicies allow
+  port 9090 only from the `observability` namespace. The observability
+  NetworkPolicies allow the app namespace to send OTLP only to the collector,
+  allow Prometheus to scrape only the app Pods and reach the collector and
+  Alertmanager, allow Grafana to reach only Prometheus and Jaeger, and allow no
+  Pod ingress to Grafana. Other namespaces cannot read traces or metrics.
+  Grafana disables anonymous access and sign-up. Its admin password is
+  generated into the `grafana-admin` Secret, not stored in git. The chart does
+  not put a password hash in Pod annotations.
 
 The bootstrap roles are broad because Terraform creates the resource group and
 role assignments. For production, split plan and apply identities and review
@@ -269,6 +312,7 @@ The workflow does not destroy resources. Choose the smallest rollback:
 | Trigger | Action |
 |---|---|
 | Bad application revision | `helm rollback <release> <revision> -n <namespace>` |
+| Bad observability revision | `helm rollback stratum-observability <revision> -n observability` |
 | Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
 | Bad upgrade | `--atomic` rolls back to the previous successful revision; fix the values and rerun |
 | Bad image | Rerun the workflow on a commit with a good image, or install the previous tag |
@@ -289,6 +333,9 @@ when the old code works with the current schema. The migration hook is
 | AKS `Forbidden` | The `Azure Kubernetes Service RBAC Cluster Admin` assignment may still be propagating; the workflow retries `kubectl get nodes` for five minutes |
 | KEDA does not scale | Check the `keda-operator` service account annotations, the KEDA federated credential and the queue role assignments |
 | Helm hook fails | Read the migrate and seed Job logs; `--atomic` removes a failed first install and rolls back a failed upgrade |
+| Prometheus target is down | Check the headless `*-metrics` Service names, port 9090 and NetworkPolicy ingress from `observability`; the worker target is down while KEDA keeps it at zero |
+| Grafana login fails | Read the `grafana-admin` Secret; after changing `grafana.adminPassword`, run `kubectl -n observability rollout restart deployment/grafana` |
+| No traces in Jaeger | Check that `otel.endpoint` is not empty; the workflow keeps the `values-aks.yaml` collector URL when `OTEL_ENDPOINT` is unset |
 | Preflight fails | A repository variable or environment secret is missing; the error names it without printing the value |
 
 ## 8. Known limits
@@ -299,8 +346,14 @@ when the old code works with the current schema. The migration hook is
 - PostgreSQL is public with the Azure-services firewall rule; there is no
   private endpoint or delegated subnet.
 - The chart has no Ingress or TLS.
-- Terraform does not install the observability stack. `OTEL_ENDPOINT` defaults
-  to empty.
+- The observability stack uses emptyDir storage. Prometheus metrics and Jaeger
+  traces do not survive pod restarts. Alertmanager routes alerts to a default
+  receiver with no external notification integration; add a receiver for
+  paging. Grafana, Prometheus and Alertmanager have no Ingress; use a
+  port-forward. The observability NetworkPolicies limit Pod-to-Pod access;
+  port-forward traffic from the node is still allowed.
+- The observability chart has not run against AKS. Live evidence stays open in
+  ticket 34 and ticket 39.
 - KEDA can ask for 10 workers, but the cluster has two fixed nodes and no
   cluster autoscaler.
 - The state account and OIDC app are bootstrap resources, not managed by the
@@ -323,3 +376,5 @@ when the old code works with the current schema. The migration hook is
   evidence.
 - [Ticket 38](../../.scratch/stratum/issues/38-github-oidc-deploy.md) — this
   workflow.
+- [Ticket 39](../../.scratch/stratum/issues/39-aks-observability.md) — the AKS
+  observability stack.

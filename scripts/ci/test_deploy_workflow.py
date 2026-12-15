@@ -191,6 +191,87 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("commit SHA" in error for error in errors), errors)
 
+    def test_workflow_requires_observability_deploy(self):
+        text = self.mutate(
+            "      - name: Deploy observability stack\n",
+            "      - name: Deploy other stack\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("observability" in error.lower() for error in errors), errors
+        )
+
+    def test_workflow_requires_observability_atomic_release(self):
+        text = self.mutate(
+            """\
+            --namespace observability \\
+            --create-namespace \\
+            --set apps.namespace="$NAMESPACE" \\
+            --set apps.releaseName="$RELEASE_NAME" \\
+            --atomic \\
+""",
+            """\
+            --namespace observability \\
+            --create-namespace \\
+            --set apps.namespace="$NAMESPACE" \\
+            --set apps.releaseName="$RELEASE_NAME" \\
+            --wait \\
+""",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("atomic" in error for error in errors), errors)
+
+    def test_workflow_deploys_observability_before_app(self):
+        text = read(WORKFLOW)
+        start = text.find("      - name: Deploy observability stack")
+        app = text.find('helm upgrade --install "$RELEASE_NAME" infra/helm/stratum')
+        self.assertNotEqual(-1, start, "observability step is missing")
+        self.assertLess(start, app, "observability must deploy before the app chart")
+
+    def test_workflow_requires_observability_verification(self):
+        text = self.mutate(
+            "      - name: Verify observability\n",
+            "      - name: Verify other\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("Verify observability" in error for error in errors), errors
+        )
+
+    def test_workflow_requires_release_aware_target_check(self):
+        text = self.mutate(
+            '--release "$RELEASE_NAME"',
+            "--release stratum",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("RELEASE_NAME" in error for error in errors), errors)
+
+    def test_workflow_requires_target_checker(self):
+        text = self.mutate(
+            "scripts/ci/check_prometheus_targets.py",
+            "scripts/ci/other_targets.py",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("check_prometheus_targets.py" in error for error in errors), errors
+        )
+
+    def test_workflow_checks_all_replica_counts(self):
+        text = self.mutate(
+            '--api-replicas "$API_REPLICAS"',
+            '--api-replicas "1"',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("API_REPLICAS" in error for error in errors), errors)
+
+    def test_workflow_sets_target_request_timeout(self):
+        text = self.mutate(
+            "--request-timeout 5",
+            "--request-timeout 60",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("--request-timeout 5" in error for error in errors), errors)
+
 
 class BootstrapTest(unittest.TestCase):
     def mutate(self, old: str, new: str) -> str:

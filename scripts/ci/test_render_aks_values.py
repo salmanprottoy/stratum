@@ -159,11 +159,14 @@ class RenderAksValuesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             overlay(EMBEDDING_PROVIDER="other")
 
-    def test_otel_endpoint_defaults_empty(self) -> None:
-        self.assertEqual("", overlay()["otel"]["endpoint"])
+    def test_otel_endpoint_is_omitted_when_unset(self) -> None:
+        self.assertNotIn("otel", overlay())
+        self.assertNotIn("otel", overlay(OTEL_ENDPOINT="   "))
+
+    def test_otel_endpoint_overrides_values_when_set(self) -> None:
         self.assertEqual(
-            "http://collector:4317",
-            overlay(OTEL_ENDPOINT="http://collector:4317")["otel"]["endpoint"],
+            {"endpoint": "http://collector:4317"},
+            overlay(OTEL_ENDPOINT="http://collector:4317")["otel"],
         )
 
     def test_overlay_has_no_committed_placeholders(self) -> None:

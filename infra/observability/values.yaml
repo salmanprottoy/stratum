@@ -1,0 +1,83 @@
+images:
+  otelCollector:
+    repository: otel/opentelemetry-collector-contrib
+    tag: "0.130.0"
+    pullPolicy: IfNotPresent
+  jaeger:
+    repository: jaegertracing/all-in-one
+    tag: "1.62.0"
+    pullPolicy: IfNotPresent
+  prometheus:
+    repository: prom/prometheus
+    tag: "v3.1.0"
+    pullPolicy: IfNotPresent
+  alertmanager:
+    repository: prom/alertmanager
+    tag: "v0.28.1"
+    pullPolicy: IfNotPresent
+  grafana:
+    repository: grafana/grafana
+    tag: "11.4.0"
+    pullPolicy: IfNotPresent
+
+# The app chart's service names are `<releaseName>-stratum-*` unless
+# fullnameOverride is set. The observability stack scrapes those Services.
+apps:
+  namespace: stratum
+  releaseName: stratum
+  fullnameOverride: ""
+
+otelCollector:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+jaeger:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+prometheus:
+  scrapeInterval: 10s
+  evaluationInterval: 30s
+  retention: 7d
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+alertmanager:
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+networkPolicy:
+  enabled: true
+
+grafana:
+  adminUser: admin
+  # Leave empty to generate a random password on first install. The chart
+  # keeps the generated password in the grafana-admin Secret on upgrades.
+  adminPassword: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
