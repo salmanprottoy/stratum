@@ -1,7 +1,9 @@
 # Deploy Stratum to AKS with Service Bus
 
-**Status:** Draft, not executed. No AKS cluster, Service Bus namespace or
-Terraform state exists for this run. The commands below are a plan.
+**Status:** Draft, not executed. The automated path is
+[`github-oidc-deploy.md`](github-oidc-deploy.md); this manual runbook is the
+break-glass path. No AKS cluster, Service Bus namespace or Terraform state
+exists for this run. The commands below are a plan.
 
 **Applies to:** chart `0.1.0`, `infra/terraform/azure` and `main` at or after
 `8999f1d` (chart `0.1.0` plus the post-release chart fixes). Record the exact
@@ -27,19 +29,26 @@ The repository has these assets:
   `terraform validate`, the Terraform secret policy check, `helm lint`, an
   AKS values render and the AKS render checks. `.terraform-version` pins
   Terraform 1.15.8 for CI and version managers that read it.
+- The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
+  pushes both images, applies Terraform with remote state, installs KEDA and
+  deploys the chart. It has not run against Azure.
 
 These gaps block a first run:
 
 - `values-aks.yaml` has placeholder ACR, Service Bus, storage and identity
   values. The database URL is empty.
-- No image is pushed to ACR. CI builds both images but does not push them.
-- Terraform has no remote backend. State is local and ignored by git. The
-  state file holds the PostgreSQL admin password.
+- The workflow can push images, but it has not run. The manual path still
+  needs a push.
+- Terraform has a partial `azurerm` backend. The state account, OIDC app and
+  backend config come from the bootstrap in
+  [`github-oidc-deploy.md`](github-oidc-deploy.md). The state contains the
+  PostgreSQL admin password.
 - The module opens PostgreSQL to Azure services. It does not use a private
   endpoint or a delegated subnet.
 - The cluster has two fixed nodes and no cluster autoscaler. KEDA can ask for
   10 workers, but 10 may not fit.
-- Terraform does not install KEDA. It creates the KEDA identity and federated
+- Terraform does not install KEDA. The deploy workflow installs it; section 7
+  is the manual path. Terraform creates the KEDA identity and federated
   credential only.
 - The chart puts the database URL and the provider API keys in a Kubernetes
   Secret. It does not use Key Vault or External Secrets.
@@ -56,7 +65,7 @@ These gaps block a first run:
 
 | Decision | State in the repo | Choose before the run |
 |---|---|---|
-| Terraform state | Local file | Use local state with one operator, or add a remote backend |
+| Terraform state | Remote backend (bootstrap) | Use the bootstrap state account and backend config |
 | PostgreSQL access | Public, Azure services rule | Accept it for a test, or change to private access |
 | Public API | None | Port-forward only, or add Ingress and TLS |
 | Observability | Collector URL, no collector | Install a collector, or set `otel.endpoint` to empty |
@@ -282,16 +291,55 @@ Exit criteria:
 
 ## 4. Plan the infrastructure
 
+Before a plan that follows a workflow deployment, export
+`AZURE_DEPLOY_PRINCIPAL_OBJECT_ID` to the workflow principal's object ID (the
+repository variable of the same name). An empty `deploy_principal_id` makes the
+plan remove the workflow's `AcrPush` and AKS cluster-admin assignments. The
+operator's Azure CLI identity also needs `Storage Blob Data Contributor` on the
+state container; the bootstrap grants that role only to the deploy principal.
+The command block below sets the Terraform input and grants the signed-in
+operator that role once.
+
 ```bash
 umask 077
 cd infra/terraform/azure
+export SUBSCRIPTION_ID="${SUBSCRIPTION_ID:-$(az account show --query id -o tsv)}"
+export TF_STATE_RESOURCE_GROUP="REPLACE_WITH_STATE_RESOURCE_GROUP"
+export TF_STATE_STORAGE_ACCOUNT="REPLACE_WITH_STATE_STORAGE_ACCOUNT"
+export TF_STATE_CONTAINER="tfstate"
+export TF_STATE_KEY="stratum/azure.tfstate"
+export TF_VAR_deploy_principal_id="${AZURE_DEPLOY_PRINCIPAL_OBJECT_ID:-}"
+OPERATOR_OBJECT_ID="$(az ad signed-in-user show --query id -o tsv)"
+STATE_CONTAINER_ID="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${TF_STATE_RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/${TF_STATE_STORAGE_ACCOUNT}/blobServices/default/containers/${TF_STATE_CONTAINER}"
+if [ -z "$(az role assignment list \
+  --assignee "$OPERATOR_OBJECT_ID" \
+  --scope "$STATE_CONTAINER_ID" \
+  --role "Storage Blob Data Contributor" \
+  --query '[].id' -o tsv)" ]; then
+  az role assignment create \
+    --assignee-object-id "$OPERATOR_OBJECT_ID" \
+    --assignee-principal-type User \
+    --role "Storage Blob Data Contributor" \
+    --scope "$STATE_CONTAINER_ID" \
+    --output none
+fi
 terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
-terraform init
+terraform init \
+  -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+  -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+  -backend-config="container_name=$TF_STATE_CONTAINER" \
+  -backend-config="key=$TF_STATE_KEY"
 terraform plan -var-file=deploy.local.tfvars -out=/tmp/stratum.tfplan
 terraform show -no-color /tmp/stratum.tfplan > /tmp/stratum-tfplan.txt
 ```
+
+Use the state values printed by the bootstrap. Leave
+`AZURE_DEPLOY_PRINCIPAL_OBJECT_ID` empty for a standalone manual deployment;
+there is no workflow deploy principal to preserve. The backend uses Entra ID
+auth; `terraform init` needs an Azure CLI login or the OIDC environment
+variables.
 
 Check the plan:
 
@@ -406,9 +454,14 @@ Expected:
 
 Connect kubectl:
 
+Install `kubelogin` and convert the kubeconfig to the Azure CLI login for this
+Entra-authenticated cluster:
+
 ```bash
+az aks install-cli --kubelogin-version v0.2.22
 az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER" \
   --overwrite-existing
+kubelogin convert-kubeconfig -l azurecli
 kubectl config current-context
 kubectl get nodes -o wide
 ```
@@ -603,8 +656,8 @@ helm upgrade --install stratum infra/helm/stratum \
 ```
 
 The pre-install hook runs `/migrate up`. The post-install hook seeds the
-tenant when `seed.enabled` is true. `--atomic` removes the release if the
-install fails.
+tenant when `seed.enabled` is true. `--atomic` removes a failed first install
+and rolls back a failed upgrade.
 
 Checks:
 
@@ -814,13 +867,15 @@ Record these items in
 [ticket 34](../../.scratch/stratum/issues/34-aks-deployment.md). Ticket 25 is
 the kind/KEDA run and is not the AKS record.
 
+- Workflow run URL and environment approval, or the manual run start time.
 - Code commit, chart version, KEDA chart version, Terraform and provider
   versions.
 - Plan summary and apply time.
 - Terraform plan resource types, the static-secret resource check, the
   sensitive `administrator_password` line and the apply result (ticket 27).
 - Resource names and outputs. Do not record secrets.
-- Both image digests.
+- Both image tags and digests. The workflow uses the commit SHA; the manual
+  path uses `0.1.0`.
 - Queue settings and role assignments.
 - API, relay and migrate Job state.
 - `make check` result, the live Service Bus results and the no-connection-string
@@ -837,7 +892,8 @@ to fix an application error.
 
 | Trigger | Action | Data effect |
 |---|---|---|
-| Values are wrong and the install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
+| Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
+| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | One image tag is bad | Install the previous tags | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |
@@ -1028,6 +1084,7 @@ rollback does not change them.
 
 ## Related documents
 
+- Automated GitHub OIDC path: [`github-oidc-deploy.md`](github-oidc-deploy.md)
 - MVP scope and acceptance: [`docs/mvp.md`](../mvp.md)
 - Release checklist: [`docs/releases/v0.1.0-checklist.md`](../releases/v0.1.0-checklist.md)
 - Workload identity decision: [`docs/adr/0003-workload-identity.md`](../adr/0003-workload-identity.md)
