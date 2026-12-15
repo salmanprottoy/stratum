@@ -72,6 +72,14 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("kubelogin" in error for error in errors), errors)
 
+    def test_workflow_persists_kubelogin_path(self) -> None:
+        text = self.mutate(
+            'echo "$HOME/.local/bin" >> "$GITHUB_PATH"',
+            ":",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("GITHUB_PATH" in error for error in errors), errors)
+
     def test_workflow_rejects_static_credentials(self) -> None:
         text = read(WORKFLOW) + "\n      creds: ${{ secrets.AZURE_CREDENTIALS }}\n"
         errors = check_deploy_workflow.check_workflow_text(text)

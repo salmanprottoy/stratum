@@ -241,8 +241,9 @@ kubectl -n "$NAMESPACE" port-forward \
   public access disabled, and the state container is private. The state
   contains the PostgreSQL admin password, so access is limited to the deploy
   principal and operators.
-- **Non-interactive AKS auth.** The workflow installs `kubelogin` and converts
-  the kubeconfig to `azurecli` login mode so `kubectl` uses the OIDC Azure CLI
+- **Non-interactive AKS auth.** The workflow installs `kubelogin` v0.2.22 into
+  `$HOME/.local/bin`, adds that directory to `$GITHUB_PATH`, and converts the
+  kubeconfig to `azurecli` login mode so `kubectl` uses the OIDC Azure CLI
   session.
 - **Separate deploy roles.** Terraform grants the deploy principal `AcrPush`
   on the registry and `Azure Kubernetes Service RBAC Cluster Admin` on the
