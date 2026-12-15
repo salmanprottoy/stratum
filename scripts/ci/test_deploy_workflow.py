@@ -264,6 +264,14 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("API_REPLICAS" in error for error in errors), errors)
 
+    def test_workflow_sets_target_request_timeout(self):
+        text = self.mutate(
+            "--request-timeout 5",
+            "--request-timeout 60",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("--request-timeout 5" in error for error in errors), errors)
+
 
 class BootstrapTest(unittest.TestCase):
     def mutate(self, old: str, new: str) -> str:

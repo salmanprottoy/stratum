@@ -621,6 +621,9 @@ Expected:
   to the collector, allow Prometheus to scrape only the app Pods and reach the
   collector and Alertmanager, allow Grafana to reach only Prometheus and Jaeger,
   and allow no Pod ingress to Grafana.
+- The workflow target check polls for up to 60 seconds, with a 5-second timeout
+  per request. It requires healthy API and relay target counts to match their
+  Deployment replicas; the worker may be absent.
 - `promtool check config` and `promtool check rules` pass inside the
   Prometheus Pod:
   ```bash

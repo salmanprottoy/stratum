@@ -234,9 +234,10 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
   is down while KEDA keeps it at zero replicas. Prometheus must list the four
   rules from `alerts.yaml` and send them to Alertmanager. The workflow also
   runs `promtool check config` and `promtool check rules` inside the Prometheus
-  Pod. It waits until the healthy API and relay target counts match their
-  Deployment replicas; the worker may be absent. The default Alertmanager
-  receiver has no external notification integration.
+  Pod. It waits up to 60 seconds, with a 5-second timeout per request, until
+  the healthy API and relay target counts match their Deployment replicas; the
+  worker may be absent. The default Alertmanager receiver has no external
+  notification integration.
 - KEDA chart version and the `keda-operator` service account annotations.
 - Helm release status and the migrate and seed Job results:
   ```bash

@@ -276,6 +276,7 @@ def check_workflow_text(text: str) -> List[str]:
             '--api-replicas "$API_REPLICAS"',
             '--relay-replicas "$RELAY_REPLICAS"',
             "--timeout 60",
+            "--request-timeout 5",
         ):
             if fragment not in step:
                 errors.append(
