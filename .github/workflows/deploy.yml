@@ -1,0 +1,231 @@
+name: deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-aks
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy to AKS
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: aks
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_DEPLOY_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_DEPLOY_PRINCIPAL_OBJECT_ID }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "0"
+      TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_deploy_principal_id: ${{ vars.AZURE_DEPLOY_PRINCIPAL_OBJECT_ID }}
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+      IMAGE_TAG: ${{ github.sha }}
+      EMBEDDING_PROVIDER: ${{ vars.EMBEDDING_PROVIDER || 'fake' }}
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'fake' }}
+      EMBEDDING_BASE_URL: ${{ vars.EMBEDDING_BASE_URL }}
+      EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL }}
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+      LLM_MODEL: ${{ vars.LLM_MODEL }}
+      OTEL_ENDPOINT: ${{ vars.OTEL_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required configuration
+        env:
+          POSTGRES_ADMIN_PASSWORD: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+          SEED_API_KEY: ${{ secrets.SEED_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID \
+            AZURE_DEPLOY_PRINCIPAL_OBJECT_ID \
+            TF_STATE_RESOURCE_GROUP TF_STATE_STORAGE_ACCOUNT \
+            TF_STATE_CONTAINER TF_STATE_KEY \
+            POSTGRES_ADMIN_PASSWORD SEED_API_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is not set"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          embedding_provider="$(printf '%s' "${EMBEDDING_PROVIDER:-fake}" | tr '[:upper:]' '[:lower:]')"
+          llm_provider="$(printf '%s' "${LLM_PROVIDER:-fake}" | tr '[:upper:]' '[:lower:]')"
+          if [ "$embedding_provider" = "openai" ] || [ "$llm_provider" = "openai" ]; then
+            if [ -z "${OPENAI_API_KEY:-}" ]; then
+              echo "::error::OPENAI_API_KEY is required when a provider is openai"
+              exit 1
+            fi
+          fi
+
+      - name: Read pinned Terraform version
+        id: terraform_version
+        run: echo "version=$(cat "$GITHUB_WORKSPACE/.terraform-version")" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.terraform_version.outputs.version }}
+
+      - name: Terraform format
+        working-directory: infra/terraform/azure
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init with remote state
+        working-directory: infra/terraform/azure
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+            -backend-config="container_name=$TF_STATE_CONTAINER" \
+            -backend-config="key=$TF_STATE_KEY"
+
+      - name: Terraform validate
+        working-directory: infra/terraform/azure
+        run: terraform validate
+
+      - name: Terraform plan
+        working-directory: infra/terraform/azure
+        env:
+          TF_VAR_postgres_admin_password: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          terraform plan -input=false -lock-timeout=5m \
+            -out="$RUNNER_TEMP/stratum.tfplan"
+
+      - name: Terraform apply
+        working-directory: infra/terraform/azure
+        env:
+          TF_VAR_postgres_admin_password: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          terraform apply -input=false -lock-timeout=5m "$RUNNER_TEMP/stratum.tfplan"
+
+      - name: Read Terraform outputs
+        working-directory: infra/terraform/azure
+        run: |
+          set -euo pipefail
+          terraform output -json > "$RUNNER_TEMP/stratum-tf-outputs.json"
+          {
+            echo "RESOURCE_GROUP=$(terraform output -raw resource_group)"
+            echo "CLUSTER_NAME=$(terraform output -raw cluster_name)"
+            echo "ACR_NAME=$(terraform output -raw acr_name)"
+            echo "ACR_LOGIN_SERVER=$(terraform output -raw acr_login_server)"
+            echo "NAMESPACE=$(terraform output -raw namespace)"
+            echo "RELEASE_NAME=$(terraform output -raw release_name)"
+            echo "TENANT_ID=$(terraform output -raw tenant_id)"
+            echo "KEDA_CLIENT_ID=$(terraform output -raw keda_identity_client_id)"
+          } >> "$GITHUB_ENV"
+
+      - name: Azure login with OIDC
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: azure/setup-helm@v4
+
+      - name: Build and push images
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 \
+            -f services/ingest-api/Dockerfile \
+            -t "$ACR_LOGIN_SERVER/stratum/ingest-api:$IMAGE_TAG" .
+          docker build --platform linux/amd64 \
+            -f services/ai-worker/Dockerfile \
+            -t "$ACR_LOGIN_SERVER/stratum/ai-worker:$IMAGE_TAG" .
+          # The AcrPush assignment is created by the apply just before this
+          # step. Retry while Entra propagates the role to the token.
+          for attempt in $(seq 1 30); do
+            if az acr login --name "$ACR_NAME" \
+              && docker push "$ACR_LOGIN_SERVER/stratum/ingest-api:$IMAGE_TAG" \
+              && docker push "$ACR_LOGIN_SERVER/stratum/ai-worker:$IMAGE_TAG"; then
+              exit 0
+            fi
+            echo "ACR push not ready (attempt $attempt); retrying"
+            sleep 10
+          done
+          exit 1
+
+      - name: Connect to AKS
+        run: |
+          set -euo pipefail
+          az aks get-credentials \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$CLUSTER_NAME" \
+            --overwrite-existing
+          for _ in $(seq 1 30); do
+            if kubectl get nodes >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 10
+          done
+          kubectl get nodes
+
+      - name: Install KEDA
+        run: |
+          set -euo pipefail
+          helm repo add kedacore https://kedacore.github.io/charts --force-update
+          helm repo update
+          helm upgrade --install keda kedacore/keda \
+            --namespace kube-system \
+            --version 2.21.1 \
+            --set podIdentity.azureWorkload.enabled=true \
+            --set podIdentity.azureWorkload.clientId="$KEDA_CLIENT_ID" \
+            --set podIdentity.azureWorkload.tenantId="$TENANT_ID" \
+            --wait --timeout 10m
+
+      - name: Render AKS values
+        env:
+          POSTGRES_ADMIN_PASSWORD: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+          SEED_API_KEY: ${{ secrets.SEED_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/render_aks_values.py \
+            --terraform-output "$RUNNER_TEMP/stratum-tf-outputs.json" \
+            --output "$RUNNER_TEMP/stratum-aks-values.json"
+
+      - name: Deploy chart
+        run: |
+          set -euo pipefail
+          helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            -f infra/helm/stratum/values-aks.yaml \
+            -f "$RUNNER_TEMP/stratum-aks-values.json" \
+            --atomic \
+            --timeout 15m
+
+      - name: Verify deployment
+        run: |
+          set -euo pipefail
+          kubectl -n "$NAMESPACE" get pods -o wide
+          kubectl -n "$NAMESPACE" get jobs
+          kubectl -n "$NAMESPACE" get scaledobject

@@ -1,0 +1,235 @@
+import unittest
+from pathlib import Path
+
+import check_deploy_workflow
+
+REPO = Path(__file__).resolve().parents[2]
+WORKFLOW = REPO / ".github/workflows/deploy.yml"
+BOOTSTRAP = REPO / "scripts/ci/bootstrap_azure_oidc.sh"
+VERSIONS = REPO / "infra/terraform/azure/versions.tf"
+MAIN = REPO / "infra/terraform/azure/main.tf"
+OUTPUTS = REPO / "infra/terraform/azure/outputs.tf"
+
+
+def read(path):
+    return path.read_text()
+
+
+class DeployWorkflowTest(unittest.TestCase):
+    def mutate(self, old, new):
+        original = read(WORKFLOW)
+        text = original.replace(old, new, 1)
+        self.assertNotEqual(original, text, f"fixture text not found: {old!r}")
+        return text
+
+    def test_current_workflow_passes(self):
+        self.assertEqual([], check_deploy_workflow.check_workflow_text(read(WORKFLOW)))
+
+    def test_workflow_rejects_push_trigger(self):
+        text = self.mutate(
+            "  workflow_dispatch:\n",
+            "  push:\n    branches: [main]\n  workflow_dispatch:\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("workflow_dispatch" in error for error in errors), errors)
+
+    def test_workflow_rejects_pull_request_trigger(self):
+        text = self.mutate(
+            "  workflow_dispatch:\n",
+            "  pull_request:\n  workflow_dispatch:\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("pull_request" in error for error in errors), errors)
+
+    def test_workflow_requires_id_token_write(self):
+        text = self.mutate("id-token: write", "id-token: read")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("id-token" in error for error in errors), errors)
+
+    def test_workflow_requires_oidc_environment(self):
+        text = self.mutate('ARM_USE_OIDC: "true"', 'ARM_USE_OIDC: "false"')
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("ARM_USE_OIDC" in error for error in errors), errors)
+
+    def test_workflow_requires_azure_login_v3(self):
+        text = self.mutate("uses: azure/login@v3", "uses: azure/login@v2")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("azure/login@v3" in error for error in errors), errors)
+
+    def test_workflow_rejects_static_credentials(self):
+        text = read(WORKFLOW) + "\n      creds: ${{ secrets.AZURE_CREDENTIALS }}\n"
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("creds" in error for error in errors), errors)
+
+    def test_workflow_requires_environment(self):
+        text = self.mutate("name: aks", "name: production")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("environment" in error for error in errors), errors)
+
+    def test_workflow_requires_main_guard(self):
+        text = self.mutate(
+            "github.ref == 'refs/heads/main'",
+            "github.ref == 'refs/heads/dev'",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("main" in error for error in errors), errors)
+
+    def test_workflow_requires_non_cancelling_concurrency(self):
+        text = self.mutate("cancel-in-progress: false", "cancel-in-progress: true")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("cancel-in-progress" in error for error in errors), errors)
+
+    def test_workflow_requires_remote_backend_config(self):
+        text = self.mutate(
+            '            -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \\\n',
+            "",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("backend-config" in error for error in errors), errors)
+
+    def test_workflow_requires_saved_plan_apply(self):
+        text = self.mutate('"$RUNNER_TEMP/stratum.tfplan"', "-auto-approve")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("stratum.tfplan" in error for error in errors), errors)
+
+    def test_workflow_requires_linux_amd64_images(self):
+        text = self.mutate("--platform linux/amd64", "--platform linux/arm64")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("linux/amd64" in error for error in errors), errors)
+
+    def test_workflow_requires_immutable_image_tag(self):
+        text = self.mutate(
+            'docker push "$ACR_LOGIN_SERVER/stratum/ingest-api:$IMAGE_TAG"',
+            'docker push "$ACR_LOGIN_SERVER/stratum/ingest-api:latest"',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("latest" in error or "IMAGE_TAG" in error for error in errors), errors)
+
+    def test_workflow_requires_keda_version(self):
+        text = self.mutate("--version 2.21.1", "--version latest")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("2.21.1" in error for error in errors), errors)
+
+    def test_workflow_requires_atomic_helm_release(self):
+        text = self.mutate("--atomic", "--wait")
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("atomic" in error for error in errors), errors)
+
+    def test_workflow_requires_render_script(self):
+        text = self.mutate(
+            "scripts/ci/render_aks_values.py",
+            "scripts/ci/other.py",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("render_aks_values" in error for error in errors), errors)
+
+    def test_workflow_requires_pinned_terraform_version(self):
+        text = self.mutate(
+            'cat "$GITHUB_WORKSPACE/.terraform-version"',
+            "echo 1.5.7",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any(".terraform-version" in error for error in errors), errors)
+
+    def test_workflow_rejects_secret_echo(self):
+        text = read(WORKFLOW) + '\n      run: echo "$POSTGRES_ADMIN_PASSWORD"\n'
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("secret" in error.lower() for error in errors), errors)
+
+    def test_workflow_rejects_write_all(self):
+        text = read(WORKFLOW) + "\npermissions: write-all\n"
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("write-all" in error for error in errors), errors)
+
+    def test_workflow_rejects_floating_action_refs(self):
+        text = read(WORKFLOW) + "\n      - uses: actions/checkout@main\n"
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("floating" in error for error in errors), errors)
+
+
+class BootstrapTest(unittest.TestCase):
+    def mutate(self, old, new):
+        original = read(BOOTSTRAP)
+        text = original.replace(old, new, 1)
+        self.assertNotEqual(original, text, f"fixture text not found: {old!r}")
+        return text
+
+    def test_current_bootstrap_passes(self):
+        self.assertEqual([], check_deploy_workflow.check_bootstrap_text(read(BOOTSTRAP)))
+
+    def test_bootstrap_uses_environment_subject(self):
+        text = self.mutate(
+            "environment:${GITHUB_ENVIRONMENT}",
+            "ref:refs/heads/main",
+        )
+        errors = check_deploy_workflow.check_bootstrap_text(text)
+        self.assertTrue(any("environment" in error for error in errors), errors)
+
+    def test_bootstrap_rejects_static_credentials(self):
+        text = read(BOOTSTRAP) + "\naz ad app credential reset --id \"$APP_ID\"\n"
+        errors = check_deploy_workflow.check_bootstrap_text(text)
+        self.assertTrue(any("credential" in error for error in errors), errors)
+
+    def test_bootstrap_disables_shared_key(self):
+        text = self.mutate(
+            "--allow-shared-key-access false",
+            "--allow-shared-key-access true",
+        )
+        errors = check_deploy_workflow.check_bootstrap_text(text)
+        self.assertTrue(any("shared-key" in error for error in errors), errors)
+
+    def test_bootstrap_grants_state_role(self):
+        text = self.mutate(
+            "Storage Blob Data Contributor",
+            "Storage Blob Data Reader",
+        )
+        errors = check_deploy_workflow.check_bootstrap_text(text)
+        self.assertTrue(any("Storage Blob Data Contributor" in error for error in errors), errors)
+
+    def test_bootstrap_sets_github_variables(self):
+        text = self.mutate(
+            "gh variable set AZURE_CLIENT_ID",
+            "echo AZURE_CLIENT_ID",
+        )
+        errors = check_deploy_workflow.check_bootstrap_text(text)
+        self.assertTrue(any("gh variable set" in error for error in errors), errors)
+
+
+class TerraformDeployTest(unittest.TestCase):
+    def test_backend_uses_entra_auth(self):
+        self.assertEqual(
+            [], check_deploy_workflow.check_terraform_backend_text(read(VERSIONS))
+        )
+        text = read(VERSIONS).replace("use_azuread_auth = true", "use_azuread_auth = false")
+        errors = check_deploy_workflow.check_terraform_backend_text(text)
+        self.assertTrue(any("use_azuread_auth" in error for error in errors), errors)
+
+    def test_deploy_roles_are_granted(self):
+        self.assertEqual(
+            [], check_deploy_workflow.check_terraform_deploy_roles_text(read(MAIN))
+        )
+        for old, new, expected in (
+            ('role_definition_name = "AcrPush"', 'role_definition_name = "AcrPull"', "AcrPush"),
+            (
+                'role_definition_name = "Azure Kubernetes Service RBAC Cluster Admin"',
+                'role_definition_name = "Azure Kubernetes Service RBAC Reader"',
+                "Cluster Admin",
+            ),
+            ("var.deploy_principal_id", "var.subscription_id", "deploy_principal_id"),
+        ):
+            text = read(MAIN).replace(old, new)
+            self.assertNotEqual(text, read(MAIN), old)
+            errors = check_deploy_workflow.check_terraform_deploy_roles_text(text)
+            self.assertTrue(any(expected in error for error in errors), errors)
+
+    def test_outputs_support_the_workflow(self):
+        self.assertEqual(
+            [], check_deploy_workflow.check_terraform_outputs_text(read(OUTPUTS))
+        )
+        text = read(OUTPUTS).replace('output "acr_name"', 'output "registry_name"', 1)
+        errors = check_deploy_workflow.check_terraform_outputs_text(text)
+        self.assertTrue(any("acr_name" in error for error in errors), errors)
+
+
+if __name__ == "__main__":
+    unittest.main()
