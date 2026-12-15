@@ -613,8 +613,14 @@ Expected:
   Ready.
 - The `otel-collector` Service exposes port 4317.
 - The Prometheus ConfigMap contains all four rules from
-  `infra/observability/alerts.yaml`, the app scrape targets and the
-  Alertmanager target.
+  `infra/observability/alerts.yaml`, the headless `*-metrics` Service targets
+  and the Alertmanager target. The headless Services publish not-ready Pod
+  addresses, so Prometheus scrapes every app Pod, not one Service address, even
+  when a Pod is unhealthy.
+- The observability NetworkPolicies allow the app namespace to send OTLP only
+  to the collector, allow Prometheus to scrape only the app Pods and reach the
+  collector and Alertmanager, allow Grafana to reach only Prometheus and Jaeger,
+  and allow no Pod ingress to Grafana.
 - `promtool check config` and `promtool check rules` pass inside the
   Prometheus Pod:
   ```bash
@@ -632,7 +638,9 @@ kubectl -n observability get secret grafana-admin \
   -o jsonpath='{.data.admin-password}' | base64 -d; echo
 ```
 
-Port-forward Prometheus, Alertmanager, Grafana and Jaeger when you need them:
+Port-forward Prometheus, Alertmanager, Grafana and Jaeger when you need them.
+The observability NetworkPolicies block Pod-to-Pod access from other
+namespaces, but traffic from the node is still allowed for port-forward:
 
 ```bash
 kubectl -n observability port-forward svc/prometheus 9090:9090

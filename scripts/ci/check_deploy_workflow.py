@@ -20,6 +20,7 @@ BOOTSTRAP = Path("scripts/ci/bootstrap_azure_oidc.sh")
 VERSIONS = Path("infra/terraform/azure/versions.tf")
 MAIN = Path("infra/terraform/azure/main.tf")
 OUTPUTS = Path("infra/terraform/azure/outputs.tf")
+TARGET_CHECKER = Path("scripts/ci/check_prometheus_targets.py")
 
 SECRET_NAMES = ("POSTGRES_ADMIN_PASSWORD", "SEED_API_KEY", "OPENAI_API_KEY")
 
@@ -267,11 +268,23 @@ def check_workflow_text(text: str) -> List[str]:
             "api/v1/rules",
             "api/v1/targets",
             "api/v1/alertmanagers",
+            "scripts/ci/check_prometheus_targets.py",
+            "--url http://127.0.0.1:19090/api/v1/targets",
+            '--release "$RELEASE_NAME"',
+            'get deployment "$RELEASE_NAME-stratum-api"',
+            'get deployment "$RELEASE_NAME-stratum-relay"',
+            '--api-replicas "$API_REPLICAS"',
+            '--relay-replicas "$RELAY_REPLICAS"',
+            "--timeout 60",
         ):
             if fragment not in step:
                 errors.append(
                     f"workflow: Verify observability is missing {fragment}"
                 )
+        if "stratum-stratum-api" in step:
+            errors.append(
+                "workflow: Verify observability must derive target names from RELEASE_NAME"
+            )
         if app_install and verify_step.start() < app_install.start():
             errors.append(
                 "workflow: Verify observability must run after the app chart deploy"
@@ -400,6 +413,8 @@ def check_repo(repo: Path = REPO) -> List[str]:
         (OUTPUTS, check_terraform_outputs_text),
     ]
     errors: List[str] = []
+    if not (repo / TARGET_CHECKER).is_file():
+        errors.append(f"missing {TARGET_CHECKER}")
     for relative, checker in checks:
         path = repo / relative
         if not path.exists():

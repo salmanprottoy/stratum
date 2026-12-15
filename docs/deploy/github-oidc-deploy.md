@@ -228,10 +228,14 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
   kubectl -n observability port-forward svc/jaeger 16686:16686
   ```
   The app targets are `ingest-api`, `outbox-relay`, `ai-worker` and
-  `otel-collector`. The worker target is down while KEDA keeps it at zero
-  replicas. Prometheus must list the four rules from `alerts.yaml` and send
-  them to Alertmanager. The workflow also runs `promtool check config` and
-  `promtool check rules` inside the Prometheus Pod. The default Alertmanager
+  `otel-collector`. Prometheus discovers the app Pods through the headless
+  `*-metrics` Services, which publish not-ready Pod addresses, so it scrapes
+  every API, relay and worker Pod, including unhealthy Pods. The worker target
+  is down while KEDA keeps it at zero replicas. Prometheus must list the four
+  rules from `alerts.yaml` and send them to Alertmanager. The workflow also
+  runs `promtool check config` and `promtool check rules` inside the Prometheus
+  Pod. It waits until the healthy API and relay target counts match their
+  Deployment replicas; the worker may be absent. The default Alertmanager
   receiver has no external notification integration.
 - KEDA chart version and the `keda-operator` service account annotations.
 - Helm release status and the migrate and seed Job results:
@@ -286,9 +290,14 @@ kubectl -n "$NAMESPACE" port-forward \
   does not apply an unreviewed fresh plan.
 - **Observability access.** Collector, Prometheus, Alertmanager, Grafana and
   Jaeger are ClusterIP Services with no Ingress. The app NetworkPolicies allow
-  port 9090 only from the `observability` namespace. Grafana disables
-  anonymous access and sign-up. Its admin password is generated into the
-  `grafana-admin` Secret, not stored in git.
+  port 9090 only from the `observability` namespace. The observability
+  NetworkPolicies allow the app namespace to send OTLP only to the collector,
+  allow Prometheus to scrape only the app Pods and reach the collector and
+  Alertmanager, allow Grafana to reach only Prometheus and Jaeger, and allow no
+  Pod ingress to Grafana. Other namespaces cannot read traces or metrics.
+  Grafana disables anonymous access and sign-up. Its admin password is
+  generated into the `grafana-admin` Secret, not stored in git. The chart does
+  not put a password hash in Pod annotations.
 
 The bootstrap roles are broad because Terraform creates the resource group and
 role assignments. For production, split plan and apply identities and review
@@ -323,7 +332,7 @@ when the old code works with the current schema. The migration hook is
 | AKS `Forbidden` | The `Azure Kubernetes Service RBAC Cluster Admin` assignment may still be propagating; the workflow retries `kubectl get nodes` for five minutes |
 | KEDA does not scale | Check the `keda-operator` service account annotations, the KEDA federated credential and the queue role assignments |
 | Helm hook fails | Read the migrate and seed Job logs; `--atomic` removes a failed first install and rolls back a failed upgrade |
-| Prometheus target is down | Check the app Service names, port 9090 and NetworkPolicy ingress from `observability`; the worker target is down while KEDA keeps it at zero |
+| Prometheus target is down | Check the headless `*-metrics` Service names, port 9090 and NetworkPolicy ingress from `observability`; the worker target is down while KEDA keeps it at zero |
 | Grafana login fails | Read the `grafana-admin` Secret; after changing `grafana.adminPassword`, run `kubectl -n observability rollout restart deployment/grafana` |
 | No traces in Jaeger | Check that `otel.endpoint` is not empty; the workflow keeps the `values-aks.yaml` collector URL when `OTEL_ENDPOINT` is unset |
 | Preflight fails | A repository variable or environment secret is missing; the error names it without printing the value |
@@ -340,7 +349,8 @@ when the old code works with the current schema. The migration hook is
   traces do not survive pod restarts. Alertmanager routes alerts to a default
   receiver with no external notification integration; add a receiver for
   paging. Grafana, Prometheus and Alertmanager have no Ingress; use a
-  port-forward.
+  port-forward. The observability NetworkPolicies limit Pod-to-Pod access;
+  port-forward traffic from the node is still allowed.
 - The observability chart has not run against AKS. Live evidence stays open in
   ticket 34 and ticket 39.
 - KEDA can ask for 10 workers, but the cluster has two fixed nodes and no

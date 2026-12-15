@@ -66,6 +66,9 @@ alertmanager:
       cpu: 250m
       memory: 256Mi
 
+networkPolicy:
+  enabled: true
+
 grafana:
   adminUser: admin
   # Leave empty to generate a random password on first install. The chart

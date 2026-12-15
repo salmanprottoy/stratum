@@ -93,9 +93,12 @@ The observability chart in `infra/observability` deploys the OpenTelemetry
 collector, Jaeger, Prometheus with the SLO rules from `alerts.yaml`,
 Alertmanager, and Grafana with the `Stratum pipeline` dashboard. The collector
 Service is `otel-collector.observability.svc.cluster.local:4317`, which matches
-`values-aks.yaml`. The stack has no Ingress; use `kubectl port-forward` to open
-Prometheus, Alertmanager, Grafana or Jaeger. Alertmanager has no external
-notification receiver by default.
+`values-aks.yaml`. Prometheus discovers every app Pod through headless
+`*-metrics` Services, including Pods that are not ready. The observability
+NetworkPolicies limit Pod-to-Pod access to the collector, Prometheus,
+Alertmanager, Grafana and Jaeger. The stack has no Ingress; use
+`kubectl port-forward` to open Prometheus, Alertmanager, Grafana or Jaeger.
+Alertmanager has no external notification receiver by default.
 
 ## API
 
