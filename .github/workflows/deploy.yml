@@ -182,6 +182,7 @@ jobs:
             --kubelogin-install-location "$HOME/.local/bin/kubelogin" \
             --kubelogin-version v0.2.22
           export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           az aks get-credentials \
             --resource-group "$RESOURCE_GROUP" \
             --name "$CLUSTER_NAME" \

@@ -180,6 +180,13 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: kubelogin convert-kubeconfig -l azurecli must follow az aks get-credentials"
         )
+    if not re.search(
+        r'(?m)^\s*echo\s+"\$HOME/\.local/bin"\s*>>\s*"\$GITHUB_PATH"\s*$',
+        text,
+    ):
+        errors.append(
+            "workflow: kubelogin install directory must be added to $GITHUB_PATH"
+        )
     if "kubectl get nodes" not in text:
         errors.append("workflow: kubectl access check is required")
 
