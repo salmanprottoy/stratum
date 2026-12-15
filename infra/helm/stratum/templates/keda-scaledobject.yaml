@@ -24,7 +24,7 @@ spec:
     {{- else }}
     - type: kafka
       metadata:
-        bootstrapServers: {{ .Values.broker.kafka.brokers | quote }}
+        bootstrapServers: {{ include "stratum.kedaKafkaBrokers" . | quote }}
         consumerGroup: {{ .Values.broker.kafka.group | quote }}
         topic: {{ .Values.broker.kafka.topic | quote }}
         lagThreshold: {{ .Values.keda.lagThreshold | quote }}

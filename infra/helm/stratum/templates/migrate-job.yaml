@@ -27,17 +27,15 @@ spec:
           image: "{{ .Values.images.api.repository }}:{{ .Values.images.api.tag }}"
           imagePullPolicy: {{ .Values.images.api.pullPolicy }}
           command: ["/migrate", "up"]
-          envFrom:
-            - secretRef:
-                name: {{ include "stratum.fullname" . }}-env
+          # This job is a pre-install hook, so it runs before the release
+          # creates the env secret. Read the URL from values instead.
           env:
+            - name: DATABASE_URL
+              value: {{ required "database.url is required" .Values.database.url | quote }}
             - name: MIGRATIONS_DIR
               value: "/migrations"
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+            {{- include "stratum.apiContainerSecurityContext" . | nindent 12 }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

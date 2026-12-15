@@ -32,10 +32,7 @@ spec:
             - secretRef:
                 name: {{ include "stratum.fullname" . }}-env
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+            {{- include "stratum.apiContainerSecurityContext" . | nindent 12 }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
