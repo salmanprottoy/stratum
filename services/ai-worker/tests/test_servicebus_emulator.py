@@ -172,7 +172,11 @@ async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
             assert copy.attempt == 1
 
             raw_copy = recording.messages[-1]
-            assert raw_copy.delivery_count == 1
+            # The emulator reports 0 for the first delivery of a scheduled
+            # message; Service Bus reports 1. The broker normalizes both to
+            # attempt 1, and anything above 1 means the copy reused a delivery.
+            assert raw_copy.delivery_count in (None, 0, 1)
+            assert copy.attempt == 1
             assert _message_body(raw_copy) == sent_body
             assert str(raw_copy.correlation_id) == event.correlation_id
             assert raw_copy.content_type == "application/json"
