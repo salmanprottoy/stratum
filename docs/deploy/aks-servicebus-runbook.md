@@ -1,7 +1,9 @@
 # Deploy Stratum to AKS with Service Bus
 
-**Status:** Draft, not executed. No AKS cluster, Service Bus namespace or
-Terraform state exists for this run. The commands below are a plan.
+**Status:** Draft, not executed. The automated path is
+[`github-oidc-deploy.md`](github-oidc-deploy.md); this manual runbook is the
+break-glass path. No AKS cluster, Service Bus namespace or Terraform state
+exists for this run. The commands below are a plan.
 
 **Applies to:** chart `0.1.0`, `infra/terraform/azure` and `main` at or after
 `8999f1d` (chart `0.1.0` plus the post-release chart fixes). Record the exact
@@ -27,25 +29,34 @@ The repository has these assets:
   `terraform validate`, the Terraform secret policy check, `helm lint`, an
   AKS values render and the AKS render checks. `.terraform-version` pins
   Terraform 1.15.8 for CI and version managers that read it.
+- The observability chart in `infra/observability` deploys the OpenTelemetry
+  collector, Jaeger, Prometheus with the SLO alert rules, Alertmanager and
+  Grafana with the Stratum pipeline dashboard.
+- The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
+  pushes both images, applies Terraform with remote state, installs the
+  observability stack and KEDA, and deploys the chart. It has not run against
+  Azure.
 
 These gaps block a first run:
 
 - `values-aks.yaml` has placeholder ACR, Service Bus, storage and identity
   values. The database URL is empty.
-- No image is pushed to ACR. CI builds both images but does not push them.
-- Terraform has no remote backend. State is local and ignored by git. The
-  state file holds the PostgreSQL admin password.
+- The workflow can push images, but it has not run. The manual path still
+  needs a push.
+- Terraform has a partial `azurerm` backend. The state account, OIDC app and
+  backend config come from the bootstrap in
+  [`github-oidc-deploy.md`](github-oidc-deploy.md). The state contains the
+  PostgreSQL admin password.
 - The module opens PostgreSQL to Azure services. It does not use a private
   endpoint or a delegated subnet.
 - The cluster has two fixed nodes and no cluster autoscaler. KEDA can ask for
   10 workers, but 10 may not fit.
-- Terraform does not install KEDA. It creates the KEDA identity and federated
+- Terraform does not install KEDA. The deploy workflow installs it; section 7
+  is the manual path. Terraform creates the KEDA identity and federated
   credential only.
 - The chart puts the database URL and the provider API keys in a Kubernetes
   Secret. It does not use Key Vault or External Secrets.
 - The chart has no Ingress. The smoke test uses a port-forward.
-- Terraform does not install the observability stack. The AKS values point at
-  a collector that does not exist yet.
 - The Service Bus adapter has unit tests and local emulator contract tests only. This run is its first live Azure test.
 - `stratum-dlq` supports Kafka only. Read and replay Service Bus dead letters
   in the Azure portal or Service Bus Explorer.
@@ -56,10 +67,10 @@ These gaps block a first run:
 
 | Decision | State in the repo | Choose before the run |
 |---|---|---|
-| Terraform state | Local file | Use local state with one operator, or add a remote backend |
+| Terraform state | Remote backend (bootstrap) | Use the bootstrap state account and backend config |
 | PostgreSQL access | Public, Azure services rule | Accept it for a test, or change to private access |
 | Public API | None | Port-forward only, or add Ingress and TLS |
-| Observability | Collector URL, no collector | Install a collector, or set `otel.endpoint` to empty |
+| Observability | `infra/observability` chart; collector URL in `values-aks.yaml` | Install the chart before the app chart (section 7.1) |
 | Worker capacity | KEDA max 10, two nodes | Set a max that fits, or enable node autoscaling |
 | Providers | OpenAI in the AKS values | Use `fake` for the first infrastructure run, or set keys and a cost cap |
 | Images | Not pushed | Push `0.1.0` to ACR and record both digests |
@@ -161,7 +172,7 @@ The `Secret` column says where the value is stored.
 | `llm.provider` | Run decision | No | `openai` or `fake` |
 | `llm.baseUrl`, `llm.model` | Run decision | No | `https://api.openai.com/v1`, `gpt-4o-mini` |
 | `llm.apiKey` | OpenAI key | Chart Secret | Key; empty only when the provider is `fake` |
-| `otel.endpoint` | Observability decision | No | Collector URL, or empty |
+| `otel.endpoint` | `values-aks.yaml` default | No | `http://otel-collector.observability.svc.cluster.local:4317`; leave the default |
 | `seed.enabled` | First-run decision | No | `true` |
 | `seed.tenantSlug` | Operator | No | `demo` |
 | `seed.apiKey` | Random key | Helm release Secret; Seed Job | Random `sk_stratum_` key; not in the chart Secret |
@@ -282,16 +293,55 @@ Exit criteria:
 
 ## 4. Plan the infrastructure
 
+Before a plan that follows a workflow deployment, export
+`AZURE_DEPLOY_PRINCIPAL_OBJECT_ID` to the workflow principal's object ID (the
+repository variable of the same name). An empty `deploy_principal_id` makes the
+plan remove the workflow's `AcrPush` and AKS cluster-admin assignments. The
+operator's Azure CLI identity also needs `Storage Blob Data Contributor` on the
+state container; the bootstrap grants that role only to the deploy principal.
+The command block below sets the Terraform input and grants the signed-in
+operator that role once.
+
 ```bash
 umask 077
 cd infra/terraform/azure
+export SUBSCRIPTION_ID="${SUBSCRIPTION_ID:-$(az account show --query id -o tsv)}"
+export TF_STATE_RESOURCE_GROUP="REPLACE_WITH_STATE_RESOURCE_GROUP"
+export TF_STATE_STORAGE_ACCOUNT="REPLACE_WITH_STATE_STORAGE_ACCOUNT"
+export TF_STATE_CONTAINER="tfstate"
+export TF_STATE_KEY="stratum/azure.tfstate"
+export TF_VAR_deploy_principal_id="${AZURE_DEPLOY_PRINCIPAL_OBJECT_ID:-}"
+OPERATOR_OBJECT_ID="$(az ad signed-in-user show --query id -o tsv)"
+STATE_CONTAINER_ID="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${TF_STATE_RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/${TF_STATE_STORAGE_ACCOUNT}/blobServices/default/containers/${TF_STATE_CONTAINER}"
+if [ -z "$(az role assignment list \
+  --assignee "$OPERATOR_OBJECT_ID" \
+  --scope "$STATE_CONTAINER_ID" \
+  --role "Storage Blob Data Contributor" \
+  --query '[].id' -o tsv)" ]; then
+  az role assignment create \
+    --assignee-object-id "$OPERATOR_OBJECT_ID" \
+    --assignee-principal-type User \
+    --role "Storage Blob Data Contributor" \
+    --scope "$STATE_CONTAINER_ID" \
+    --output none
+fi
 terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
-terraform init
+terraform init \
+  -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+  -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+  -backend-config="container_name=$TF_STATE_CONTAINER" \
+  -backend-config="key=$TF_STATE_KEY"
 terraform plan -var-file=deploy.local.tfvars -out=/tmp/stratum.tfplan
 terraform show -no-color /tmp/stratum.tfplan > /tmp/stratum-tfplan.txt
 ```
+
+Use the state values printed by the bootstrap. Leave
+`AZURE_DEPLOY_PRINCIPAL_OBJECT_ID` empty for a standalone manual deployment;
+there is no workflow deploy principal to preserve. The backend uses Entra ID
+auth; `terraform init` needs an Azure CLI login or the OIDC environment
+variables.
 
 Check the plan:
 
@@ -406,9 +456,14 @@ Expected:
 
 Connect kubectl:
 
+Install `kubelogin` and convert the kubeconfig to the Azure CLI login for this
+Entra-authenticated cluster:
+
 ```bash
+az aks install-cli --kubelogin-version v0.2.22
 az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER" \
   --overwrite-existing
+kubelogin convert-kubeconfig -l azurecli
 kubectl config current-context
 kubectl get nodes -o wide
 ```
@@ -524,6 +579,82 @@ The kind run used KEDA 2.21.1. If the annotation is empty, reinstall with the
 three `podIdentity.azureWorkload` flags. A KEDA operator without a federated
 token cannot read the Service Bus queue.
 
+### 7.1 Install the observability stack
+
+Install the chart in the `observability` namespace before the app chart. Its
+collector Service is `otel-collector.observability.svc.cluster.local:4317`,
+matching `values-aks.yaml`.
+
+```bash
+helm upgrade --install stratum-observability infra/observability \
+  --namespace observability \
+  --create-namespace \
+  --set apps.namespace="$NAMESPACE" \
+  --set apps.releaseName="$RELEASE_NAME" \
+  --atomic \
+  --timeout 10m
+
+kubectl -n observability rollout status deployment/otel-collector --timeout=5m
+kubectl -n observability rollout status deployment/jaeger --timeout=5m
+kubectl -n observability rollout status deployment/prometheus --timeout=5m
+kubectl -n observability rollout status deployment/alertmanager --timeout=5m
+kubectl -n observability rollout status deployment/grafana --timeout=5m
+```
+
+Checks:
+
+```bash
+kubectl -n observability get pods,svc
+```
+
+Expected:
+
+- `otel-collector`, `jaeger`, `prometheus`, `alertmanager` and `grafana` are
+  Ready.
+- The `otel-collector` Service exposes port 4317.
+- The Prometheus ConfigMap contains all four rules from
+  `infra/observability/alerts.yaml`, the headless `*-metrics` Service targets
+  and the Alertmanager target. The headless Services publish not-ready Pod
+  addresses, so Prometheus scrapes every app Pod, not one Service address, even
+  when a Pod is unhealthy.
+- The observability NetworkPolicies allow the app namespace to send OTLP only
+  to the collector, allow Prometheus to scrape only the app Pods and reach the
+  collector and Alertmanager, allow Grafana to reach only Prometheus and Jaeger,
+  and allow no Pod ingress to Grafana.
+- The workflow target check polls for up to 60 seconds, with a 5-second timeout
+  per request. It requires healthy API and relay target counts to match their
+  Deployment replicas; the worker may be absent.
+- `promtool check config` and `promtool check rules` pass inside the
+  Prometheus Pod:
+  ```bash
+  kubectl -n observability exec deployment/prometheus -- \
+    /bin/promtool check config /etc/prometheus/prometheus.yml
+  kubectl -n observability exec deployment/prometheus -- \
+    /bin/promtool check rules /etc/prometheus/alerts.yaml
+  ```
+
+Grafana generates an admin password in the `grafana-admin` Secret on the first
+install. Read it without printing it into shell history:
+
+```bash
+kubectl -n observability get secret grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+Port-forward Prometheus, Alertmanager, Grafana and Jaeger when you need them.
+The observability NetworkPolicies block Pod-to-Pod access from other
+namespaces, but traffic from the node is still allowed for port-forward:
+
+```bash
+kubectl -n observability port-forward svc/prometheus 9090:9090
+kubectl -n observability port-forward svc/alertmanager 9093:9093
+kubectl -n observability port-forward svc/grafana 3000:3000
+kubectl -n observability port-forward svc/jaeger 16686:16686
+```
+
+Alertmanager uses a default receiver with no external notification
+integration. Add a receiver before you depend on paging.
+
 ## 8. Prepare and render the chart values
 
 ```bash
@@ -603,8 +734,8 @@ helm upgrade --install stratum infra/helm/stratum \
 ```
 
 The pre-install hook runs `/migrate up`. The post-install hook seeds the
-tenant when `seed.enabled` is true. `--atomic` removes the release if the
-install fails.
+tenant when `seed.enabled` is true. `--atomic` removes a failed first install
+and rolls back a failed upgrade.
 
 Checks:
 
@@ -814,13 +945,15 @@ Record these items in
 [ticket 34](../../.scratch/stratum/issues/34-aks-deployment.md). Ticket 25 is
 the kind/KEDA run and is not the AKS record.
 
+- Workflow run URL and environment approval, or the manual run start time.
 - Code commit, chart version, KEDA chart version, Terraform and provider
   versions.
 - Plan summary and apply time.
 - Terraform plan resource types, the static-secret resource check, the
   sensitive `administrator_password` line and the apply result (ticket 27).
 - Resource names and outputs. Do not record secrets.
-- Both image digests.
+- Both image tags and digests. The workflow uses the commit SHA; the manual
+  path uses `0.1.0`.
 - Queue settings and role assignments.
 - API, relay and migrate Job state.
 - `make check` result, the live Service Bus results and the no-connection-string
@@ -828,6 +961,10 @@ the kind/KEDA run and is not the AKS record.
 - The smoke result and the search result.
 - The dead letter count for the malformed PDF.
 - The worker scale-out maximum and the idle count after the drain.
+- The observability release history, Pod state and collector Service.
+- Prometheus targets (`ingest-api`, `outbox-relay`, `ai-worker`,
+  `otel-collector`), the four loaded SLO alert rules, the Alertmanager target,
+  the Grafana `Stratum pipeline` dashboard and one trace in Jaeger.
 - Every item from section 1 that the run did not cover.
 
 ## 11. Rollback
@@ -837,8 +974,10 @@ to fix an application error.
 
 | Trigger | Action | Data effect |
 |---|---|---|
-| Values are wrong and the install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
+| Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
+| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
 | The new application revision is bad | Roll back the Helm release | None |
+| The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |
 | A migration must be undone | Run `/migrate -down` in a one-off Job | Drops all tables and rows |
@@ -971,6 +1110,7 @@ the destroy plan before you apply it.
 
 ```bash
 helm uninstall stratum -n stratum
+helm uninstall stratum-observability -n observability
 helm uninstall keda -n kube-system
 
 cd infra/terraform/azure
@@ -1028,6 +1168,7 @@ rollback does not change them.
 
 ## Related documents
 
+- Automated GitHub OIDC path: [`github-oidc-deploy.md`](github-oidc-deploy.md)
 - MVP scope and acceptance: [`docs/mvp.md`](../mvp.md)
 - Release checklist: [`docs/releases/v0.1.0-checklist.md`](../releases/v0.1.0-checklist.md)
 - Workload identity decision: [`docs/adr/0003-workload-identity.md`](../adr/0003-workload-identity.md)
