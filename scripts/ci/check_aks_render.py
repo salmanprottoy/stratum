@@ -280,8 +280,6 @@ def check_aks_render(rendered: str, values_text: Optional[str] = None) -> List[s
             errors.append("ScaledObject: queueName must be documents")
         if not re.search(r'(?m)^\s*namespace:\s*"?stratum-sb"?\s*$', scaled_object):
             errors.append("ScaledObject: namespace must be the short name stratum-sb")
-        if "servicebus.windows.net" in scaled_object:
-            errors.append("ScaledObject: namespace must not be a Service Bus FQDN")
         if not re.search(r"(?m)^\s*minReplicaCount:\s*0\s*$", scaled_object):
             errors.append("ScaledObject: minReplicaCount must be 0 in values-aks.yaml")
 

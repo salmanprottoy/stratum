@@ -245,6 +245,14 @@ spec:
         errors = check_aks_render.check_aks_render(render, BASE_VALUES)
         self.assertTrue(any("minReplicaCount" in error for error in errors), errors)
 
+    def test_scaledobject_namespace_must_be_short_name(self):
+        render = BASE_RENDER.replace(
+            '        namespace: "stratum-sb"',
+            '        namespace: "stratum-sb.servicebus.windows.net"',
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("short name" in error for error in errors), errors)
+
     def test_servicebus_connection_string_is_rejected(self):
         render = BASE_RENDER.replace(
             '  LLM_API_KEY: ""',
