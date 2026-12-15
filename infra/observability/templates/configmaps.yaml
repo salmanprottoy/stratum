@@ -36,16 +36,31 @@ data:
     scrape_configs:
       - job_name: ingest-api
         metrics_path: /metrics
-        static_configs:
-          - targets: ["{{ include "stratum-observability.appFullname" . }}-api.{{ .Values.apps.namespace }}.svc.cluster.local:9090"]
+        dns_sd_configs:
+          - names: ["{{ include "stratum-observability.appFullname" . }}-api-metrics.{{ .Values.apps.namespace }}.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            target_label: service
       - job_name: outbox-relay
         metrics_path: /metrics
-        static_configs:
-          - targets: ["{{ include "stratum-observability.appFullname" . }}-relay.{{ .Values.apps.namespace }}.svc.cluster.local:9090"]
+        dns_sd_configs:
+          - names: ["{{ include "stratum-observability.appFullname" . }}-relay-metrics.{{ .Values.apps.namespace }}.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            target_label: service
       - job_name: ai-worker
         metrics_path: /metrics
-        static_configs:
-          - targets: ["{{ include "stratum-observability.appFullname" . }}-worker.{{ .Values.apps.namespace }}.svc.cluster.local:9090"]
+        dns_sd_configs:
+          - names: ["{{ include "stratum-observability.appFullname" . }}-worker-metrics.{{ .Values.apps.namespace }}.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            target_label: service
       - job_name: otel-collector
         metrics_path: /metrics
         static_configs:

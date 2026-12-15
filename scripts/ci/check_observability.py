@@ -51,21 +51,72 @@ DASHBOARD_PANELS = (
     "DLQ messages",
 )
 PROMETHEUS_TARGETS = (
-    "stratum-stratum-api.stratum.svc.cluster.local:9090",
-    "stratum-stratum-relay.stratum.svc.cluster.local:9090",
-    "stratum-stratum-worker.stratum.svc.cluster.local:9090",
     "otel-collector.observability.svc.cluster.local:8889",
 )
+PROMETHEUS_DNS_TARGETS = (
+    "stratum-stratum-api-metrics.stratum.svc.cluster.local",
+    "stratum-stratum-relay-metrics.stratum.svc.cluster.local",
+    "stratum-stratum-worker-metrics.stratum.svc.cluster.local",
+)
 APP_SERVICES = (
-    "stratum-stratum-api",
-    "stratum-stratum-relay",
-    "stratum-stratum-worker",
+    "stratum-stratum-api-metrics",
+    "stratum-stratum-relay-metrics",
+    "stratum-stratum-worker-metrics",
 )
 APP_NETWORK_POLICIES = (
     "stratum-stratum-api",
     "stratum-stratum-relay",
     "stratum-stratum-worker",
 )
+
+POLICY_REQUIRED = {
+    "otel-collector": (
+        "kubernetes.io/metadata.name: observability",
+        "kubernetes.io/metadata.name: stratum",
+        "app.kubernetes.io/name: stratum",
+        "app.kubernetes.io/component: prometheus",
+        "port: 4317",
+        "port: 4318",
+        "port: 8889",
+        "app.kubernetes.io/component: jaeger",
+        "egress:",
+    ),
+    "jaeger": (
+        "kubernetes.io/metadata.name: observability",
+        "app.kubernetes.io/component: grafana",
+        "port: 16686",
+        "app.kubernetes.io/component: otel-collector",
+        "port: 4317",
+        "egress:",
+    ),
+    "prometheus": (
+        "kubernetes.io/metadata.name: observability",
+        "app.kubernetes.io/component: grafana",
+        "port: 9090",
+        "kubernetes.io/metadata.name: stratum",
+        "app.kubernetes.io/name: stratum",
+        "app.kubernetes.io/component: otel-collector",
+        "port: 8889",
+        "app.kubernetes.io/component: alertmanager",
+        "port: 9093",
+        "egress:",
+    ),
+    "alertmanager": (
+        "kubernetes.io/metadata.name: observability",
+        "app.kubernetes.io/component: prometheus",
+        "port: 9093",
+        "egress:",
+    ),
+    "grafana": (
+        "ingress: []",
+        "kubernetes.io/metadata.name: observability",
+        "app.kubernetes.io/component: prometheus",
+        "port: 9090",
+        "app.kubernetes.io/component: jaeger",
+        "port: 16686",
+        "egress:",
+    ),
+}
 
 CHART_FILES = (
     "infra/observability/Chart.yaml",
@@ -78,6 +129,7 @@ CHART_FILES = (
     "infra/observability/templates/alertmanager.yaml",
     "infra/observability/templates/grafana.yaml",
     "infra/observability/templates/grafana-admin-secret.yaml",
+    "infra/observability/templates/networkpolicy.yaml",
     "infra/observability/alerts.yaml",
     "infra/observability/grafana-dashboard.json",
     "infra/observability/grafana-datasources.yaml",
@@ -152,6 +204,21 @@ def check_observability_render(
         if ("Deployment", name) not in index:
             errors.append(f"Deployment {name} is missing from the observability render")
 
+    for name in REQUIRED_DEPLOYMENTS:
+        policy = index.get(("NetworkPolicy", name))
+        if policy is None:
+            errors.append(
+                f"NetworkPolicy {name} is missing from the observability render"
+            )
+            continue
+        if re.search(r"(?m)^\s+-?\s*from:\s*\[\]\s*$", policy):
+            errors.append(
+                f"NetworkPolicy {name}: from must not allow every source"
+            )
+        for fragment in POLICY_REQUIRED.get(name, ()):
+            if fragment not in policy:
+                errors.append(f"NetworkPolicy {name}: missing {fragment}")
+
     for name, ports in REQUIRED_SERVICES.items():
         doc = index.get(("Service", name))
         if doc is None:
@@ -171,6 +238,10 @@ def check_observability_render(
 
     grafana = index.get(("Deployment", "grafana"), "")
     if grafana:
+        if "checksum/admin-password" in grafana:
+            errors.append(
+                "Deployment grafana: must not expose a password hash in pod annotations"
+            )
         if "name: GF_SECURITY_ADMIN_PASSWORD" not in grafana:
             errors.append(
                 "Deployment grafana: GF_SECURITY_ADMIN_PASSWORD environment variable is missing"
@@ -218,6 +289,23 @@ def check_observability_render(
                 errors.append(
                     f"ConfigMap prometheus-config: scrape target {target} is missing"
                 )
+        if "dns_sd_configs:" not in prometheus_config:
+            errors.append(
+                "ConfigMap prometheus-config: app metrics must use DNS service discovery"
+            )
+        for target in PROMETHEUS_DNS_TARGETS:
+            if target not in prometheus_config:
+                errors.append(
+                    f"ConfigMap prometheus-config: DNS scrape target {target} is missing"
+                )
+        if not re.search(r"(?m)^\s+type:\s*A\s*$", prometheus_config):
+            errors.append(
+                "ConfigMap prometheus-config: DNS service discovery must use A records"
+            )
+        if not re.search(r"(?m)^\s+port:\s*9090\s*$", prometheus_config):
+            errors.append(
+                "ConfigMap prometheus-config: app metrics DNS target port 9090 is missing"
+            )
         if "alertmanager.observability.svc.cluster.local:9093" not in prometheus_config:
             errors.append(
                 "ConfigMap prometheus-config: alertmanager target is missing"
@@ -280,6 +368,14 @@ def check_app_render(rendered: str, values_text: Optional[str] = None) -> List[s
         if doc is None:
             errors.append(f"Service {name} is missing from the app render")
             continue
+        if not re.search(r"(?m)^\s+clusterIP:\s*None\s*$", doc):
+            errors.append(
+                f"Service {name}: must be headless so Prometheus scrapes every pod"
+            )
+        if not re.search(r"(?m)^\s+publishNotReadyAddresses:\s*true\s*$", doc):
+            errors.append(
+                f"Service {name}: must publish not-ready Pod addresses"
+            )
         if not re.search(r"(?m)^\s+port:\s*9090\s*$", doc):
             errors.append(
                 f"Service {name}: metrics port 9090 is missing from the app render"

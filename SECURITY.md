@@ -50,10 +50,14 @@ endpoint, a reproduction, and the impact.
 - `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY` and `OPENAI_API_KEY` are GitHub
   environment secrets, not repository secrets. The workflow does not echo
   them.
-- The AKS observability stack uses ClusterIP Services with no Ingress. Grafana
-  disables anonymous access and sign-up. Its admin password is generated into
-  the `grafana-admin` Kubernetes Secret on first install unless an operator
-  sets `grafana.adminPassword`; no admin password is in git.
+- The AKS observability stack uses ClusterIP Services with no Ingress. Its
+  NetworkPolicies allow the app namespace to send OTLP only to the collector,
+  and allow Grafana, Prometheus and Alertmanager to reach only the Services
+  they need. Other namespaces cannot read traces or metrics. Grafana disables
+  anonymous access and sign-up. Its admin password is generated into the
+  `grafana-admin` Kubernetes Secret on first install unless an operator sets
+  `grafana.adminPassword`; no admin password or password hash is in git or Pod
+  annotations.
 
 ## Failure handling
 

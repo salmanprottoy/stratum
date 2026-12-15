@@ -48,14 +48,29 @@ data:
       - /etc/prometheus/alerts.yaml
     scrape_configs:
       - job_name: ingest-api
-        static_configs:
-          - targets: ["stratum-stratum-api.stratum.svc.cluster.local:9090"]
+        dns_sd_configs:
+          - names: ["stratum-stratum-api-metrics.stratum.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            target_label: service
       - job_name: outbox-relay
-        static_configs:
-          - targets: ["stratum-stratum-relay.stratum.svc.cluster.local:9090"]
+        dns_sd_configs:
+          - names: ["stratum-stratum-relay-metrics.stratum.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            target_label: service
       - job_name: ai-worker
-        static_configs:
-          - targets: ["stratum-stratum-worker.stratum.svc.cluster.local:9090"]
+        dns_sd_configs:
+          - names: ["stratum-stratum-worker-metrics.stratum.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            target_label: service
       - job_name: otel-collector
         static_configs:
           - targets: ["otel-collector.observability.svc.cluster.local:8889"]
@@ -233,27 +248,184 @@ spec:
   ports:
     - name: http
       port: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-collector
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: stratum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stratum
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: prometheus
+      ports:
+        - protocol: TCP
+          port: 8889
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: jaeger
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jaeger
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: grafana
+      ports:
+        - protocol: TCP
+          port: 16686
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prometheus
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: grafana
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: stratum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stratum
+      ports:
+        - protocol: TCP
+          port: 9090
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: otel-collector
+      ports:
+        - protocol: TCP
+          port: 8889
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: alertmanager
+      ports:
+        - protocol: TCP
+          port: 9093
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alertmanager
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: prometheus
+      ports:
+        - protocol: TCP
+          port: 9093
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grafana
+spec:
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: jaeger
+      ports:
+        - protocol: TCP
+          port: 16686
 """
 
 BASE_APP_RENDER = """\
 apiVersion: v1
 kind: Service
 metadata:
-  name: stratum-stratum-api
+  name: stratum-stratum-api-metrics
 spec:
-  ports:
-    - name: http
-      port: 8080
-      targetPort: http
-    - name: metrics
-      port: 9090
-      targetPort: metrics
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: stratum-stratum-relay
-spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
   ports:
     - name: metrics
       port: 9090
@@ -262,8 +434,22 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: stratum-stratum-worker
+  name: stratum-stratum-relay-metrics
 spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stratum-stratum-worker-metrics
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
   ports:
     - name: metrics
       port: 9090
@@ -385,14 +571,93 @@ metadata:
 
     def test_missing_prometheus_target_is_rejected(self):
         render = BASE_OBS_RENDER.replace(
-            "stratum-stratum-relay.stratum.svc.cluster.local:9090",
+            "stratum-stratum-relay-metrics.stratum.svc.cluster.local",
             "relay:9090",
         )
         errors = check_observability.check_observability_render(
             render, BASE_VALUES
         )
         self.assertTrue(
-            any("stratum-stratum-relay" in error for error in errors), errors
+            any("stratum-stratum-relay-metrics" in error for error in errors), errors
+        )
+
+    def test_missing_dns_discovery_is_rejected(self):
+        render = BASE_OBS_RENDER.replace("dns_sd_configs:", "static_configs:")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(any("DNS" in error for error in errors), errors)
+
+    def test_missing_network_policy_is_rejected(self):
+        render = BASE_OBS_RENDER.replace(
+            "kind: NetworkPolicy\nmetadata:\n  name: jaeger",
+            "kind: NetworkPolicy\nmetadata:\n  name: jaeger-old",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("NetworkPolicy jaeger" in error for error in errors), errors
+        )
+
+    def test_unrestricted_network_policy_is_rejected(self):
+        render = BASE_OBS_RENDER.replace(
+            "  ingress: []\n",
+            "  ingress:\n    - from: []\n",
+            1,
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("from must not allow every source" in error for error in errors),
+            errors,
+        )
+
+    def test_network_policy_missing_egress_is_rejected(self):
+        render = BASE_OBS_RENDER.replace("  egress:\n", "  egress-old:\n")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("missing egress:" in error for error in errors), errors
+        )
+
+    def test_network_policy_missing_flow_port_is_rejected(self):
+        render = BASE_OBS_RENDER.replace("port: 9093", "port: 9999")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("NetworkPolicy alertmanager" in error and "9093" in error for error in errors),
+            errors,
+        )
+
+    def test_grafana_password_hash_annotation_is_rejected(self):
+        render = BASE_OBS_RENDER.replace(
+            """\
+metadata:
+  name: grafana
+spec:
+  template:
+    spec:
+""",
+            """\
+metadata:
+  name: grafana
+spec:
+  template:
+    metadata:
+      annotations:
+        checksum/admin-password: abc
+    spec:
+""",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("password hash" in error for error in errors), errors
         )
 
     def test_missing_alertmanager_service_is_rejected(self):
@@ -504,7 +769,7 @@ class AppMetricsRenderTest(unittest.TestCase):
 apiVersion: v1
 kind: Service
 metadata:
-  name: stratum-stratum-worker
+  name: stratum-stratum-worker-metrics
 """,
             """\
 apiVersion: v1
@@ -517,6 +782,21 @@ metadata:
         self.assertTrue(
             any("stratum-stratum-worker" in error for error in errors), errors
         )
+
+    def test_non_headless_metrics_service_is_rejected(self):
+        render = BASE_APP_RENDER.replace(
+            "clusterIP: None", "clusterIP: 10.0.0.10", 1
+        )
+        errors = check_observability.check_app_render(render, BASE_VALUES)
+        self.assertTrue(any("headless" in error for error in errors), errors)
+
+    def test_not_ready_metrics_service_addresses_are_rejected(self):
+        render = BASE_APP_RENDER.replace(
+            "publishNotReadyAddresses: true",
+            "publishNotReadyAddresses: false",
+        )
+        errors = check_observability.check_app_render(render, BASE_VALUES)
+        self.assertTrue(any("not-ready" in error for error in errors), errors)
 
     def test_missing_observability_ingress_is_rejected(self):
         render = BASE_APP_RENDER.replace(

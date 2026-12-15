@@ -238,6 +238,32 @@ class DeployWorkflowTest(unittest.TestCase):
             any("Verify observability" in error for error in errors), errors
         )
 
+    def test_workflow_requires_release_aware_target_check(self):
+        text = self.mutate(
+            '--release "$RELEASE_NAME"',
+            "--release stratum",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("RELEASE_NAME" in error for error in errors), errors)
+
+    def test_workflow_requires_target_checker(self):
+        text = self.mutate(
+            "scripts/ci/check_prometheus_targets.py",
+            "scripts/ci/other_targets.py",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("check_prometheus_targets.py" in error for error in errors), errors
+        )
+
+    def test_workflow_checks_all_replica_counts(self):
+        text = self.mutate(
+            '--api-replicas "$API_REPLICAS"',
+            '--api-replicas "1"',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("API_REPLICAS" in error for error in errors), errors)
+
 
 class BootstrapTest(unittest.TestCase):
     def mutate(self, old: str, new: str) -> str:

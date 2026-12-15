@@ -269,8 +269,14 @@ jobs:
           curl -fsS http://127.0.0.1:19090/-/ready >/dev/null
           curl -fsS http://127.0.0.1:19090/api/v1/rules \
             | grep -q 'IngestAvailabilityBurnRate'
-          curl -fsS http://127.0.0.1:19090/api/v1/targets \
-            | grep -q 'stratum-stratum-api'
+          API_REPLICAS="$(kubectl -n "$NAMESPACE" get deployment "$RELEASE_NAME-stratum-api" -o jsonpath='{.spec.replicas}')"
+          RELAY_REPLICAS="$(kubectl -n "$NAMESPACE" get deployment "$RELEASE_NAME-stratum-relay" -o jsonpath='{.spec.replicas}')"
+          python3 scripts/ci/check_prometheus_targets.py \
+            --url http://127.0.0.1:19090/api/v1/targets \
+            --release "$RELEASE_NAME" \
+            --api-replicas "$API_REPLICAS" \
+            --relay-replicas "$RELAY_REPLICAS" \
+            --timeout 60
           curl -fsS http://127.0.0.1:19090/api/v1/alertmanagers \
             | grep -q 'alertmanager'
 
