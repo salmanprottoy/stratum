@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -414,12 +415,18 @@ exit 0
 """
                 )
                 gh_script.chmod(0o755)
+            else:
+                for name in ("bash", "cat", "mktemp", "rm"):
+                    executable = shutil.which(name)
+                    if executable is None:
+                        raise AssertionError(f"required test command not found: {name}")
+                    (bin_dir / name).symlink_to(executable)
             env = os.environ.copy()
             env.pop("FAKE_LOCK_LEVEL", None)
             env.pop("FAKE_LOCK_ERROR", None)
             env.pop("GITHUB_ENVIRONMENT", None)
             env.pop("DEPLOY_SCOPE", None)
-            path = f"{bin_dir}:{os.environ['PATH']}" if with_gh else f"{bin_dir}:/usr/bin:/bin"
+            path = f"{bin_dir}:{os.environ['PATH']}" if with_gh else str(bin_dir)
             env.update(
                 {
                     "PATH": path,
