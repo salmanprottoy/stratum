@@ -62,14 +62,14 @@ ENV = {
 }
 
 
-def overlay(**changes):
+def overlay(**changes: object) -> dict[str, object]:
     env = dict(ENV)
     env.update(changes)
     return render_aks_values.build_overlay(OUTPUTS, env)
 
 
 class RenderAksValuesTest(unittest.TestCase):
-    def test_overlay_maps_terraform_outputs(self):
+    def test_overlay_maps_terraform_outputs(self) -> None:
         values = overlay()
         self.assertEqual(
             "stratumdev.azurecr.io/stratum/ingest-api",
@@ -102,7 +102,7 @@ class RenderAksValuesTest(unittest.TestCase):
         self.assertTrue(values["seed"]["enabled"])
         self.assertEqual("demo", values["seed"]["tenantSlug"])
 
-    def test_password_is_url_encoded(self):
+    def test_password_is_url_encoded(self) -> None:
         values = overlay()
         self.assertEqual(
             "postgres://stratumadmin:p%40ss%3A%2F%3F%23@"
@@ -110,7 +110,7 @@ class RenderAksValuesTest(unittest.TestCase):
             values["database"]["url"],
         )
 
-    def test_password_whitespace_is_preserved(self):
+    def test_password_whitespace_is_preserved(self) -> None:
         values = overlay(POSTGRES_ADMIN_PASSWORD=" pass word ")
         self.assertEqual(
             "postgres://stratumadmin:%20pass%20word%20@"
@@ -118,18 +118,18 @@ class RenderAksValuesTest(unittest.TestCase):
             values["database"]["url"],
         )
 
-    def test_openai_key_is_not_trimmed(self):
+    def test_openai_key_is_not_trimmed(self) -> None:
         values = overlay(EMBEDDING_PROVIDER="openai", OPENAI_API_KEY=" sk-test ")
         self.assertEqual(" sk-test ", values["embedding"]["apiKey"])
 
-    def test_fake_providers_allow_empty_keys(self):
+    def test_fake_providers_allow_empty_keys(self) -> None:
         values = overlay()
         self.assertEqual("fake", values["embedding"]["provider"])
         self.assertEqual("fake", values["llm"]["provider"])
         self.assertEqual("", values["embedding"]["apiKey"])
         self.assertEqual("", values["llm"]["apiKey"])
 
-    def test_openai_provider_requires_key(self):
+    def test_openai_provider_requires_key(self) -> None:
         with self.assertRaises(ValueError):
             overlay(EMBEDDING_PROVIDER="openai")
         values = overlay(EMBEDDING_PROVIDER="openai", OPENAI_API_KEY="sk-test")
@@ -137,36 +137,36 @@ class RenderAksValuesTest(unittest.TestCase):
         self.assertEqual("sk-test", values["embedding"]["apiKey"])
         self.assertEqual("", values["llm"]["apiKey"])
 
-    def test_missing_output_fails(self):
+    def test_missing_output_fails(self) -> None:
         outputs = dict(OUTPUTS)
         outputs.pop("postgres_fqdn")
         with self.assertRaises(ValueError):
             render_aks_values.build_overlay(outputs, ENV)
 
-    def test_missing_seed_key_fails(self):
+    def test_missing_seed_key_fails(self) -> None:
         with self.assertRaises(ValueError):
             overlay(SEED_API_KEY="")
 
-    def test_weak_seed_key_fails(self):
+    def test_weak_seed_key_fails(self) -> None:
         with self.assertRaises(ValueError):
             overlay(SEED_API_KEY="dev-key-stratum")
 
-    def test_invalid_image_tag_fails(self):
+    def test_invalid_image_tag_fails(self) -> None:
         with self.assertRaises(ValueError):
             overlay(IMAGE_TAG="latest")
 
-    def test_invalid_provider_fails(self):
+    def test_invalid_provider_fails(self) -> None:
         with self.assertRaises(ValueError):
             overlay(EMBEDDING_PROVIDER="other")
 
-    def test_otel_endpoint_defaults_empty(self):
+    def test_otel_endpoint_defaults_empty(self) -> None:
         self.assertEqual("", overlay()["otel"]["endpoint"])
         self.assertEqual(
             "http://collector:4317",
             overlay(OTEL_ENDPOINT="http://collector:4317")["otel"]["endpoint"],
         )
 
-    def test_overlay_has_no_committed_placeholders(self):
+    def test_overlay_has_no_committed_placeholders(self) -> None:
         text = json.dumps(overlay())
         for placeholder in (
             "00000000-0000-0000-0000-000000000000",
@@ -177,7 +177,7 @@ class RenderAksValuesTest(unittest.TestCase):
         ):
             self.assertNotIn(placeholder, text)
 
-    def test_cli_writes_private_json_without_printing_secrets(self):
+    def test_cli_writes_private_json_without_printing_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "outputs.json"
             destination = Path(tmp) / "values.json"
@@ -202,7 +202,7 @@ class RenderAksValuesTest(unittest.TestCase):
             self.assertNotIn(ENV["POSTGRES_ADMIN_PASSWORD"], output)
             self.assertNotIn(ENV["SEED_API_KEY"], output)
 
-    def test_cli_error_does_not_print_secret(self):
+    def test_cli_error_does_not_print_secret(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "outputs.json"
             destination = Path(tmp) / "values.json"

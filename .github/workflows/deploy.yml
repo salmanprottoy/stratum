@@ -176,10 +176,17 @@ jobs:
       - name: Connect to AKS
         run: |
           set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          az aks install-cli \
+            --install-location "$HOME/.local/bin/kubectl" \
+            --kubelogin-install-location "$HOME/.local/bin/kubelogin" \
+            --kubelogin-version v0.2.22
+          export PATH="$HOME/.local/bin:$PATH"
           az aks get-credentials \
             --resource-group "$RESOURCE_GROUP" \
             --name "$CLUSTER_NAME" \
             --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
           for _ in $(seq 1 30); do
             if kubectl get nodes >/dev/null 2>&1; then
               exit 0

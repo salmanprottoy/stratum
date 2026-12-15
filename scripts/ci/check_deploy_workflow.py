@@ -169,6 +169,17 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(f"workflow: KEDA workload identity setting is missing {fragment}")
     if "az aks get-credentials" not in text:
         errors.append("workflow: az aks get-credentials is required")
+    if "az aks install-cli" not in text or "--kubelogin-version v0.2.22" not in text:
+        errors.append(
+            "workflow: kubelogin v0.2.22 must be installed with az aks install-cli"
+        )
+    if not re.search(
+        r"az aks get-credentials[\s\S]*?kubelogin convert-kubeconfig -l azurecli",
+        text,
+    ):
+        errors.append(
+            "workflow: kubelogin convert-kubeconfig -l azurecli must follow az aks get-credentials"
+        )
     if "kubectl get nodes" not in text:
         errors.append("workflow: kubectl access check is required")
 
@@ -231,6 +242,12 @@ def check_bootstrap_text(text: str) -> List[str]:
             )
     if "--allow-shared-key-access false" not in text:
         errors.append("bootstrap: state storage shared-key access must be disabled")
+    if "--allow-blob-public-access false" not in text:
+        errors.append("bootstrap: state storage must disallow blob public access")
+    if "az storage container set-permission" not in text:
+        errors.append(
+            "bootstrap: existing state container must be made private with az storage container set-permission"
+        )
     if "Storage Blob Data Contributor" not in text:
         errors.append("bootstrap: deploy principal needs Storage Blob Data Contributor")
     if "Contributor" not in text:

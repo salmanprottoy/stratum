@@ -114,7 +114,7 @@ def build_overlay(
 
     image_tag = _env(environ, "IMAGE_TAG", required=True)
     if not TAG_RE.fullmatch(image_tag) or image_tag == "latest":
-        raise ValueError("IMAGE_TAG must be a safe, immutable Docker tag")
+        raise ValueError("IMAGE_TAG must be a safe Docker tag")
 
     tenant_slug = _env(environ, "SEED_TENANT_SLUG", "demo")
     if not SLUG_RE.fullmatch(tenant_slug):
