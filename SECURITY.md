@@ -32,8 +32,9 @@ endpoint, a reproduction, and the impact.
   built-in role.
 - The GitHub deploy workflow uses OIDC, not a client secret. Entra trusts the
   federated subject `repo:<owner>/<repo>:environment:aks`; the workflow has
-  `contents: read` and `id-token: write` only. The `aks` environment should
-  require reviewers and allow only `main`.
+  `contents: read` and `id-token: write` only. Its actions are pinned to full
+  commit SHAs. The `aks` environment should require reviewers and allow only
+  `main`.
 - Terraform state uses the `azurerm` backend with Entra ID auth
   (`use_azuread_auth = true`). The bootstrap disables shared-key access on the
   state account. The state contains the PostgreSQL admin password, so access
@@ -42,6 +43,9 @@ endpoint, a reproduction, and the impact.
   `Azure Kubernetes Service RBAC Cluster Admin` on the cluster. The bootstrap
   gives it `Contributor` and `User Access Administrator` on the deploy scope
   and `Storage Blob Data Contributor` on the state container.
+- The bootstrap reuses an explicit `AZURE_CLIENT_ID` from the environment or
+  repository variable, or creates a new Entra app. It does not select an app by
+  display name.
 - `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY` and `OPENAI_API_KEY` are GitHub
   environment secrets, not repository secrets. The workflow does not echo
   them.

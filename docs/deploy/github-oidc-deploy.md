@@ -74,6 +74,7 @@ globally unique. The script also accepts:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `AZURE_CLIENT_ID` | repository variable | Reuse an existing Entra app; otherwise create a new one |
 | `GITHUB_ENVIRONMENT` | `aks` | Must match the workflow environment |
 | `AZURE_LOCATION` | `westeurope` | State resource location |
 | `STATE_RESOURCE_GROUP` | `stratum-tfstate` | State resource group |
@@ -87,7 +88,9 @@ The script:
 - Creates the state resource group, storage account and container.
 - Disables shared-key access on the state account. Terraform uses Entra ID
   auth.
-- Creates or reuses the Entra app and service principal.
+- Reuses `AZURE_CLIENT_ID` from the environment or the repository variable when
+  present. If neither is set, it creates a new Entra app and service principal
+  and prints the client ID. It never selects an app by display name.
 - Creates a federated credential with subject
   `repo:<owner>/<repo>:environment:aks`.
 - Grants the deploy principal `Contributor` and
@@ -208,6 +211,10 @@ kubectl -n stratum port-forward svc/stratum-stratum-api 8080:8080
   non-cancelling concurrency group. A dispatch from another branch is skipped
   by the job guard; the environment branch policy is the second control.
 - **Minimal workflow permissions.** `contents: read` and `id-token: write`.
+  Workflow actions are pinned to full commit SHAs.
+- **Explicit deploy identity.** The bootstrap never adopts an Entra app by display
+  name. It uses an explicit client ID from the environment or repository
+  variable, or creates a new app and prints the client ID.
 - **Remote state.** The `azurerm` backend uses Entra ID auth
   (`use_azuread_auth = true`). The state account has shared-key access
   disabled. The state contains the PostgreSQL admin password, so access is
