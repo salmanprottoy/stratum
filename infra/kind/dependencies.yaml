@@ -180,10 +180,10 @@ spec:
         - name: topics
           image: redpandadata/redpanda:v24.3.18
           command: ["/bin/sh", "-c"]
+          # KEDA caps the lag metric at partitions x lagThreshold, so the
+          # document topic needs enough partitions for maxReplicaCount.
           args:
             - >-
-              # KEDA caps the lag metric at partitions x lagThreshold, so the
-              # document topic needs enough partitions for maxReplicaCount.
               rpk topic create documents.uploaded.v1
               documents.uploaded.v1.retry documents.uploaded.v1.dlq
               --partitions 5 --replicas 1
