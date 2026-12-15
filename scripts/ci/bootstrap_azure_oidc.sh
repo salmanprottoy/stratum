@@ -19,6 +19,8 @@ Required environment:
   STATE_STORAGE_ACCOUNT    Globally unique lowercase state account (3-24 chars)
 
 Optional environment:
+  AZURE_CLIENT_ID          Existing Entra app client ID to reuse; otherwise the
+                           repository variable or a new app is used
   GITHUB_ENVIRONMENT       GitHub environment name (default: aks)
   AZURE_LOCATION           Azure region (default: westeurope)
   STATE_RESOURCE_GROUP     State resource group (default: stratum-tfstate)
@@ -158,12 +160,20 @@ disable_shared_key
 
 STATE_CONTAINER_ID="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${STATE_RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/${STATE_STORAGE_ACCOUNT}/blobServices/default/containers/${STATE_CONTAINER}"
 
-echo "Creating the Entra app and service principal..."
-APP_ID="$(az ad app list --display-name "$APP_NAME" --query "[0].appId" -o tsv)"
-if [ -z "$APP_ID" ]; then
-  APP_ID="$(az ad app create --display-name "$APP_NAME" --query appId -o tsv)"
+echo "Resolving the Entra app and service principal..."
+APP_ID="${AZURE_CLIENT_ID:-}"
+if [ -z "$APP_ID" ] && command -v gh >/dev/null 2>&1; then
+  APP_ID="$(gh variable get AZURE_CLIENT_ID --repo "$GITHUB_REPOSITORY" 2>/dev/null || true)"
 fi
-APP_OBJECT_ID="$(az ad app show --id "$APP_ID" --query id -o tsv)"
+if [ -n "$APP_ID" ]; then
+  echo "Using existing Entra app ${APP_ID}..."
+  APP_OBJECT_ID="$(az ad app show --id "$APP_ID" --query id -o tsv)"
+else
+  echo "No existing AZURE_CLIENT_ID; creating a new Entra app..."
+  echo "Pass AZURE_CLIENT_ID on reruns to reuse the same app."
+  APP_ID="$(az ad app create --display-name "$APP_NAME" --query appId -o tsv)"
+  APP_OBJECT_ID="$(az ad app show --id "$APP_ID" --query id -o tsv)"
+fi
 if ! az ad sp show --id "$APP_ID" --output none 2>/dev/null; then
   az ad sp create --id "$APP_ID" --output none
 fi

@@ -51,10 +51,13 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("ARM_USE_OIDC" in error for error in errors), errors)
 
-    def test_workflow_requires_azure_login_v3(self):
-        text = self.mutate("uses: azure/login@v3", "uses: azure/login@v2")
+    def test_workflow_requires_pinned_azure_login(self):
+        text = self.mutate(
+            "uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3",
+            "uses: azure/login@v2",
+        )
         errors = check_deploy_workflow.check_workflow_text(text)
-        self.assertTrue(any("azure/login@v3" in error for error in errors), errors)
+        self.assertTrue(any("azure/login" in error for error in errors), errors)
 
     def test_workflow_rejects_static_credentials(self):
         text = read(WORKFLOW) + "\n      creds: ${{ secrets.AZURE_CREDENTIALS }}\n"
@@ -91,6 +94,22 @@ class DeployWorkflowTest(unittest.TestCase):
         text = self.mutate('"$RUNNER_TEMP/stratum.tfplan"', "-auto-approve")
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("stratum.tfplan" in error for error in errors), errors)
+
+    def test_workflow_requires_apply_of_saved_plan(self):
+        text = self.mutate(
+            'terraform apply -input=false -lock-timeout=5m "$RUNNER_TEMP/stratum.tfplan"',
+            "terraform apply -auto-approve",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("terraform apply" in error for error in errors), errors)
+
+    def test_workflow_rejects_auto_approve_apply(self):
+        text = self.mutate(
+            "terraform apply -input=false",
+            "terraform apply -auto-approve -input=false",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("-auto-approve" in error for error in errors), errors)
 
     def test_workflow_requires_linux_amd64_images(self):
         text = self.mutate("--platform linux/amd64", "--platform linux/arm64")
@@ -146,6 +165,11 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("floating" in error for error in errors), errors)
 
+    def test_workflow_requires_sha_pinned_actions(self):
+        text = read(WORKFLOW) + "\n      - uses: actions/checkout@v4\n"
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("commit SHA" in error for error in errors), errors)
+
 
 class BootstrapTest(unittest.TestCase):
     def mutate(self, old, new):
@@ -193,6 +217,14 @@ class BootstrapTest(unittest.TestCase):
         )
         errors = check_deploy_workflow.check_bootstrap_text(text)
         self.assertTrue(any("gh variable set" in error for error in errors), errors)
+
+    def test_bootstrap_does_not_select_app_by_display_name(self):
+        text = read(BOOTSTRAP) + (
+            '\nAPP_ID="$(az ad app list --display-name "$APP_NAME" '
+            '--query "[0].appId" -o tsv)"\n'
+        )
+        errors = check_deploy_workflow.check_bootstrap_text(text)
+        self.assertTrue(any("display name" in error for error in errors), errors)
 
 
 class TerraformDeployTest(unittest.TestCase):

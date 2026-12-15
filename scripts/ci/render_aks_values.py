@@ -59,6 +59,22 @@ def _env(
     return value.strip()
 
 
+def _secret(
+    environ: Mapping[str, str],
+    name: str,
+    required: bool = False,
+) -> str:
+    """Read a secret without trimming it; Terraform receives the same value."""
+    value = environ.get(name)
+    if value is None or value == "":
+        if required:
+            raise ValueError(f"{name} is required")
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
 def _provider(
     environ: Mapping[str, str],
     name: str,
@@ -71,7 +87,7 @@ def _provider(
         raise ValueError(
             f"{name.upper()}_PROVIDER must be one of {', '.join(PROVIDERS)}"
         )
-    if provider == "openai" and not openai_key:
+    if provider == "openai" and not openai_key.strip():
         raise ValueError(
             f"OPENAI_API_KEY is required when {name.upper()}_PROVIDER is openai"
         )
@@ -89,22 +105,22 @@ def build_overlay(
     """Build the Helm values overlay. Raises ValueError on bad input."""
     values = {key: _output_value(outputs, key) for key in REQUIRED_OUTPUTS}
 
-    password = _env(environ, "POSTGRES_ADMIN_PASSWORD", required=True)
-    seed_key = _env(environ, "SEED_API_KEY", required=True)
-    if not SEED_KEY_RE.match(seed_key):
+    password = _secret(environ, "POSTGRES_ADMIN_PASSWORD", required=True)
+    seed_key = _secret(environ, "SEED_API_KEY", required=True)
+    if not SEED_KEY_RE.fullmatch(seed_key):
         raise ValueError(
             "SEED_API_KEY must start with sk_stratum_ and have at least 32 characters after the prefix"
         )
 
     image_tag = _env(environ, "IMAGE_TAG", required=True)
-    if not TAG_RE.match(image_tag) or image_tag == "latest":
+    if not TAG_RE.fullmatch(image_tag) or image_tag == "latest":
         raise ValueError("IMAGE_TAG must be a safe, immutable Docker tag")
 
     tenant_slug = _env(environ, "SEED_TENANT_SLUG", "demo")
-    if not SLUG_RE.match(tenant_slug):
+    if not SLUG_RE.fullmatch(tenant_slug):
         raise ValueError("SEED_TENANT_SLUG must be a lowercase slug")
 
-    openai_key = _env(environ, "OPENAI_API_KEY", "")
+    openai_key = _secret(environ, "OPENAI_API_KEY")
     embedding = _provider(
         environ,
         "embedding",

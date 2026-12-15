@@ -79,8 +79,14 @@ def check_workflow_text(text: str) -> List[str]:
         ):
             errors.append(f"workflow: {key} must come from vars.{variable}")
 
-    if "uses: azure/login@v3" not in text:
-        errors.append("workflow: azure/login@v3 is required")
+    for action in (
+        "actions/checkout@",
+        "hashicorp/setup-terraform@",
+        "azure/login@",
+        "azure/setup-helm@",
+    ):
+        if f"uses: {action}" not in text:
+            errors.append(f"workflow: uses: {action}<sha> is required")
     for input_name in ("client-id", "tenant-id", "subscription-id"):
         if not re.search(
             rf"(?m)^          {input_name}:\s*\$\{{\{{\s*vars\.AZURE_",
@@ -122,8 +128,14 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: terraform plan must save $RUNNER_TEMP/stratum.tfplan"
         )
-    if "terraform apply" not in text or '"$RUNNER_TEMP/stratum.tfplan"' not in text:
-        errors.append("workflow: terraform apply must apply the saved plan")
+    if "terraform apply" not in text:
+        errors.append("workflow: terraform apply is required")
+    elif not re.search(r'terraform apply[^\n]*"\$RUNNER_TEMP/stratum\.tfplan"', text):
+        errors.append(
+            "workflow: terraform apply must apply $RUNNER_TEMP/stratum.tfplan"
+        )
+    if re.search(r"terraform apply[^\n]*-auto-approve", text):
+        errors.append("workflow: terraform apply must not use -auto-approve")
     if "terraform output -json" not in text:
         errors.append("workflow: terraform output -json is required")
 
@@ -187,9 +199,9 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(f"workflow: action {reference} has no version")
             continue
         ref = reference.rsplit("@", 1)[1]
-        if ref in ("main", "master", "latest"):
+        if not re.fullmatch(r"[0-9a-f]{40}", ref):
             errors.append(
-                f"workflow: action {reference} uses a floating ref; pin a version tag"
+                f"workflow: action {reference} must be pinned to a full commit SHA, not a floating ref"
             )
 
     return errors
@@ -231,6 +243,12 @@ def check_bootstrap_text(text: str) -> List[str]:
         errors.append("bootstrap: environment secret instructions are required")
     if "STATE_KEY" not in text:
         errors.append("bootstrap: state key must be configured")
+    if "az ad app list --display-name" in text:
+        errors.append(
+            "bootstrap: do not select an Entra app by display name; use an explicit client ID or create one"
+        )
+    if "AZURE_CLIENT_ID" not in text:
+        errors.append("bootstrap: explicit AZURE_CLIENT_ID reuse path is required")
     return errors
 
 
