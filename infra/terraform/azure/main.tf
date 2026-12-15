@@ -16,6 +16,62 @@ resource "azurerm_resource_group" "main" {
 }
 
 # ---------------------------------------------------------------------------
+# Cost and delete guardrails (ticket 34)
+# ---------------------------------------------------------------------------
+
+resource "azurerm_consumption_budget_subscription" "main" {
+  name            = "budget-${local.base}-monthly"
+  subscription_id = "/subscriptions/${var.subscription_id}"
+  amount          = var.monthly_budget_amount
+  time_grain      = "Monthly"
+
+  time_period {
+    # Azure requires the first day of a month for a monthly budget. Ignore later
+    # drift so a new month does not replace the budget on every plan.
+    start_date = formatdate("YYYY-MM-01'T'00:00:00Z", timestamp())
+  }
+
+  notification {
+    enabled        = true
+    threshold      = 80
+    operator       = "GreaterThan"
+    threshold_type = "Actual"
+    contact_emails = [var.budget_alert_email]
+  }
+
+  notification {
+    enabled        = true
+    threshold      = 100
+    operator       = "GreaterThan"
+    threshold_type = "Forecasted"
+    contact_emails = [var.budget_alert_email]
+  }
+
+  notification {
+    enabled        = true
+    threshold      = 100
+    operator       = "GreaterThan"
+    threshold_type = "Actual"
+    contact_emails = [var.budget_alert_email]
+  }
+
+  lifecycle {
+    ignore_changes = [time_period]
+  }
+}
+
+resource "azurerm_management_lock" "resource_group" {
+  name       = "lock-${local.base}-rg"
+  scope      = azurerm_resource_group.main.id
+  lock_level = "CanNotDelete"
+  notes      = "Stratum deployment guardrail (ticket 34): remove only through a reviewed teardown."
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# ---------------------------------------------------------------------------
 # AKS with OIDC issuer and workload identity (ADR-003)
 # ---------------------------------------------------------------------------
 
@@ -95,6 +151,10 @@ resource "azurerm_servicebus_namespace" "main" {
   resource_group_name = azurerm_resource_group.main.name
   sku                 = "Standard"
   tags                = local.tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_servicebus_queue" "documents" {
@@ -108,6 +168,10 @@ resource "azurerm_servicebus_queue" "documents" {
   lock_duration = "PT5M"
   # Messages, including dead letters, expire after 30 days.
   default_message_ttl = "P30D"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -124,12 +188,20 @@ resource "azurerm_storage_account" "main" {
   allow_nested_items_to_be_public = false
   public_network_access_enabled   = true
   tags                            = local.tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_storage_container" "documents" {
   name                  = "documents"
   storage_account_id    = azurerm_storage_account.main.id
   container_access_type = "private"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -151,6 +223,10 @@ resource "azurerm_postgresql_flexible_server" "main" {
 
   public_network_access_enabled = true
   tags                          = local.tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_postgresql_flexible_server_database" "stratum" {
@@ -158,6 +234,10 @@ resource "azurerm_postgresql_flexible_server_database" "stratum" {
   server_id = azurerm_postgresql_flexible_server.main.id
   charset   = "UTF8"
   collation = "en_US.utf8"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_postgresql_flexible_server_configuration" "pgvector" {
