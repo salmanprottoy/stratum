@@ -9,7 +9,7 @@ images:
     pullPolicy: IfNotPresent
 
 database:
-  # Provided by the deployment pipeline from Key Vault. Never commit it.
+  # Fill from the secret store. Never commit it.
   url: ""
 
 broker:
@@ -28,11 +28,15 @@ embedding:
   provider: openai
   baseUrl: "https://api.openai.com/v1"
   model: "text-embedding-3-small"
+  # Fill when the provider is openai. Never commit it.
+  apiKey: ""
 
 llm:
   provider: openai
   baseUrl: "https://api.openai.com/v1"
   model: "gpt-4o-mini"
+  # Fill when the provider is openai. Never commit it.
+  apiKey: ""
 
 otel:
   endpoint: "http://otel-collector.observability.svc.cluster.local:4317"
@@ -48,6 +52,12 @@ keda:
   minReplicas: 0
   maxReplicas: 10
   queueLength: "5"
+
+seed:
+  enabled: true
+  tenantSlug: demo
+  # Fill with a random sk_stratum_ key. Never commit it.
+  apiKey: ""
 
 api:
   replicas: 2
