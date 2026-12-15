@@ -30,6 +30,26 @@ endpoint, a reproduction, and the impact.
   uses `TriggerAuthentication` with `provider: azure-workload`.
 - Terraform creates one user-assigned identity per service with the narrowest
   built-in role.
+- The GitHub deploy workflow uses OIDC, not a client secret. Entra trusts the
+  federated subject `repo:<owner>/<repo>:environment:aks`; the workflow has
+  `contents: read` and `id-token: write` only. Its actions are pinned to full
+  commit SHAs. The `aks` environment should require reviewers and allow only
+  `main`.
+- Terraform state uses the `azurerm` backend with Entra ID auth
+  (`use_azuread_auth = true`). The bootstrap disables shared-key access and
+  blob public access on the state account, and sets any existing state
+  container to private. The state contains the PostgreSQL admin password, so
+  access is limited to the deploy principal and operators.
+- The deploy principal gets `AcrPush` on the registry and
+  `Azure Kubernetes Service RBAC Cluster Admin` on the cluster. The bootstrap
+  gives it `Contributor` and `User Access Administrator` on the deploy scope
+  and `Storage Blob Data Contributor` on the state container.
+- The bootstrap reuses an explicit `AZURE_CLIENT_ID` from the environment or
+  repository variable, or creates a new Entra app. It does not select an app by
+  display name.
+- `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY` and `OPENAI_API_KEY` are GitHub
+  environment secrets, not repository secrets. The workflow does not echo
+  them.
 
 ## Failure handling
 
@@ -47,3 +67,7 @@ endpoint, a reproduction, and the impact.
 - No request-body virus scanning.
 - The local Grafana is anonymous with the default password.
 - The v0.1.0 threat model does not include a malicious broker.
+- The GitHub OIDC deploy workflow and bootstrap have not run against Azure.
+  The deploy principal has broad subscription roles; split plan and apply
+  identities and review the role scope for production.
+- There is no image scan before the ACR push.
