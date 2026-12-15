@@ -6,7 +6,16 @@
 
 **Status:** done-unverified
 
-**Verification:** The chart, ScaledObject, kind manifests and bootstrap script are on `main`. kind is not installed, so scale-out and scale-in were not observed.
+**Verification:** Ran on 2026-12-15 with kind 0.33.0, KEDA 2.21.1 and Docker Desktop
+on macOS arm64, from `main` at `12926e3` plus the fixes in this branch. The
+bootstrap completes now: the migrate hook reads `DATABASE_URL` from values,
+containers set the numeric image user, the ScaledObject and the broker advertise
+the namespaced FQDN, and the kind topics have five partitions. The 50-VU k6
+spike ran 46,301 iterations with 0.00% failed requests. `kubectl` showed the
+worker scale from 1 to 5 ready pods at 23:54 UTC while the lag was above the
+threshold, and the queue drained from 42,053 to 20,746 messages with five
+workers. Scale-in back to one pod was not observed: the run was stopped and the
+cluster was deleted to free 5 GiB of disk space on this laptop.
 
-- [ ] `kubectl get pods -w` shows scale-out and scale-in during the load test. — not run: kind is not installed.
+- [ ] `kubectl get pods -w` shows scale-out and scale-in during the load test. — scale-out seen (1 to 5); scale-in not observed.
 - [x] `make check` is green.
