@@ -3,7 +3,7 @@ COMPOSE := docker compose -f infra/docker-compose.yml
 TEST_DB := postgres://stratum:stratum@localhost:5432/stratum_test?sslmode=disable
 TEST_DB_POOLED := postgres://stratum:stratum@localhost:6433/stratum_test?sslmode=disable
 TEST_DB_DOCKER := postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
-.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean dlq-list dlq-replay test-retrieval retrieval-eval
+.PHONY: help up down logs ps migrate seed test test-go test-py test-integration test-e2e smoke fmt vet check load clean dlq-list dlq-replay test-retrieval test-guardrails retrieval-eval
 
 help:
 	@echo "Stratum targets:"
@@ -17,8 +17,9 @@ help:
 	@echo "  make dlq-list         list one DLQ page (LIMIT=N, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make dlq-replay ALL=1  replay the whole DLQ (DOCUMENT=<id>, DRY=1, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make smoke            upload -> INDEXED -> search -> trace on a running stack"
-	@echo "  make check            vet, unit tests, contract tests"
+	@echo "  make check            vet, unit tests, contract tests, guardrail tests"
 	@echo "  make test-retrieval   run the retrieval harness and gold-set tests"
+	@echo "  make test-guardrails  run the CI guardrail script tests"
 	@echo "  make load             run the k6 spike (requires k6 and make up)"
 	@echo "  make retrieval-eval   run the retrieval harness (needs API_URL and RETRIEVAL_PROVIDER_LABEL)"
 
@@ -87,7 +88,10 @@ vet:
 test-retrieval:
 	python3 -m unittest discover -s loadtests/retrieval -p 'test_*.py'
 
-check: vet test test-retrieval
+test-guardrails:
+	python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+
+check: vet test test-retrieval test-guardrails
 
 smoke:
 	bash scripts/smoke.sh
