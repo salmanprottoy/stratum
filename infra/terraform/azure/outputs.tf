@@ -57,3 +57,11 @@ output "keda_identity_client_id" {
 output "oidc_issuer_url" {
   value = azurerm_kubernetes_cluster.main.oidc_issuer_url
 }
+
+output "budget_name" {
+  value = azurerm_consumption_budget_subscription.main.name
+}
+
+output "resource_group_lock" {
+  value = azurerm_management_lock.resource_group.name
+}

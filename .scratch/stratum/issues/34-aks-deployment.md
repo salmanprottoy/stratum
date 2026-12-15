@@ -19,6 +19,20 @@ Terraform state was available. The runbook matches the chart fixes in
 `8999f1d` and KEDA chart 2.21.1. An operator with Azure access must run the
 workflow or the manual runbook on an approved test subscription.
 
+**Safety guardrails:** Implemented in code and guardrail tests, not
+live-verified. Terraform creates a monthly subscription budget alert (80%
+actual, 100% forecasted, 100% actual) to a required `BUDGET_ALERT_EMAIL`, a
+`CanNotDelete` lock on the application resource group, and `prevent_destroy`
+lifecycles for the lock and the PostgreSQL, Storage and Service Bus data
+services. The bootstrap adds a `CanNotDelete` lock to the state resource
+group and enables blob versioning and 30-day blob delete retention on the
+state account. The deploy workflow checks the Helm rollback history and
+previous manifest, runs a post-deploy smoke test through port-forwards, and
+rolls the application back to the verified revision (or uninstalls a first
+install) if smoke fails. See
+[`docs/deploy/github-oidc-deploy.md`](../../../docs/deploy/github-oidc-deploy.md)
+and [`docs/deploy/aks-servicebus-runbook.md`](../../../docs/deploy/aks-servicebus-runbook.md).
+
 - [ ] The release owner approves the workflow, subscription, values and cost.
 - [ ] Bootstrap remote state and the OIDC identity, create the `aks`
       environment, and run the deploy workflow from `main`.
@@ -30,5 +44,8 @@ workflow or the manual runbook on an approved test subscription.
 - [ ] Verify the observability stack: observability Pods Ready, Prometheus
       targets up, the four SLO rules loaded, Alertmanager receiving alerts,
       Grafana `Stratum pipeline` dashboard, and one Jaeger trace.
+- [ ] Confirm the budget alert, application and state resource locks, state
+      blob versioning/soft delete, `prevent_destroy` protections, post-deploy
+      smoke result and rollback path summary in the live run.
 - [ ] Update ticket 27 with the Terraform plan and apply result.
 - [ ] Update ticket 28 with the live Service Bus result.
