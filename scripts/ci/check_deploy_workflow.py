@@ -20,6 +20,7 @@ BOOTSTRAP = Path("scripts/ci/bootstrap_azure_oidc.sh")
 VERSIONS = Path("infra/terraform/azure/versions.tf")
 MAIN = Path("infra/terraform/azure/main.tf")
 OUTPUTS = Path("infra/terraform/azure/outputs.tf")
+TARGET_CHECKER = Path("scripts/ci/check_prometheus_targets.py")
 
 SECRET_NAMES = ("POSTGRES_ADMIN_PASSWORD", "SEED_API_KEY", "OPENAI_API_KEY")
 
@@ -203,6 +204,93 @@ def check_workflow_text(text: str) -> List[str]:
     if "--atomic" not in text:
         errors.append("workflow: Helm release must use --atomic")
 
+    observability_step = re.search(
+        r"(?ms)^      - name: Deploy observability stack\s*$\n(.*?)(?=^      - name: |\Z)",
+        text,
+    )
+    if observability_step is None:
+        errors.append("workflow: Deploy observability stack step is required")
+    else:
+        step = observability_step.group(0)
+        if not re.search(
+            r"helm upgrade --install[^\n]*stratum-observability[^\n]*infra/observability",
+            step,
+        ):
+            errors.append(
+                "workflow: helm upgrade --install for infra/observability is required"
+            )
+        if "--namespace observability" not in step:
+            errors.append(
+                "workflow: observability chart must use namespace observability"
+            )
+        if "--create-namespace" not in step:
+            errors.append(
+                "workflow: observability chart must use --create-namespace"
+            )
+        if "--atomic" not in step:
+            errors.append("workflow: observability Helm release must use --atomic")
+        if '--set apps.namespace="$NAMESPACE"' not in step:
+            errors.append(
+                "workflow: observability chart must set apps.namespace"
+            )
+        if '--set apps.releaseName="$RELEASE_NAME"' not in step:
+            errors.append(
+                "workflow: observability chart must set apps.releaseName"
+            )
+        if "rollout status deployment/otel-collector" not in step:
+            errors.append(
+                "workflow: observability step must check the otel-collector rollout"
+            )
+
+    app_install = re.search(
+        r'helm upgrade --install[^\n]*\$RELEASE_NAME[^\n]*infra/helm/stratum',
+        text,
+    )
+    if observability_step and app_install:
+        if observability_step.start() > app_install.start():
+            errors.append(
+                "workflow: observability stack must deploy before the app chart"
+            )
+
+    verify_step = re.search(
+        r"(?ms)^      - name: Verify observability\s*$\n(.*?)(?=^      - name: |\Z)",
+        text,
+    )
+    if verify_step is None:
+        errors.append("workflow: Verify observability step is required")
+    else:
+        step = verify_step.group(0)
+        for fragment in (
+            "kubectl -n observability get service otel-collector",
+            "kubectl -n observability get service alertmanager",
+            "/bin/promtool check config",
+            "/bin/promtool check rules",
+            "api/v1/rules",
+            "api/v1/targets",
+            "api/v1/alertmanagers",
+            "scripts/ci/check_prometheus_targets.py",
+            "--url http://127.0.0.1:19090/api/v1/targets",
+            '--release "$RELEASE_NAME"',
+            'get deployment "$RELEASE_NAME-stratum-api"',
+            'get deployment "$RELEASE_NAME-stratum-relay"',
+            '--api-replicas "$API_REPLICAS"',
+            '--relay-replicas "$RELAY_REPLICAS"',
+            "--timeout 60",
+            "--request-timeout 5",
+        ):
+            if fragment not in step:
+                errors.append(
+                    f"workflow: Verify observability is missing {fragment}"
+                )
+        if "stratum-stratum-api" in step:
+            errors.append(
+                "workflow: Verify observability must derive target names from RELEASE_NAME"
+            )
+        if app_install and verify_step.start() < app_install.start():
+            errors.append(
+                "workflow: Verify observability must run after the app chart deploy"
+            )
+
     if re.search(
         r"(?m)^\s*(?:-\s*)?run:\s*echo\b.*(?:"
         + "|".join(SECRET_NAMES)
@@ -326,6 +414,8 @@ def check_repo(repo: Path = REPO) -> List[str]:
         (OUTPUTS, check_terraform_outputs_text),
     ]
     errors: List[str] = []
+    if not (repo / TARGET_CHECKER).is_file():
+        errors.append(f"missing {TARGET_CHECKER}")
     for relative, checker in checks:
         path = repo / relative
         if not path.exists():

@@ -146,7 +146,7 @@ def build_overlay(
         f"{values['postgres_fqdn']}:5432/stratum?sslmode=require"
     )
 
-    return {
+    overlay: Dict[str, object] = {
         "images": {
             "api": {
                 "repository": f"{acr}/stratum/ingest-api",
@@ -173,7 +173,6 @@ def build_overlay(
         },
         "embedding": embedding,
         "llm": llm,
-        "otel": {"endpoint": _env(environ, "OTEL_ENDPOINT", "")},
         "workloadIdentity": {
             "enabled": True,
             "apiClientId": values["api_identity_client_id"],
@@ -186,6 +185,12 @@ def build_overlay(
             "apiKey": seed_key,
         },
     }
+    # Keep the in-cluster collector URL from values-aks.yaml unless an operator
+    # sets OTEL_ENDPOINT explicitly.
+    otel_endpoint = _env(environ, "OTEL_ENDPOINT", "")
+    if otel_endpoint:
+        overlay["otel"] = {"endpoint": otel_endpoint}
+    return overlay
 
 
 def main(

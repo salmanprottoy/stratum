@@ -123,12 +123,30 @@ jobs:
             -f infra/helm/stratum/values-aks.yaml \
             --set database.url=postgres://user:pass@postgres:5432/stratum \
             > /tmp/stratum-aks.yaml
+      - name: Lint observability chart
+        run: helm lint infra/observability --namespace observability
+      - name: Render observability chart
+        run: |
+          helm template stratum-observability infra/observability \
+            --namespace observability \
+            > /tmp/stratum-observability.yaml
+      - name: Validate Prometheus rules
+        run: |
+          docker run --rm \
+            -v "$PWD/infra/observability:/work:ro" \
+            --entrypoint /bin/promtool \
+            prom/prometheus:v3.1.0 check rules /work/alerts.yaml
       - name: Guardrail unit tests
         run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
       - name: Check deploy workflow
         run: python3 scripts/ci/check_deploy_workflow.py
       - name: Check AKS render
         run: python3 scripts/ci/check_aks_render.py /tmp/stratum-aks.yaml
+      - name: Check observability
+        run: |
+          python3 scripts/ci/check_observability.py \
+            --observability-render /tmp/stratum-observability.yaml \
+            --app-render /tmp/stratum-aks.yaml
 
   terraform:
     runs-on: ubuntu-latest
