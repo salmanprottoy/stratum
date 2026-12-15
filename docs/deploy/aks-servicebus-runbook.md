@@ -46,7 +46,7 @@ These gaps block a first run:
 - The chart has no Ingress. The smoke test uses a port-forward.
 - Terraform does not install the observability stack. The AKS values point at
   a collector that does not exist yet.
-- The Service Bus adapter has unit tests only. This run is its first live test.
+- The Service Bus adapter has unit tests and local emulator contract tests only. This run is its first live Azure test.
 - `stratum-dlq` supports Kafka only. Read and replay Service Bus dead letters
   in the Azure portal or Service Bus Explorer.
 - The Terraform provider lock file is ignored by git, so `terraform init` can

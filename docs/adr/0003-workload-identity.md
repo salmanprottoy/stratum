@@ -21,5 +21,9 @@ Local runs use `STORAGE_AUTH=emulator` semantics through
 - No long-lived cloud credential is mounted into a pod.
 - Each identity gets the narrowest role on the narrowest scope.
 - Local and cloud need two storage code paths, selected by configuration.
+- The local Service Bus emulator accepts only a static connection string. The
+  emulator contract tests read it from `TEST_SERVICEBUS_CONNECTION_STRING`;
+  local app config and the Helm chart never read a Service Bus connection
+  string.
 - The Terraform applies the federated credentials; the Helm chart only sets the
   service account annotations.
