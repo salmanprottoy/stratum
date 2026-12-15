@@ -1,3 +1,4 @@
+import re
 import unittest
 from pathlib import Path
 
@@ -254,6 +255,7 @@ kind: NetworkPolicy
 metadata:
   name: otel-collector
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -278,6 +280,11 @@ spec:
         - protocol: TCP
           port: 8889
   egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
     - to:
         - namespaceSelector:
             matchLabels:
@@ -294,6 +301,7 @@ kind: NetworkPolicy
 metadata:
   name: jaeger
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -319,12 +327,15 @@ spec:
     - ports:
         - protocol: UDP
           port: 53
+        - protocol: TCP
+          port: 53
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: prometheus
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -337,6 +348,11 @@ spec:
         - protocol: TCP
           port: 9090
   egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
     - to:
         - namespaceSelector:
             matchLabels:
@@ -373,6 +389,7 @@ kind: NetworkPolicy
 metadata:
   name: alertmanager
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -388,14 +405,22 @@ spec:
     - ports:
         - protocol: UDP
           port: 53
+        - protocol: TCP
+          port: 53
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: grafana
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress: []
   egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
     - to:
         - namespaceSelector:
             matchLabels:
@@ -460,6 +485,7 @@ kind: NetworkPolicy
 metadata:
   name: stratum-stratum-api
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - ports:
         - protocol: TCP
@@ -473,14 +499,22 @@ spec:
           port: 9090
   egress:
     - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
         - protocol: TCP
           port: 4317
+        - protocol: TCP
+          port: 4318
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: stratum-stratum-relay
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -491,14 +525,22 @@ spec:
           port: 9090
   egress:
     - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
         - protocol: TCP
           port: 4317
+        - protocol: TCP
+          port: 4318
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: stratum-stratum-worker
 spec:
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -509,9 +551,66 @@ spec:
           port: 9090
   egress:
     - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
         - protocol: TCP
           port: 4317
+        - protocol: TCP
+          port: 4318
 """
+
+
+def policy_block(render, name):
+    marker = "kind: NetworkPolicy\nmetadata:\n  name: " + name + "\n"
+    start = render.index(marker)
+    end = render.find("\n---\n", start)
+    if end == -1:
+        end = len(render)
+    else:
+        end += 1
+    return render[start:end]
+
+
+def mutate_policy(render, name, old, new):
+    marker = "kind: NetworkPolicy\nmetadata:\n  name: " + name + "\n"
+    start = render.index(marker)
+    end = render.find("\n---\n", start)
+    if end == -1:
+        end = len(render)
+    else:
+        end += 1
+    block = render[start:end]
+    changed = block.replace(old, new, 1)
+    if changed == block:
+        raise AssertionError(f"policy fixture text not found in {name}: {old!r}")
+    return render[:start] + changed + render[end:]
+
+
+def scrape_job_block(render, job):
+    marker = "      - job_name: " + job + "\n"
+    start = render.index(marker)
+    end = len(render)
+    for other in ("ingest-api", "outbox-relay", "ai-worker", "otel-collector"):
+        if other == job:
+            continue
+        position = render.find("      - job_name: " + other + "\n", start + 1)
+        if position != -1:
+            end = min(end, position)
+    alerting = render.find("\n    alerting:", start)
+    if alerting != -1:
+        end = min(end, alerting)
+    return render[start:end]
+
+
+def mutate_job(render, job, old, new):
+    block = scrape_job_block(render, job)
+    changed = block.replace(old, new, 1)
+    if changed == block:
+        raise AssertionError(f"job fixture text not found in {job}: {old!r}")
+    return render.replace(block, changed, 1)
 
 
 class ObservabilityChartTest(unittest.TestCase):
@@ -620,7 +719,8 @@ metadata:
             render, BASE_VALUES
         )
         self.assertTrue(
-            any("missing egress:" in error for error in errors), errors
+            any("NetworkPolicy" in error and "egress" in error for error in errors),
+            errors,
         )
 
     def test_network_policy_missing_flow_port_is_rejected(self):
@@ -632,6 +732,451 @@ metadata:
             any("NetworkPolicy alertmanager" in error and "9093" in error for error in errors),
             errors,
         )
+
+    def test_app_to_collector_ingress_flows_are_required(self):
+        app_ingress = """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: stratum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stratum
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+"""
+        render = mutate_policy(
+            BASE_OBS_RENDER, "otel-collector", app_ingress, ""
+        )
+        render = mutate_policy(
+            render,
+            "otel-collector",
+            """\
+  egress:
+""",
+            """\
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: stratum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stratum
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+""",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("ingress flow app -> collector (TCP 4317)" in error for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("ingress flow app -> collector (TCP 4318)" in error for error in errors),
+            errors,
+        )
+
+    def test_prometheus_to_app_egress_flow_is_required(self):
+        old = """\
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: stratum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stratum
+      ports:
+        - protocol: TCP
+          port: 9090
+"""
+        render = mutate_policy(
+            BASE_OBS_RENDER, "prometheus", old, old.replace("port: 9090", "port: 8080")
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("egress flow prometheus -> app (TCP 9090)" in error for error in errors),
+            errors,
+        )
+
+    def test_prometheus_egress_flow_ports_are_bound_to_peers(self):
+        collector = """\
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: otel-collector
+      ports:
+        - protocol: TCP
+          port: 8889
+"""
+        alertmanager = """\
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: alertmanager
+      ports:
+        - protocol: TCP
+          port: 9093
+"""
+        render = mutate_policy(BASE_OBS_RENDER, "prometheus", collector, collector.replace("8889", "9093"))
+        render = mutate_policy(render, "prometheus", alertmanager, alertmanager.replace("9093", "8889"))
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("egress flow prometheus -> collector (TCP 8889)" in error for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("egress flow prometheus -> alertmanager (TCP 9093)" in error for error in errors),
+            errors,
+        )
+
+    def test_grafana_egress_flow_ports_are_bound_to_peers(self):
+        prometheus = """\
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+"""
+        jaeger = """\
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: jaeger
+      ports:
+        - protocol: TCP
+          port: 16686
+"""
+        render = mutate_policy(BASE_OBS_RENDER, "grafana", prometheus, prometheus.replace("9090", "16686"))
+        render = mutate_policy(render, "grafana", jaeger, jaeger.replace("16686", "9090"))
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("egress flow grafana -> prometheus (TCP 9090)" in error for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("egress flow grafana -> jaeger (TCP 16686)" in error for error in errors),
+            errors,
+        )
+
+    def test_jaeger_ingress_flow_ports_are_bound_to_peers(self):
+        grafana = """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: grafana
+      ports:
+        - protocol: TCP
+          port: 16686
+"""
+        collector = """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+"""
+        render = mutate_policy(BASE_OBS_RENDER, "jaeger", grafana, grafana.replace("16686", "4317"))
+        render = mutate_policy(render, "jaeger", collector, collector.replace("4317", "16686"))
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("ingress flow grafana -> jaeger (TCP 16686)" in error for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("ingress flow collector -> jaeger (TCP 4317)" in error for error in errors),
+            errors,
+        )
+
+    def test_collector_egress_to_jaeger_flow_is_required(self):
+        old = """\
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: jaeger
+      ports:
+        - protocol: TCP
+          port: 4317
+"""
+        render = mutate_policy(
+            BASE_OBS_RENDER,
+            "otel-collector",
+            old,
+            old.replace("port: 4317", "port: 4318"),
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("egress flow collector -> jaeger (TCP 4317)" in error for error in errors),
+            errors,
+        )
+
+    def test_internal_destination_ingress_flows_are_required(self):
+        collector = """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: prometheus
+      ports:
+        - protocol: TCP
+          port: 8889
+"""
+        alertmanager = """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: prometheus
+      ports:
+        - protocol: TCP
+          port: 9093
+"""
+        prometheus = """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: grafana
+      ports:
+        - protocol: TCP
+          port: 9090
+"""
+        render = mutate_policy(
+            BASE_OBS_RENDER, "otel-collector", collector, collector.replace("8889", "8890")
+        )
+        render = mutate_policy(
+            render, "alertmanager", alertmanager, alertmanager.replace("9093", "9094")
+        )
+        render = mutate_policy(
+            render, "prometheus", prometheus, prometheus.replace("9090", "9091")
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        for message in (
+            "ingress flow prometheus -> collector (TCP 8889)",
+            "ingress flow prometheus -> alertmanager (TCP 9093)",
+            "ingress flow grafana -> prometheus (TCP 9090)",
+        ):
+            self.assertTrue(
+                any(message in error for error in errors), (message, errors)
+            )
+
+    def test_dns_egress_flow_is_required_for_every_policy(self):
+        dns_rule = """\
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+"""
+        for name in check_observability.REQUIRED_DEPLOYMENTS:
+            with self.subTest(policy=name):
+                render = mutate_policy(BASE_OBS_RENDER, name, dns_rule, "")
+                errors = check_observability.check_observability_render(
+                    render, BASE_VALUES
+                )
+                self.assertTrue(
+                    any(f"NetworkPolicy {name}" in error and "DNS (UDP 53)" in error for error in errors),
+                    errors,
+                )
+                self.assertTrue(
+                    any(f"NetworkPolicy {name}" in error and "DNS (TCP 53)" in error for error in errors),
+                    errors,
+                )
+
+    def test_empty_ingress_is_deny_all_not_allow_all(self):
+        block = policy_block(BASE_OBS_RENDER, "jaeger")
+        changed = re.sub(
+            r"(?ms)(^  ingress:\n).*?(^  egress:)",
+            r"\1  ingress: []\n\2",
+            block,
+        )
+        self.assertNotEqual(block, changed)
+        render = BASE_OBS_RENDER.replace(block, changed, 1)
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("ingress flow grafana -> jaeger (TCP 16686)" in error for error in errors),
+            errors,
+        )
+        self.assertFalse(any("allow every source" in error for error in errors), errors)
+
+    def test_grafana_pod_ingress_is_denied(self):
+        render = mutate_policy(
+            BASE_OBS_RENDER,
+            "grafana",
+            "  ingress: []\n",
+            """\
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+""",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("NetworkPolicy grafana: pod ingress must be denied" in error for error in errors),
+            errors,
+        )
+
+    def test_policy_types_isolation_is_required(self):
+        render = mutate_policy(
+            BASE_OBS_RENDER,
+            "grafana",
+            'policyTypes: ["Ingress", "Egress"]',
+            'policyTypes: ["Egress"]',
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("policyTypes must include Ingress" in error for error in errors),
+            errors,
+        )
+
+    def test_missing_peer_on_collector_ingress_is_rejected(self):
+        render = mutate_policy(
+            BASE_OBS_RENDER,
+            "otel-collector",
+            """\
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: stratum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stratum
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+""",
+            """\
+    - ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+""",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("ingress flow app -> collector (TCP 4317)" in error for error in errors),
+            errors,
+        )
+
+    def test_ingest_api_job_requires_service_relabel(self):
+        render = mutate_job(
+            BASE_OBS_RENDER, "ingest-api", "relabel_configs:", "relabel_disabled:"
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("job ingest-api" in error and "service" in error for error in errors),
+            errors,
+        )
+
+    def test_outbox_relay_job_requires_dns_sd_configs(self):
+        render = mutate_job(
+            BASE_OBS_RENDER, "outbox-relay", "dns_sd_configs:", "static_configs:"
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("job outbox-relay" in error and "DNS" in error for error in errors),
+            errors,
+        )
+
+    def test_ai_worker_job_requires_type_a_and_port_9090(self):
+        render = mutate_job(BASE_OBS_RENDER, "ai-worker", "type: A", "type: SRV")
+        render = mutate_job(render, "ai-worker", "port: 9090", "port: 9091")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("job ai-worker" in error and "A" in error for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("job ai-worker" in error and "9090" in error for error in errors),
+            errors,
+        )
+
+    def test_each_app_job_names_its_own_metrics_service(self):
+        targets = {
+            "ingest-api": "stratum-stratum-api-metrics.stratum.svc.cluster.local",
+            "outbox-relay": "stratum-stratum-relay-metrics.stratum.svc.cluster.local",
+            "ai-worker": "stratum-stratum-worker-metrics.stratum.svc.cluster.local",
+        }
+        for job, target in targets.items():
+            with self.subTest(job=job):
+                render = mutate_job(BASE_OBS_RENDER, job, target, "wrong-metrics.stratum.svc.cluster.local")
+                errors = check_observability.check_observability_render(
+                    render, BASE_VALUES
+                )
+                self.assertTrue(
+                    any(f"job {job}" in error and target in error for error in errors),
+                    errors,
+                )
 
     def test_grafana_password_hash_annotation_is_rejected(self):
         render = BASE_OBS_RENDER.replace(
@@ -815,6 +1360,70 @@ metadata:
         )
         errors = check_observability.check_app_render(render, BASE_VALUES)
         self.assertTrue(any("4317" in error for error in errors), errors)
+
+    def test_missing_collector_egress_4318_is_rejected(self):
+        render = BASE_APP_RENDER.replace("        - protocol: TCP\n          port: 4318\n", "")
+        errors = check_observability.check_app_render(render, BASE_VALUES)
+        self.assertTrue(any("4318" in error for error in errors), errors)
+
+    def test_missing_app_dns_egress_is_rejected(self):
+        render = BASE_APP_RENDER.replace("port: 53", "port: 54")
+        errors = check_observability.check_app_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("DNS (UDP 53)" in error for error in errors), errors
+        )
+
+    def test_app_policy_types_isolation_is_required(self):
+        render = BASE_APP_RENDER.replace(
+            '  policyTypes: ["Ingress", "Egress"]',
+            '  policyTypes: ["Ingress"]',
+            1,
+        )
+        errors = check_observability.check_app_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("policyTypes must include Egress" in error for error in errors),
+            errors,
+        )
+
+    def test_app_prometheus_ingress_flow_direction_is_enforced(self):
+        render = BASE_APP_RENDER.replace(
+            """\
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 9090
+""",
+            """\
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 8080
+    - ports:
+        - protocol: TCP
+          port: 9090
+""",
+            1,
+        )
+        errors = check_observability.check_app_render(render, BASE_VALUES)
+        self.assertTrue(
+            any(
+                "ingress flow prometheus -> app (TCP 9090)" in error
+                and "observability" in error
+                for error in errors
+            ),
+            errors,
+        )
 
     def test_missing_otel_endpoint_is_rejected(self):
         values = BASE_VALUES.replace(

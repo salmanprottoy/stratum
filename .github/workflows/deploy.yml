@@ -276,7 +276,8 @@ jobs:
             --release "$RELEASE_NAME" \
             --api-replicas "$API_REPLICAS" \
             --relay-replicas "$RELAY_REPLICAS" \
-            --timeout 60
+            --timeout 60 \
+            --request-timeout 5
           curl -fsS http://127.0.0.1:19090/api/v1/alertmanagers \
             | grep -q 'alertmanager'
 
