@@ -4,19 +4,18 @@
 
 **Blocked by:** 24
 
-**Status:** done-unverified
+**Status:** done
 
-**Verification:** Ran on 2026-12-15 with kind 0.33.0, KEDA 2.21.1 and Docker Desktop
-on macOS arm64, from `main` at `12926e3`. The chart fixes and the kind manifest
-changes in PR 13 were applied by hand: `helm upgrade` installed the chart, a
-broker restart advertised the namespaced FQDN, and `rpk topic add-partitions`
-raised the existing document topic to six partitions. A fresh
-`infra/kind/bootstrap.sh` run was not repeated after the fixes. The 50-VU k6
-spike ran 46,301 iterations with 0.00% failed requests. `kubectl` showed the
-worker scale from 1 to 5 ready pods at 23:54 UTC while the lag was above the
-threshold, and the queue drained from 42,053 to 20,746 messages with five
-workers. Scale-in back to one pod was not observed: the run was stopped and the
-cluster was deleted to free 5 GiB of disk space on this laptop.
+**Verification:** Ran on 2026-12-15 from `main` at `53e78dd` on a fresh cluster with
+`infra/kind/bootstrap.sh` (kind 0.33.0, KEDA 2.21.1, Docker Desktop, macOS arm64,
+6 CPUs, 8 GiB). The bootstrap exited 0; kind created the topics with 5
+partitions; the ScaledObject reported `Ready` and `Active`. The 50-VU k6 spike
+ran 42,559 iterations with 0.00% failed requests, upload p95 382.14 ms, replay
+p95 3.59 ms; all 42,559 documents ended `INDEXED`. Polling the deployment every
+10 s showed scale-out: 1/1 ready at 00:30:01 UTC, 4 desired at 00:30:11, 5
+desired with 4 ready at 00:30:32, 5/5 ready at 00:30:42. Peak consumer lag was
+36,675 at 00:32:54. Lag reached 0 at 00:40:55 and the HPA scaled the worker back
+to 1/1 ready at 00:45:41. The cluster was then deleted to free disk space.
 
-- [ ] `kubectl get pods -w` shows scale-out and scale-in during the load test. — scale-out seen (1 to 5); scale-in not observed.
+- [x] `kubectl get pods -w` shows scale-out and scale-in during the load test.
 - [x] `make check` is green.
