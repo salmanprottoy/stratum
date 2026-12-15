@@ -17,6 +17,7 @@ Required environment:
   SUBSCRIPTION_ID          Azure subscription to deploy into
   GITHUB_REPOSITORY        GitHub owner/repo, for example salmanprottoy/stratum
   STATE_STORAGE_ACCOUNT    Globally unique lowercase state account (3-24 chars)
+  BUDGET_ALERT_EMAIL       Email address that receives Azure budget alerts
 
 Optional environment:
   AZURE_CLIENT_ID          Existing Entra app client ID to reuse; otherwise the
@@ -26,6 +27,8 @@ Optional environment:
   STATE_RESOURCE_GROUP     State resource group (default: stratum-tfstate)
   STATE_CONTAINER          State container (default: tfstate)
   STATE_KEY                Terraform state key (default: stratum/azure.tfstate)
+  STATE_LOCK_NAME          State resource group lock name (default: stratum-state-protect)
+  MONTHLY_BUDGET_AMOUNT    Monthly Azure budget amount (default: 100)
   APP_NAME                 Entra app display name (default: stratum-github-deploy)
   DEPLOY_SCOPE             Role scope (default: /subscriptions/$SUBSCRIPTION_ID)
 
@@ -52,12 +55,16 @@ STATE_RESOURCE_GROUP="${STATE_RESOURCE_GROUP:-stratum-tfstate}"
 STATE_STORAGE_ACCOUNT="${STATE_STORAGE_ACCOUNT:-}"
 STATE_CONTAINER="${STATE_CONTAINER:-tfstate}"
 STATE_KEY="${STATE_KEY:-stratum/azure.tfstate}"
+STATE_LOCK_NAME="${STATE_LOCK_NAME:-stratum-state-protect}"
+BUDGET_ALERT_EMAIL="${BUDGET_ALERT_EMAIL:-}"
+MONTHLY_BUDGET_AMOUNT="${MONTHLY_BUDGET_AMOUNT:-100}"
 APP_NAME="${APP_NAME:-stratum-github-deploy}"
 DEPLOY_SCOPE="${DEPLOY_SCOPE:-}"
 
 require SUBSCRIPTION_ID
 require GITHUB_REPOSITORY
 require STATE_STORAGE_ACCOUNT
+require BUDGET_ALERT_EMAIL
 
 if ! command -v az >/dev/null 2>&1; then
   echo "error: Azure CLI (az) is required" >&2
@@ -85,6 +92,18 @@ if [[ ! "$STATE_CONTAINER" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
 fi
 if [[ ! "$STATE_KEY" =~ ^[A-Za-z0-9._/-]+$ ]]; then
   echo "error: STATE_KEY contains unsupported characters" >&2
+  exit 1
+fi
+if [[ ! "$STATE_LOCK_NAME" =~ ^[A-Za-z0-9._-]{1,90}$ ]]; then
+  echo "error: STATE_LOCK_NAME must be 1-90 letters, digits, dots, underscores or hyphens" >&2
+  exit 1
+fi
+if [[ ! "$BUDGET_ALERT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+  echo "error: BUDGET_ALERT_EMAIL must be an email address" >&2
+  exit 1
+fi
+if [[ ! "$MONTHLY_BUDGET_AMOUNT" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$MONTHLY_BUDGET_AMOUNT" =~ ^0+([.]0+)?$ ]]; then
+  echo "error: MONTHLY_BUDGET_AMOUNT must be a positive number" >&2
   exit 1
 fi
 
@@ -165,6 +184,33 @@ az storage container set-permission \
   --auth-mode key \
   --output none
 disable_shared_key
+
+echo "Enabling blob versioning and soft delete for the Terraform state account..."
+az storage account blob-service-properties update \
+  --account-name "$STATE_STORAGE_ACCOUNT" \
+  --resource-group "$STATE_RESOURCE_GROUP" \
+  --enable-versioning true \
+  --enable-delete-retention true \
+  --delete-retention-days 30 \
+  --output none
+
+echo "Protecting the Terraform state resource group with a CanNotDelete lock..."
+EXISTING_STATE_LOCK_LEVEL="$(az lock show \
+  --name "$STATE_LOCK_NAME" \
+  --resource-group "$STATE_RESOURCE_GROUP" \
+  --query level \
+  -o tsv 2>/dev/null || true)"
+if [ -z "$EXISTING_STATE_LOCK_LEVEL" ]; then
+  az lock create \
+    --name "$STATE_LOCK_NAME" \
+    --resource-group "$STATE_RESOURCE_GROUP" \
+    --lock-type CanNotDelete \
+    --notes "Protects Stratum Terraform state from accidental deletion." \
+    --output none
+elif [ "$EXISTING_STATE_LOCK_LEVEL" != "CanNotDelete" ]; then
+  echo "error: lock $STATE_LOCK_NAME has level $EXISTING_STATE_LOCK_LEVEL; expected CanNotDelete" >&2
+  exit 1
+fi
 
 STATE_CONTAINER_ID="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${STATE_RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/${STATE_STORAGE_ACCOUNT}/blobServices/default/containers/${STATE_CONTAINER}"
 
@@ -247,6 +293,8 @@ if command -v gh >/dev/null 2>&1; then
   gh variable set TF_STATE_STORAGE_ACCOUNT --body "$STATE_STORAGE_ACCOUNT" --repo "$GITHUB_REPOSITORY"
   gh variable set TF_STATE_CONTAINER --body "$STATE_CONTAINER" --repo "$GITHUB_REPOSITORY"
   gh variable set TF_STATE_KEY --body "$STATE_KEY" --repo "$GITHUB_REPOSITORY"
+  gh variable set BUDGET_ALERT_EMAIL --body "$BUDGET_ALERT_EMAIL" --repo "$GITHUB_REPOSITORY"
+  gh variable set MONTHLY_BUDGET_AMOUNT --body "$MONTHLY_BUDGET_AMOUNT" --repo "$GITHUB_REPOSITORY"
 
   if gh api "repos/${GITHUB_REPOSITORY}/environments/${GITHUB_ENVIRONMENT}" >/dev/null 2>&1; then
     echo "GitHub environment ${GITHUB_ENVIRONMENT} exists."
@@ -263,6 +311,8 @@ else
   printf '  TF_STATE_STORAGE_ACCOUNT=%s\n' "$STATE_STORAGE_ACCOUNT"
   printf '  TF_STATE_CONTAINER=%s\n' "$STATE_CONTAINER"
   printf '  TF_STATE_KEY=%s\n' "$STATE_KEY"
+  printf '  BUDGET_ALERT_EMAIL=%s\n' "$BUDGET_ALERT_EMAIL"
+  printf '  MONTHLY_BUDGET_AMOUNT=%s\n' "$MONTHLY_BUDGET_AMOUNT"
 fi
 
 cat <<EOF
@@ -277,6 +327,9 @@ OIDC subject:          ${SUBJECT}
 State account:         ${STATE_STORAGE_ACCOUNT}
 State container:       ${STATE_CONTAINER}
 State key:             ${STATE_KEY}
+State lock:            ${STATE_LOCK_NAME} (CanNotDelete)
+Budget alert email:    ${BUDGET_ALERT_EMAIL}
+Monthly budget:        ${MONTHLY_BUDGET_AMOUNT}
 
 Next steps:
 1. Create the GitHub environment ${GITHUB_ENVIRONMENT} with required reviewers
@@ -285,8 +338,9 @@ Next steps:
      gh secret set POSTGRES_ADMIN_PASSWORD --env ${GITHUB_ENVIRONMENT} --repo ${GITHUB_REPOSITORY}
      gh secret set SEED_API_KEY --env ${GITHUB_ENVIRONMENT} --repo ${GITHUB_REPOSITORY}
      gh secret set OPENAI_API_KEY --env ${GITHUB_ENVIRONMENT} --repo ${GITHUB_REPOSITORY} # only when a provider is openai
-3. Set the optional repository variables EMBEDDING_PROVIDER, LLM_PROVIDER,
-   EMBEDDING_BASE_URL, EMBEDDING_MODEL, LLM_BASE_URL, LLM_MODEL and
-   OTEL_ENDPOINT. The providers default to fake.
+3. The bootstrap set BUDGET_ALERT_EMAIL and MONTHLY_BUDGET_AMOUNT. Change them
+   with gh variable set if needed. Set the optional repository variables
+   EMBEDDING_PROVIDER, LLM_PROVIDER, EMBEDDING_BASE_URL, EMBEDDING_MODEL,
+   LLM_BASE_URL, LLM_MODEL and OTEL_ENDPOINT. The providers default to fake.
 4. Run the deploy workflow from main and approve the aks environment.
 EOF
