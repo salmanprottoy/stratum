@@ -24,7 +24,9 @@ The repository has these assets:
   seed hook, a ScaledObject, a PodDisruptionBudget and NetworkPolicies.
   Containers use numeric non-root user IDs.
 - CI runs `terraform fmt -check`, `terraform init -backend=false`,
-  `terraform validate`, `helm lint` and an AKS values render.
+  `terraform validate`, the Terraform secret policy check, `helm lint`, an
+  AKS values render and the AKS render checks. `.terraform-version` pins
+  Terraform 1.15.8 for CI and version managers that read it.
 
 These gaps block a first run:
 
@@ -218,7 +220,9 @@ helm version
 docker version --format '{{.Server.Version}}'
 ```
 
-Terraform must be 1.9.0 or later. CI uses 1.15.8. Helm must be 3.16 or later.
+Terraform must be 1.9.0 or later. `.terraform-version` pins 1.15.8 for version
+managers that read it (such as tfenv or asdf), and CI reads the same file. Helm
+must be 3.16 or later.
 
 Log in and select the subscription:
 

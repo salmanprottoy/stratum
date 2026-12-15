@@ -121,7 +121,12 @@ jobs:
         run: |
           helm template stratum infra/helm/stratum \
             -f infra/helm/stratum/values-aks.yaml \
-            --set database.url=postgres://user:pass@postgres:5432/stratum > /dev/null
+            --set database.url=postgres://user:pass@postgres:5432/stratum \
+            > /tmp/stratum-aks.yaml
+      - name: Guardrail unit tests
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+      - name: Check AKS render
+        run: python3 scripts/ci/check_aks_render.py /tmp/stratum-aks.yaml
 
   terraform:
     runs-on: ubuntu-latest
@@ -130,9 +135,14 @@ jobs:
         working-directory: infra/terraform/azure
     steps:
       - uses: actions/checkout@v4
+      - name: Read pinned Terraform version
+        id: terraform_version
+        run: echo "version=$(cat "$GITHUB_WORKSPACE/.terraform-version")" >> "$GITHUB_OUTPUT"
       - uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.15.8"
+          terraform_version: ${{ steps.terraform_version.outputs.version }}
+      - name: Check forbidden secret resources
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_policy.py" .
       - run: terraform fmt -check -recursive
       - run: terraform init -backend=false
       - run: terraform validate
