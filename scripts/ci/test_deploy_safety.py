@@ -467,6 +467,8 @@ exit 0
             env.pop("GITHUB_ENVIRONMENT", None)
             env.pop("DEPLOY_SCOPE", None)
             path = f"{bin_dir}:{os.environ['PATH']}" if with_gh else str(bin_dir)
+            if not with_gh and shutil.which("gh", path=path) is not None:
+                raise AssertionError("missing-gh fixture must not resolve a real gh")
             env.update(
                 {
                     "PATH": path,
