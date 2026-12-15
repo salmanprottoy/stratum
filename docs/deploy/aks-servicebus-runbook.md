@@ -3,8 +3,9 @@
 **Status:** Draft, not executed. No AKS cluster, Service Bus namespace or
 Terraform state exists for this run. The commands below are a plan.
 
-**Applies to:** chart `0.1.0`, code candidate `c9539e8` and
-`infra/terraform/azure`.
+**Applies to:** chart `0.1.0`, `infra/terraform/azure` and `main` at or after
+`8999f1d` (chart `0.1.0` plus the post-release chart fixes). Record the exact
+commit you deploy in ticket 34.
 
 **Use this runbook to:** create the Azure resources, push the images, install
 KEDA and the chart, verify one document end to end, and roll back.
@@ -21,6 +22,7 @@ The repository has these assets:
   credentials and the role assignments.
 - The chart has an API, a relay with a sweeper, a worker, a migration hook, a
   seed hook, a ScaledObject, a PodDisruptionBudget and NetworkPolicies.
+  Containers use numeric non-root user IDs.
 - CI runs `terraform fmt -check`, `terraform init -backend=false`,
   `terraform validate`, `helm lint` and an AKS values render.
 
@@ -171,7 +173,9 @@ The chart renders each image as `repository:tag`. Record the image digests
 from section 6 as evidence; do not put a digest in the tag field.
 
 The chart writes `database.url`, `embedding.apiKey` and `llm.apiKey` into the
-`stratum-stratum-env` Kubernetes Secret. It does not store `seed.apiKey`; the
+`stratum-stratum-env` Kubernetes Secret. The pre-install migrate hook also
+reads `database.url` directly from the values file, because the env Secret
+does not exist when the hook runs. The chart does not store `seed.apiKey`; the
 seed Job takes that key as an argument, and Helm stores the values file in its
 release Secret. The Azure workload identity covers Blob, Service Bus and KEDA.
 It does not cover PostgreSQL or the LLM provider.
@@ -278,6 +282,8 @@ Exit criteria:
 umask 077
 cd infra/terraform/azure
 terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
 terraform init
 terraform plan -var-file=deploy.local.tfvars -out=/tmp/stratum.tfplan
 terraform show -no-color /tmp/stratum.tfplan > /tmp/stratum-tfplan.txt
@@ -294,14 +300,42 @@ Check the plan:
   `lock_duration = "PT5M"`, `dead_lettering_on_message_expiration = true` and
   `default_message_ttl = "P30D"`.
 - The PostgreSQL extension allowlist is `VECTOR`.
-- The plan exposes no Service Bus authorization rule, storage account key or
-  SAS token to the pods. Pods use workload identity.
-- The PostgreSQL admin password is the only static secret. The plan marks it
-  sensitive. The state file will contain it.
+- The Service Bus namespace keeps SAS authentication at its provider default
+  (`local_auth_enabled = true`). The plan creates no Service Bus authorization
+  rule, storage account key or SAS resource, and the pods use workload
+  identity.
+- The PostgreSQL admin password is the only operator-supplied secret in the
+  plan. The plan marks it sensitive. The state file will contain it.
 - The PostgreSQL firewall rule `0.0.0.0` to `0.0.0.0` is the Azure services
   rule. It is not a private endpoint. Accept it only for a test deployment.
 - The AKS node pool is two `Standard_D2s_v5` nodes. It is not autoscaling.
 - The provider version in the plan matches the version you intend to record.
+
+Record the resource types and check for static-secret resources without
+printing secret values:
+
+```bash
+terraform show -json /tmp/stratum.tfplan | python3 -c '
+import json, sys
+plan = json.load(sys.stdin)
+changes = plan.get("resource_changes", [])
+types = sorted({c["type"] for c in changes})
+bad = [
+    c["address"]
+    for c in changes
+    if "authorization_rule" in c["type"] or c["type"].endswith("_sas")
+]
+print("resource types:", ", ".join(types))
+print("static secret resources:", bad)
+assert not bad
+'
+grep -n 'administrator_password' /tmp/stratum-tfplan.txt
+```
+
+Expected: no resource type contains `authorization_rule` or ends in `_sas`,
+and the password line shows `(sensitive value)`. Do not print the JSON plan or
+the JSON outputs; they contain sensitive values. These checks with the plan
+close the open check in [ticket 27](../../.scratch/stratum/issues/27-terraform.md).
 
 Do not change `deploy.local.tfvars` between this plan and the apply. A changed
 value needs a new plan and a new approval.
@@ -455,7 +489,7 @@ KEDA must run in `kube-system`. The Terraform federated credential uses
 ```bash
 helm repo add kedacore https://kedacore.github.io/charts
 helm repo update
-export KEDA_CHART_VERSION=2.21.0
+export KEDA_CHART_VERSION=2.21.1
 
 helm upgrade --install keda kedacore/keda \
   --namespace kube-system \
@@ -470,7 +504,7 @@ Checks:
 ```bash
 kubectl -n kube-system rollout status deployment/keda-operator --timeout=5m
 kubectl -n kube-system get sa keda-operator \
-  -o jsonpath='{.metadata.annotations.azure\.workload\.identity/client-id}{"\n"}'
+  -o jsonpath='{.metadata.annotations.azure\.workload\.identity/client-id}{" "}{.metadata.annotations.azure\.workload\.identity/tenant-id}{"\n"}'
 kubectl -n kube-system get pods -o wide
 kubectl -n kube-system get pods -l azure.workload.identity/use=true
 ```
@@ -478,12 +512,13 @@ kubectl -n kube-system get pods -l azure.workload.identity/use=true
 Expected:
 
 - The operator is Ready.
-- The service account annotation is the KEDA client ID.
+- The service account annotations are the KEDA client ID and the tenant ID.
 - The last command lists the operator pod. That shows the label
   `azure.workload.identity/use: "true"`.
 
-If the annotation is empty, reinstall with the two `podIdentity` flags. A
-KEDA operator without a federated token cannot read the Service Bus queue.
+The kind run used KEDA 2.21.1. If the annotation is empty, reinstall with the
+three `podIdentity.azureWorkload` flags. A KEDA operator without a federated
+token cannot read the Service Bus queue.
 
 ## 8. Prepare and render the chart values
 
@@ -504,6 +539,19 @@ grep -nE '00000000-0000-0000-0000-000000000000|stratum\.azurecr\.io|stratum-sb|s
   /tmp/stratum-aks.yaml
 ```
 
+Check the API keys without printing their values:
+
+```bash
+awk '
+/^[a-z]+:/ { section=$1; sub(":", "", section) }
+/^  apiKey: ""/ { print "empty apiKey in " section " (line " NR ")" }
+/^  provider: fake/ { print "fake provider in " section " (line " NR ")" }
+' /tmp/stratum-aks.yaml
+```
+
+Expected: no empty `apiKey` in `seed`. An empty `embedding.apiKey` or
+`llm.apiKey` is allowed only when that same section prints `fake provider`.
+
 Check that the database URL is present without printing it:
 
 ```bash
@@ -522,6 +570,10 @@ Check the rendered output:
 
 - Service account names are `stratum-stratum-api` and
   `stratum-stratum-worker`.
+- The migrate Job has `DATABASE_URL` and `runAsUser: 65532`; the worker and
+  sweeper have `runAsUser: 10001`.
+- The worker Deployment has `replicas: 0` and the ScaledObject has
+  `minReplicaCount: 0`.
 - Image names use the ACR login server and tag `0.1.0`.
 - The ScaledObject has `type: azure-servicebus`, queue `documents` and a short
   Service Bus namespace.
@@ -590,7 +642,8 @@ kubectl -n stratum get secret stratum-stratum-env \
 
 Expected: when the providers are `openai`, `DATABASE_URL` and the two provider
 keys are non-empty. With `fake`, the two provider keys can be empty.
-`STORAGE_CONNECTION_STRING` is empty. No storage or Service Bus key is in the
+`STORAGE_CONNECTION_STRING` is empty and there is no
+`SERVICEBUS_CONNECTION_STRING` key. No storage or Service Bus key is in the
 pod.
 
 Check that the workload identity webhook injected the API identity:
@@ -694,7 +747,7 @@ Then check the dead letter count:
 
 ```bash
 az servicebus queue show -g "$RESOURCE_GROUP" --namespace-name "$SB_NAMESPACE" \
-  --name documents --query countDetails -o table
+  --name documents --query "countDetails.deadLetterMessageCount" -o tsv
 ```
 
 Expected: `deadLetterMessageCount` is at least 1 after the worker finishes.
@@ -737,8 +790,10 @@ kubectl -n stratum get pods -l app.kubernetes.io/component=worker -w
 ```
 
 Expected: the worker scales above 0 while messages wait, then back to 0 after
-the queue drains and the 60 second cooldown. If it stays at 0 with messages,
-check:
+the queue drains. Allow up to about 6 minutes: the HPA keeps a 300 second
+scale-down stabilization window, then KEDA waits its 60 second cooldown before
+scale to zero. The kind run with `minReplicas: 1` took about 5 minutes to scale
+in. If it stays at 0 with messages, check:
 
 ```bash
 kubectl -n stratum describe scaledobject stratum-stratum-worker
@@ -755,12 +810,17 @@ Record these items in
 [ticket 34](../../.scratch/stratum/issues/34-aks-deployment.md). Ticket 25 is
 the kind/KEDA run and is not the AKS record.
 
-- Code commit, chart version, Terraform and provider versions.
+- Code commit, chart version, KEDA chart version, Terraform and provider
+  versions.
 - Plan summary and apply time.
+- Terraform plan resource types, the static-secret resource check, the
+  sensitive `administrator_password` line and the apply result (ticket 27).
 - Resource names and outputs. Do not record secrets.
 - Both image digests.
 - Queue settings and role assignments.
 - API, relay and migrate Job state.
+- `make check` result, the live Service Bus results and the no-connection-string
+  checks (ticket 28).
 - The smoke result and the search result.
 - The dead letter count for the malformed PDF.
 - The worker scale-out maximum and the idle count after the drain.
@@ -777,7 +837,7 @@ to fix an application error.
 | The new application revision is bad | Roll back the Helm release | None |
 | One image tag is bad | Install the previous tags | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |
-| A migration must be undone | Run `/migrate down` in a one-off Job | Drops all tables and rows |
+| A migration must be undone | Run `/migrate -down` in a one-off Job | Drops all tables and rows |
 | The whole environment must go | Uninstall the chart, then `terraform destroy` | Deletes the database, blobs, queue and images |
 
 ### 11.1 Roll back the application
@@ -860,16 +920,25 @@ spec:
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: migrate
           image: REPLACE_WITH_ACR/stratum/ingest-api:0.1.0
-          command: ["/migrate", "down"]
+          command: ["/migrate", "-down"]
           env:
             - name: MIGRATIONS_DIR
               value: /migrations
           envFrom:
             - secretRef:
                 name: stratum-stratum-env
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 65532
+            runAsGroup: 65532
 ```
 
 Replace the image, apply it and read the log:
@@ -886,9 +955,10 @@ Delete the Job after the run:
 kubectl -n stratum delete job stratum-migrate-down
 ```
 
-Each migration file runs in its own transaction. A failed file does not leave
-a half-applied file, but earlier files stay applied. `/migrate down` reverts
-every recorded migration, newest first.
+The migration binary takes the `-down` flag. A positional `down` would run the
+default up path. Each migration file runs in its own transaction. A failed
+file does not leave a half-applied file, but earlier files stay applied.
+`/migrate -down` reverts every recorded migration, newest first.
 
 ### 11.4 Remove the environment
 
@@ -938,8 +1008,9 @@ rollback does not change them.
 - [ ] Attach the evidence from section 10.4 to ticket 34.
 - [ ] Confirm the seed Job is deleted and the seed key is not in the
       repository. Limit access to the Helm release Secret.
-- [ ] Update ticket 27 with the Terraform plan and apply result.
-- [ ] Update ticket 28 with the live Service Bus result.
+- [ ] Update ticket 27 with the Terraform plan, the static-secret check and
+      the apply result.
+- [ ] Update ticket 28 with the live Service Bus result from section 10.
 - [ ] Update `docs/mvp.md` and the release checklist only with observed
       evidence.
 - [ ] Delete `/tmp/stratum-aks.yaml`, `/tmp/stratum-rendered.yaml`,
