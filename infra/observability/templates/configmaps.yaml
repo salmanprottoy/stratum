@@ -1,0 +1,128 @@
+{{- if ne .Release.Namespace "observability" -}}
+{{- fail "stratum-observability must be installed in the observability namespace" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  labels:
+    {{- include "stratum-observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: otel-collector
+data:
+  config.yaml: |
+{{ .Files.Get "otel-collector.yaml" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  labels:
+    {{- include "stratum-observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: {{ .Values.prometheus.scrapeInterval }}
+      evaluation_interval: {{ .Values.prometheus.evaluationInterval }}
+
+    rule_files:
+      - /etc/prometheus/alerts.yaml
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["alertmanager.{{ .Release.Namespace }}.svc.cluster.local:9093"]
+
+    scrape_configs:
+      - job_name: ingest-api
+        metrics_path: /metrics
+        dns_sd_configs:
+          - names: ["{{ include "stratum-observability.appFullname" . }}-api-metrics.{{ .Values.apps.namespace }}.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            regex: '([^.]+)(?:\..*)?'
+            replacement: '$1'
+            target_label: service
+      - job_name: outbox-relay
+        metrics_path: /metrics
+        dns_sd_configs:
+          - names: ["{{ include "stratum-observability.appFullname" . }}-relay-metrics.{{ .Values.apps.namespace }}.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            regex: '([^.]+)(?:\..*)?'
+            replacement: '$1'
+            target_label: service
+      - job_name: ai-worker
+        metrics_path: /metrics
+        dns_sd_configs:
+          - names: ["{{ include "stratum-observability.appFullname" . }}-worker-metrics.{{ .Values.apps.namespace }}.svc.cluster.local"]
+            type: A
+            port: 9090
+        relabel_configs:
+          - source_labels: [__meta_dns_name]
+            regex: '([^.]+)(?:\..*)?'
+            replacement: '$1'
+            target_label: service
+      - job_name: otel-collector
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["otel-collector.{{ .Release.Namespace }}.svc.cluster.local:8889"]
+  alerts.yaml: |
+{{ .Files.Get "alerts.yaml" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  labels:
+    {{- include "stratum-observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+data:
+  alertmanager.yml: |
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: default
+      group_by: [alertname]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+    receivers:
+      - name: default
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  labels:
+    {{- include "stratum-observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grafana
+data:
+  default.yaml: |
+{{ .Files.Get "grafana-datasources.yaml" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  labels:
+    {{- include "stratum-observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grafana
+data:
+  default.yaml: |
+{{ .Files.Get "grafana-dashboards.yaml" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard
+  labels:
+    {{- include "stratum-observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grafana
+data:
+  stratum.json: |
+{{ .Files.Get "grafana-dashboard.json" | indent 4 }}
