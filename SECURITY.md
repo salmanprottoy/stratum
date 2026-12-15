@@ -36,9 +36,10 @@ endpoint, a reproduction, and the impact.
   commit SHAs. The `aks` environment should require reviewers and allow only
   `main`.
 - Terraform state uses the `azurerm` backend with Entra ID auth
-  (`use_azuread_auth = true`). The bootstrap disables shared-key access on the
-  state account. The state contains the PostgreSQL admin password, so access
-  is limited to the deploy principal and operators.
+  (`use_azuread_auth = true`). The bootstrap disables shared-key access and
+  blob public access on the state account, and sets any existing state
+  container to private. The state contains the PostgreSQL admin password, so
+  access is limited to the deploy principal and operators.
 - The deploy principal gets `AcrPush` on the registry and
   `Azure Kubernetes Service RBAC Cluster Admin` on the cluster. The bootstrap
   gives it `Contributor` and `User Access Administrator` on the deploy scope

@@ -291,13 +291,38 @@ Exit criteria:
 
 ## 4. Plan the infrastructure
 
+Before a plan that follows a workflow deployment, export
+`AZURE_DEPLOY_PRINCIPAL_OBJECT_ID` to the workflow principal's object ID (the
+repository variable of the same name). An empty `deploy_principal_id` makes the
+plan remove the workflow's `AcrPush` and AKS cluster-admin assignments. The
+operator's Azure CLI identity also needs `Storage Blob Data Contributor` on the
+state container; the bootstrap grants that role only to the deploy principal.
+The command block below sets the Terraform input and grants the signed-in
+operator that role once.
+
 ```bash
 umask 077
 cd infra/terraform/azure
+export SUBSCRIPTION_ID="${SUBSCRIPTION_ID:-$(az account show --query id -o tsv)}"
 export TF_STATE_RESOURCE_GROUP="REPLACE_WITH_STATE_RESOURCE_GROUP"
 export TF_STATE_STORAGE_ACCOUNT="REPLACE_WITH_STATE_STORAGE_ACCOUNT"
 export TF_STATE_CONTAINER="tfstate"
 export TF_STATE_KEY="stratum/azure.tfstate"
+export TF_VAR_deploy_principal_id="${AZURE_DEPLOY_PRINCIPAL_OBJECT_ID:-}"
+OPERATOR_OBJECT_ID="$(az ad signed-in-user show --query id -o tsv)"
+STATE_CONTAINER_ID="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${TF_STATE_RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/${TF_STATE_STORAGE_ACCOUNT}/blobServices/default/containers/${TF_STATE_CONTAINER}"
+if [ -z "$(az role assignment list \
+  --assignee "$OPERATOR_OBJECT_ID" \
+  --scope "$STATE_CONTAINER_ID" \
+  --role "Storage Blob Data Contributor" \
+  --query '[].id' -o tsv)" ]; then
+  az role assignment create \
+    --assignee-object-id "$OPERATOR_OBJECT_ID" \
+    --assignee-principal-type User \
+    --role "Storage Blob Data Contributor" \
+    --scope "$STATE_CONTAINER_ID" \
+    --output none
+fi
 terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
@@ -310,8 +335,11 @@ terraform plan -var-file=deploy.local.tfvars -out=/tmp/stratum.tfplan
 terraform show -no-color /tmp/stratum.tfplan > /tmp/stratum-tfplan.txt
 ```
 
-Use the state values printed by the bootstrap. The backend uses Entra ID auth;
-`terraform init` needs an Azure CLI login or the OIDC environment variables.
+Use the state values printed by the bootstrap. Leave
+`AZURE_DEPLOY_PRINCIPAL_OBJECT_ID` empty for a standalone manual deployment;
+there is no workflow deploy principal to preserve. The backend uses Entra ID
+auth; `terraform init` needs an Azure CLI login or the OIDC environment
+variables.
 
 Check the plan:
 
@@ -426,9 +454,14 @@ Expected:
 
 Connect kubectl:
 
+Install `kubelogin` and convert the kubeconfig to the Azure CLI login for this
+Entra-authenticated cluster:
+
 ```bash
+az aks install-cli --kubelogin-version v0.2.22
 az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER" \
   --overwrite-existing
+kubelogin convert-kubeconfig -l azurecli
 kubectl config current-context
 kubectl get nodes -o wide
 ```
@@ -623,8 +656,8 @@ helm upgrade --install stratum infra/helm/stratum \
 ```
 
 The pre-install hook runs `/migrate up`. The post-install hook seeds the
-tenant when `seed.enabled` is true. `--atomic` removes the release if the
-install fails.
+tenant when `seed.enabled` is true. `--atomic` removes a failed first install
+and rolls back a failed upgrade.
 
 Checks:
 
@@ -859,7 +892,8 @@ to fix an application error.
 
 | Trigger | Action | Data effect |
 |---|---|---|
-| Values are wrong and the install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
+| Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
+| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | One image tag is bad | Install the previous tags | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |

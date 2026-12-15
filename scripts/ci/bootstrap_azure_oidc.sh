@@ -142,6 +142,7 @@ fi
 az storage account update \
   --name "$STATE_STORAGE_ACCOUNT" \
   --resource-group "$STATE_RESOURCE_GROUP" \
+  --allow-blob-public-access false \
   --allow-shared-key-access true \
   --output none
 if ! az storage container show \
@@ -156,6 +157,13 @@ if ! az storage container show \
     --public-access off \
     --output none
 fi
+# Existing containers can still be public even when the account exists.
+az storage container set-permission \
+  --account-name "$STATE_STORAGE_ACCOUNT" \
+  --name "$STATE_CONTAINER" \
+  --public-access off \
+  --auth-mode key \
+  --output none
 disable_shared_key
 
 STATE_CONTAINER_ID="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${STATE_RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/${STATE_STORAGE_ACCOUNT}/blobServices/default/containers/${STATE_CONTAINER}"

@@ -27,7 +27,8 @@ The job:
    saved plan.
 4. Reads the Terraform outputs.
 5. Logs in to Azure with GitHub OIDC, pushes both `linux/amd64` images to ACR
-   with the commit SHA as the tag, and connects to AKS.
+   with the commit SHA as the tag, and connects to AKS with non-interactive
+   `kubelogin` Azure CLI authentication.
 6. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 7. Renders a private values overlay from the Terraform outputs and environment
    secrets, then runs `helm upgrade --install` with `--atomic`.
@@ -85,7 +86,9 @@ globally unique. The script also accepts:
 
 The script:
 
-- Creates the state resource group, storage account and container.
+- Creates the state resource group, storage account and private container. It
+  disables blob public access on the account and sets any existing container
+  to private.
 - Disables shared-key access on the state account. Terraform uses Entra ID
   auth.
 - Reuses `AZURE_CLIENT_ID` from the environment or the repository variable when
@@ -174,6 +177,23 @@ is no `-auto-approve` path.
 
 ## 4. Verify
 
+Before running the checks, open a fresh shell, log in, and set the values from
+the workflow run and Terraform outputs:
+
+```bash
+export GITHUB_SHA="<commit SHA from the workflow run>"
+export RESOURCE_GROUP="<resource_group output>"
+export CLUSTER_NAME="<cluster_name output>"
+export ACR_NAME="<acr_name output>"
+export NAMESPACE="<namespace output>"
+export RELEASE_NAME="<release_name output>"
+az login
+az aks install-cli --kubelogin-version v0.2.22
+az aks get-credentials --resource-group "$RESOURCE_GROUP" \
+  --name "$CLUSTER_NAME" --overwrite-existing
+kubelogin convert-kubeconfig -l azurecli
+```
+
 Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deployment.md):
 
 - Workflow run URL, commit SHA and environment approval.
@@ -198,7 +218,8 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
 The API has no Ingress. Use a port-forward for the live checks:
 
 ```bash
-kubectl -n stratum port-forward svc/stratum-stratum-api 8080:8080
+kubectl -n "$NAMESPACE" port-forward \
+  "svc/${RELEASE_NAME}-stratum-api" 8080:8080
 ```
 
 ## 5. Security model
@@ -216,17 +237,22 @@ kubectl -n stratum port-forward svc/stratum-stratum-api 8080:8080
   name. It uses an explicit client ID from the environment or repository
   variable, or creates a new app and prints the client ID.
 - **Remote state.** The `azurerm` backend uses Entra ID auth
-  (`use_azuread_auth = true`). The state account has shared-key access
-  disabled. The state contains the PostgreSQL admin password, so access is
-  limited to the deploy principal and operators.
+  (`use_azuread_auth = true`). The state account has shared-key access and blob
+  public access disabled, and the state container is private. The state
+  contains the PostgreSQL admin password, so access is limited to the deploy
+  principal and operators.
+- **Non-interactive AKS auth.** The workflow installs `kubelogin` and converts
+  the kubeconfig to `azurecli` login mode so `kubectl` uses the OIDC Azure CLI
+  session.
 - **Separate deploy roles.** Terraform grants the deploy principal `AcrPush`
   on the registry and `Azure Kubernetes Service RBAC Cluster Admin` on the
   cluster. The bootstrap grants `Contributor` and
   `User Access Administrator` on the deploy scope.
 - **Environment-scoped secrets.** `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY`
   and `OPENAI_API_KEY` are environment secrets, not repository secrets.
-- **Immutable images.** The commit SHA is the tag. A rerun of the same commit
-  reuses the tag; a new commit gets a new tag.
+- **Commit-tagged images.** The commit SHA is the tag. A rerun of the same
+  commit rebuilds and pushes the same tag, so the tag can point to replacement
+  content. Record the digest for each run; a new commit gets a new tag.
 - **Plan then apply.** The workflow saves the plan and applies that file. It
   does not apply an unreviewed fresh plan.
 
@@ -242,7 +268,8 @@ The workflow does not destroy resources. Choose the smallest rollback:
 | Trigger | Action |
 |---|---|
 | Bad application revision | `helm rollback <release> <revision> -n <namespace>` |
-| Bad values or failed install | `--atomic` removed the release; fix the values and rerun |
+| Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
+| Bad upgrade | `--atomic` rolls back to the previous successful revision; fix the values and rerun |
 | Bad image | Rerun the workflow on a commit with a good image, or install the previous tag |
 | Queue backlog or worker loop | Pause KEDA, stop the API, fix the worker |
 | Whole environment | Uninstall the chart, then `terraform destroy` with the remote backend |
@@ -256,11 +283,11 @@ when the old code works with the current schema. The migration hook is
 | Symptom | Check |
 |---|---|
 | Azure login fails | The federated credential subject must be `repo:<owner>/<repo>:environment:aks`; the environment must be `aks`; the issuer must be `https://token.actions.githubusercontent.com` |
-| Terraform backend 403 | The deploy principal needs `Storage Blob Data Contributor` on the state container; the backend needs `use_azuread_auth = true` |
+| Terraform backend 403 | The deploy principal and any local operator need `Storage Blob Data Contributor` on the state container; the backend needs `use_azuread_auth = true` |
 | ACR push 403 | The `AcrPush` assignment may still be propagating; check the ACR scope and the deploy principal object ID |
 | AKS `Forbidden` | The `Azure Kubernetes Service RBAC Cluster Admin` assignment may still be propagating; the workflow retries `kubectl get nodes` for five minutes |
 | KEDA does not scale | Check the `keda-operator` service account annotations, the KEDA federated credential and the queue role assignments |
-| Helm hook fails | Read the migrate and seed Job logs; `--atomic` removes the failed release |
+| Helm hook fails | Read the migrate and seed Job logs; `--atomic` removes a failed first install and rolls back a failed upgrade |
 | Preflight fails | A repository variable or environment secret is missing; the error names it without printing the value |
 
 ## 8. Known limits
@@ -281,8 +308,9 @@ when the old code works with the current schema. The migration hook is
   identities and narrow the scope for production.
 - The seed key is stored in the Helm release Secret and the seed Job. Delete
   the Job after the first run; key rotation is parked.
-- The workflow always builds a new image for the selected commit. Use Helm
-  rollback for an application rollback.
+- The workflow always builds a new image for the selected commit. The commit
+  SHA tag is not immutable; a rerun of the same commit can overwrite it. Record
+  the digest for evidence. Use Helm rollback for an application rollback.
 
 ## Related documents
 
