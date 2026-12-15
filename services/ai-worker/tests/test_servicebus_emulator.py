@@ -44,6 +44,15 @@ def envelope_body(event: DocumentUploaded) -> bytes:
     ).encode()
 
 
+def normalized_properties(properties: dict | None) -> dict:
+    """Decode emulator application properties that come back as bytes."""
+
+    def text(value):
+        return value.decode() if isinstance(value, bytes) else value
+
+    return {text(key): text(value) for key, value in (properties or {}).items()}
+
+
 def bus_message(event: DocumentUploaded) -> ServiceBusMessage:
     return ServiceBusMessage(
         envelope_body(event),
@@ -181,7 +190,7 @@ async def test_busy_retry_completes_original_and_schedules_fresh_copy() -> None:
             assert str(raw_copy.correlation_id) == event.correlation_id
             assert raw_copy.content_type == "application/json"
             assert raw_copy.subject == EVENT_TYPE
-            assert dict(raw_copy.application_properties or {}) == {
+            assert normalized_properties(raw_copy.application_properties) == {
                 "event_type": EVENT_TYPE,
                 "tenant_id": str(event.tenant_id),
                 "traceparent": event.traceparent,
