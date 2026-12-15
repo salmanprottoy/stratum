@@ -23,6 +23,48 @@ app.kubernetes.io/name: {{ include "stratum.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* Container security context. The numeric user matches the image
+Dockerfile: ingest-api is distroless nonroot (65532) and ai-worker creates
+user stratum (10001). kubelet cannot verify a named user against runAsNonRoot. */}}
+{{- define "stratum.apiContainerSecurityContext" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities:
+  drop: ["ALL"]
+runAsUser: 65532
+runAsGroup: 65532
+{{- end -}}
+
+{{- define "stratum.workerContainerSecurityContext" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities:
+  drop: ["ALL"]
+runAsUser: 10001
+runAsGroup: 10001
+{{- end -}}
+
+{{/* KEDA runs in its own namespace, so a short service name does not resolve
+from it. Qualify each Kafka broker host with the release namespace unless the
+host is already an FQDN. */}}
+{{- define "stratum.kedaKafkaBrokers" -}}
+{{- $hosts := list -}}
+{{- range splitList "," (trim .Values.broker.kafka.brokers) -}}
+{{- $host := trim . -}}
+{{- $parts := splitList ":" $host -}}
+{{- if contains "." (index $parts 0) -}}
+{{- $hosts = append $hosts $host -}}
+{{- else -}}
+{{- $port := "" -}}
+{{- if gt (len $parts) 1 -}}
+{{- $port = printf ":%s" (index $parts 1) -}}
+{{- end -}}
+{{- $hosts = append $hosts (printf "%s.%s.svc.cluster.local%s" (index $parts 0) $.Release.Namespace $port) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $hosts -}}
+{{- end -}}
+
 {{- define "stratum.env" -}}
 - name: BROKER_BACKEND
   value: {{ .Values.broker.backend | quote }}

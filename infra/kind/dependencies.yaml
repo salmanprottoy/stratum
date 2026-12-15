@@ -142,8 +142,10 @@ spec:
             - --check=false
             - --kafka-addr
             - PLAINTEXT://0.0.0.0:9092
+            # Advertise the namespaced FQDN: the KEDA operator runs in the
+            # keda namespace and cannot resolve the short service name.
             - --advertise-kafka-addr
-            - PLAINTEXT://redpanda:9092
+            - PLAINTEXT://redpanda.stratum.svc.cluster.local:9092
           ports:
             - containerPort: 9092
           readinessProbe:
@@ -180,8 +182,11 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - >-
+              # KEDA caps the lag metric at partitions x lagThreshold, so the
+              # document topic needs enough partitions for maxReplicaCount.
               rpk topic create documents.uploaded.v1
               documents.uploaded.v1.retry documents.uploaded.v1.dlq
+              --partitions 5 --replicas 1
               --brokers redpanda:9092 || true;
               rpk topic alter-config documents.uploaded.v1.dlq
               --set retention.ms=2592000000 --brokers redpanda:9092
