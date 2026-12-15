@@ -388,9 +388,14 @@ def _relabel_maps_service(job_block: str) -> bool:
     if not block:
         return False
     for item in _list_items(block.splitlines()):
-        if re.search(
-            r"source_labels:\s*\[[^\]]*__meta_dns_name[^\]]*\]", item
-        ) and re.search(r"target_label:\s*service\b", item):
+        if (
+            re.search(
+                r"source_labels:\s*\[[^\]]*__meta_dns_name[^\]]*\]", item
+            )
+            and re.search(r"target_label:\s*service\b", item)
+            and re.search(r"regex:\s*[\"']?[^\n]*\[\^\.\]\+", item)
+            and re.search(r"replacement:\s*[\"']?\$1\b", item)
+        ):
             return True
     return False
 
@@ -450,7 +455,7 @@ def check_app_scrape_jobs(prometheus_config: str) -> List[str]:
                 )
         if not _relabel_maps_service(block):
             errors.append(
-                f"ConfigMap prometheus-config: job {job}: relabel_configs must map __meta_dns_name to service"
+                f"ConfigMap prometheus-config: job {job}: relabel_configs must map __meta_dns_name to the short service name"
             )
     return errors
 

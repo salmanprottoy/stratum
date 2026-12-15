@@ -55,6 +55,8 @@ data:
             port: 9090
         relabel_configs:
           - source_labels: [__meta_dns_name]
+            regex: '([^.]+)(?:\..*)?'
+            replacement: '$1'
             target_label: service
       - job_name: outbox-relay
         dns_sd_configs:
@@ -63,6 +65,8 @@ data:
             port: 9090
         relabel_configs:
           - source_labels: [__meta_dns_name]
+            regex: '([^.]+)(?:\..*)?'
+            replacement: '$1'
             target_label: service
       - job_name: ai-worker
         dns_sd_configs:
@@ -71,6 +75,8 @@ data:
             port: 9090
         relabel_configs:
           - source_labels: [__meta_dns_name]
+            regex: '([^.]+)(?:\..*)?'
+            replacement: '$1'
             target_label: service
       - job_name: otel-collector
         static_configs:
@@ -1125,6 +1131,21 @@ metadata:
     def test_ingest_api_job_requires_service_relabel(self):
         render = mutate_job(
             BASE_OBS_RENDER, "ingest-api", "relabel_configs:", "relabel_disabled:"
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("job ingest-api" in error and "service" in error for error in errors),
+            errors,
+        )
+
+    def test_relabel_must_strip_dns_suffix_from_service(self):
+        render = mutate_job(
+            BASE_OBS_RENDER,
+            "ingest-api",
+            "            regex: '([^.]+)(?:\\..*)?'\n            replacement: '$1'\n",
+            "",
         )
         errors = check_observability.check_observability_render(
             render, BASE_VALUES
