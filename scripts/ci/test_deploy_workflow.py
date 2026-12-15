@@ -191,6 +191,53 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("commit SHA" in error for error in errors), errors)
 
+    def test_workflow_requires_observability_deploy(self):
+        text = self.mutate(
+            "      - name: Deploy observability stack\n",
+            "      - name: Deploy other stack\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("observability" in error.lower() for error in errors), errors
+        )
+
+    def test_workflow_requires_observability_atomic_release(self):
+        text = self.mutate(
+            """\
+            --namespace observability \\
+            --create-namespace \\
+            --set apps.namespace="$NAMESPACE" \\
+            --set apps.releaseName="$RELEASE_NAME" \\
+            --atomic \\
+""",
+            """\
+            --namespace observability \\
+            --create-namespace \\
+            --set apps.namespace="$NAMESPACE" \\
+            --set apps.releaseName="$RELEASE_NAME" \\
+            --wait \\
+""",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(any("atomic" in error for error in errors), errors)
+
+    def test_workflow_deploys_observability_before_app(self):
+        text = read(WORKFLOW)
+        start = text.find("      - name: Deploy observability stack")
+        app = text.find('helm upgrade --install "$RELEASE_NAME" infra/helm/stratum')
+        self.assertNotEqual(-1, start, "observability step is missing")
+        self.assertLess(start, app, "observability must deploy before the app chart")
+
+    def test_workflow_requires_observability_verification(self):
+        text = self.mutate(
+            "      - name: Verify observability\n",
+            "      - name: Verify other\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("Verify observability" in error for error in errors), errors
+        )
+
 
 class BootstrapTest(unittest.TestCase):
     def mutate(self, old: str, new: str) -> str:

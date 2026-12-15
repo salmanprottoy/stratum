@@ -13,7 +13,7 @@ follow-up. `make check`, `make test-integration`, `make test-e2e` and
 recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
 The kind/KEDA run, Terraform apply, a live Service Bus run and AKS deployment
 are parked after the MVP. A manual GitHub OIDC deploy workflow now exists; it
-has not run against Azure. See
+also deploys the AKS observability stack. It has not run against Azure. See
 [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
 
 **Release:** [v0.1.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
@@ -83,10 +83,19 @@ The chart runs migrations as a pre-install hook and seeds `demo` /
 [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md)
 has the one-time bootstrap and the manual `deploy` workflow. The workflow
 builds and pushes both images to ACR, plans and applies Terraform with remote
-state, installs KEDA 2.21.1, and deploys the chart with an atomic Helm release.
-It uses GitHub OIDC and the `aks` environment; there is no static Azure
-credential. The workflow has not run against Azure yet. The manual break-glass
-path is [`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
+state, installs the observability stack, installs KEDA 2.21.1, and deploys the
+chart with an atomic Helm release. It uses GitHub OIDC and the `aks`
+environment; there is no static Azure credential. The workflow has not run
+against Azure yet. The manual break-glass path is
+[`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
+
+The observability chart in `infra/observability` deploys the OpenTelemetry
+collector, Jaeger, Prometheus with the SLO rules from `alerts.yaml`,
+Alertmanager, and Grafana with the `Stratum pipeline` dashboard. The collector
+Service is `otel-collector.observability.svc.cluster.local:4317`, which matches
+`values-aks.yaml`. The stack has no Ingress; use `kubectl port-forward` to open
+Prometheus, Alertmanager, Grafana or Jaeger. Alertmanager has no external
+notification receiver by default.
 
 ## API
 
@@ -231,8 +240,10 @@ sets a 30-day default message TTL, so its dead letters expire too.
   this repository. The worker identity needs both `Azure Service Bus Data
   Receiver` and `Azure Service Bus Data Sender` on the queue. The sender role
   is required for busy reschedules.
-- The GitHub OIDC deploy workflow and bootstrap have not run against Azure.
-  Live AKS evidence remains open in ticket 34.
+- The GitHub OIDC deploy workflow, bootstrap and AKS observability stack have
+  not run against Azure. Live AKS evidence remains open in ticket 34.
+  Prometheus and Jaeger use emptyDir storage, and Alertmanager has no external
+  notification receiver.
 - `stratum-dlq` supports the Kafka backend. A native Service Bus DLQ is read
   and replayed from the Azure portal or Service Bus Explorer.
 - The search SLO measures API time. The embedding-provider call is measured

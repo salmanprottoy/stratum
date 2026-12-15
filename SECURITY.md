@@ -50,6 +50,10 @@ endpoint, a reproduction, and the impact.
 - `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY` and `OPENAI_API_KEY` are GitHub
   environment secrets, not repository secrets. The workflow does not echo
   them.
+- The AKS observability stack uses ClusterIP Services with no Ingress. Grafana
+  disables anonymous access and sign-up. Its admin password is generated into
+  the `grafana-admin` Kubernetes Secret on first install unless an operator
+  sets `grafana.adminPassword`; no admin password is in git.
 
 ## Failure handling
 
@@ -65,9 +69,11 @@ endpoint, a reproduction, and the impact.
 
 - No rate limiting per tenant yet.
 - No request-body virus scanning.
-- The local Grafana is anonymous with the default password.
+- The local Grafana is anonymous with the default password. The AKS Grafana
+  disables anonymous access.
 - The v0.1.0 threat model does not include a malicious broker.
-- The GitHub OIDC deploy workflow and bootstrap have not run against Azure.
+- The GitHub OIDC deploy workflow, bootstrap and AKS observability stack have
+  not run against Azure. Alertmanager has no external notification receiver.
   The deploy principal has broad subscription roles; split plan and apply
   identities and review the role scope for production.
 - There is no image scan before the ACR push.
