@@ -1239,6 +1239,26 @@ class WorkflowSafetyTest(unittest.TestCase):
         errors = check_deploy_safety.check_workflow_text(text)
         self.assertTrue(any("--max-time" in error for error in errors), errors)
 
+    def test_workflow_curl_timeout_checked_in_block_scalar_variants(self) -> None:
+        base = read(WORKFLOW)
+        obs_start = base.index("      - name: Verify observability\n")
+        marker = "        run: |\n"
+        run_at = base.index(marker, obs_start)
+        timed = "          curl -fsS --max-time 5 http://127.0.0.1:19090/-/ready >/dev/null\n"
+        untimed = "          curl -fsS http://127.0.0.1:19090/-/ready >/dev/null\n"
+        self.assertIn(timed, base)
+        for variant in ("|-", "|+", ">", ">-", ">+"):
+            with self.subTest(variant=variant):
+                header = base[:run_at] + f"        run: {variant}\n" + base[run_at + len(marker):]
+                self.assertEqual(
+                    [], check_deploy_safety.check_workflow_text(header)
+                )
+                mutated = header.replace(timed, untimed, 1)
+                errors = check_deploy_safety.check_workflow_text(mutated)
+                self.assertTrue(
+                    any("--max-time" in error for error in errors), errors
+                )
+
     def test_commented_out_workflow_safeguards_are_rejected(self) -> None:
         cases = (
             (
