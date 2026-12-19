@@ -4,7 +4,7 @@
 
 **Blocked by:** 07, 09, 16, 19, 30
 
-**Status:** ready-for-human
+**Status:** done
 
 **Verification:** Tests were written before the implementation and failed first: Go tests failed with undefined limit types and fields (`app.RateLimiter`, `domain.UploadQuota`, config and HTTP fields) and the Python suite failed with `ModuleNotFoundError: No module named 'stratum_worker.spend'`. The API uses PostgreSQL so all replicas share the same rate-limit window and quota check. The worker and API share the AI spend ledger.
 
@@ -16,6 +16,8 @@ On 2026-12-19:
 - Review pass 2: checked the first monthly reservation against the cap in the Go and Python stores; stopped an older rate window from resetting a newer count; kept reservations on permanent embedding errors and settled transient failures with detached context; accumulated provider retry usage and retained conservative charges when usage is unknown; aligned Go USD rounding with the worker half-up rule; made token cost overflow-safe; documented the authentication boundary for unauthenticated traffic.
 - Review pass 3: addressed fresh CodeRabbit findings: search now reserves for the OpenAI retry budget; transport and body-read failures preserve conservative charges; unexpected provider exceptions keep reservations; non-finite and partial provider usage falls back to conservative accounting; USD parsing uses exact half-up rounding; rate-limit reset excludes store latency; cap-failed documents can be reclaimed after budget recovery; documented zero-budget/zero-price behavior, Helm upgrade application and rollout/rollback limits.
 - Audit refinements: added a named retry-embedder interface, overflow-safe retry reservation multiplication, and a shared `AI_SPEND_CAP_EXCEEDED` constant for the worker pipeline and reclaim query.
+
+PR #25 was merged into `main` on 2026-12-19 (`e2f076f`); every acceptance check ran and passed locally or in CI.
 
 - [x] A tenant gets `429 rate_limited` with `Retry-After` and rate-limit headers after the configured request limit; other tenants are unaffected and the window resets.
 - [x] A new upload gets `429 upload_quota_exceeded` when the tenant reaches its document or stored-byte quota; an idempotent replay still returns 200 and deleting a document frees quota. Other tenants are unaffected.
