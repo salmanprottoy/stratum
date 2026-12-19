@@ -15,7 +15,7 @@ jobs:
     name: deploy to AKS
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     environment:
       name: aks
     permissions:
@@ -249,17 +249,6 @@ jobs:
             --terraform-output "$RUNNER_TEMP/stratum-tf-outputs.json" \
             --output "$RUNNER_TEMP/stratum-aks-values.json"
 
-      - name: Reserve job time for smoke and recovery
-        run: |
-          set -euo pipefail
-          started="${DEPLOY_JOB_STARTED_AT:?job start timestamp is missing}"
-          now="$(date -u +%s)"
-          remaining=$(( 5400 - (now - started) ))
-          if [ "$remaining" -lt 3300 ]; then
-            echo "::error::fewer than 55 minutes remain in the 90-minute deploy job; refusing to deploy without upgrade, smoke and recovery time" >&2
-            exit 1
-          fi
-
       - name: Record application release state
         run: |
           set -euo pipefail
@@ -277,20 +266,38 @@ jobs:
             echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"
           fi
 
+      - name: Reserve job time for smoke and recovery
+        run: |
+          set -euo pipefail
+          job_limit=120
+          deploy_limit=35
+          smoke_limit=12
+          rollback_limit=25
+          cleanup_margin=3
+          reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))
+          started="${DEPLOY_JOB_STARTED_AT:?job start timestamp is missing}"
+          now="$(date -u +%s)"
+          elapsed=$(( now - started ))
+          if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then
+            echo "::error::fewer than ${reserve} minutes remain in the ${job_limit}-minute deploy job; refusing to deploy without upgrade, smoke and recovery time" >&2
+            exit 1
+          fi
+
       - name: Deploy chart
         id: deploy_chart
         timeout-minutes: 35
         run: |
           set -euo pipefail
-          helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
+          UPGRADE_OUTPUT="$(helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
             --namespace "$NAMESPACE" \
             --create-namespace \
             -f infra/helm/stratum/values-aks.yaml \
             -f "$RUNNER_TEMP/stratum-aks-values.json" \
             --atomic \
-            --timeout 15m
+            --timeout 15m)"
+          printf '%s\n' "$UPGRADE_OUTPUT"
           APP_DEPLOYED_REVISION=unknown
-          if APP_DEPLOYED_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py latest-revision)" && [[ "$APP_DEPLOYED_REVISION" =~ ^[0-9]+$ ]]; then
+          if APP_DEPLOYED_REVISION="$(printf '%s\n' "$UPGRADE_OUTPUT" | python3 scripts/ci/helm_state.py upgrade-revision)" && [[ "$APP_DEPLOYED_REVISION" =~ ^[0-9]+$ ]]; then
             if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then
               APP_DEPLOYED_REVISION=unknown
               echo "::warning::deployed Helm revision does not follow the pre-deploy baseline; automatic rollback will be skipped"
@@ -301,10 +308,16 @@ jobs:
           fi
           echo "APP_DEPLOYED_REVISION=$APP_DEPLOYED_REVISION" >> "$GITHUB_ENV"
           APP_MIGRATIONS_APPLIED=unknown
-          if MIGRATE_LOGS="$(kubectl -n "$NAMESPACE" logs "job/${RELEASE_NAME}-stratum-migrate" 2>/dev/null)"; then
-            if ! APP_MIGRATIONS_APPLIED="$(printf '%s\n' "$MIGRATE_LOGS" | python3 scripts/ci/helm_state.py migration-state)" || [ -z "$APP_MIGRATIONS_APPLIED" ]; then
-              APP_MIGRATIONS_APPLIED=unknown
-            fi
+          MIGRATE_LOGS=""
+          MIGRATE_STATUS=0
+          if ! MIGRATE_LOGS="$(kubectl -n "$NAMESPACE" logs "job/${RELEASE_NAME}-stratum-migrate" 2>/dev/null)"; then
+            MIGRATE_STATUS=1
+          fi
+          if ! APP_MIGRATIONS_APPLIED="$(printf '%s\n' "$MIGRATE_LOGS" | python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS")"; then
+            APP_MIGRATIONS_APPLIED=unknown
+          fi
+          if [ -z "$APP_MIGRATIONS_APPLIED" ]; then
+            APP_MIGRATIONS_APPLIED=unknown
           fi
           echo "APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED" >> "$GITHUB_ENV"
 
@@ -354,24 +367,29 @@ jobs:
             echo "error: deployed revision is unknown; refusing automatic rollback; inspect helm history" >&2
             exit 1
           fi
-          if ! CURRENT_APP_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py latest-revision)"; then
-            echo "error: cannot read the current Helm release revision; refusing automatic rollback" >&2
-            exit 1
-          fi
-          if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then
-            echo "error: Helm release revision changed from $APP_DEPLOYED_REVISION to ${CURRENT_APP_REVISION:-unknown}; refusing to overwrite another operator's release" >&2
-            exit 1
-          fi
+          check_owned_revision() {
+            if ! CURRENT_APP_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py latest-revision)"; then
+              echo "error: cannot read the current Helm release revision; refusing automatic rollback" >&2
+              exit 1
+            fi
+            if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then
+              echo "error: Helm release revision changed from $APP_DEPLOYED_REVISION to ${CURRENT_APP_REVISION:-unknown}; refusing to overwrite another operator's release" >&2
+              exit 1
+            fi
+          }
+          check_owned_revision
           if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
             if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then
               echo "error: migrations were applied or could not be confirmed; verify schema compatibility and roll back manually" >&2
               exit 1
             fi
+            check_owned_revision
             helm rollback "$RELEASE_NAME" "$APP_ROLLBACK_REVISION" -n "$NAMESPACE" --wait --timeout 10m
             helm status "$RELEASE_NAME" -n "$NAMESPACE" >/dev/null
             kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-api" --timeout=5m
             kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-relay" --timeout=5m
           elif [ "$APP_ROLLBACK_REVISION" = "uninstall" ]; then
+            check_owned_revision
             helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" --wait --timeout 10m
           else
             echo "error: unsupported APP_ROLLBACK_REVISION value: $APP_ROLLBACK_REVISION" >&2

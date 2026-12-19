@@ -2,11 +2,12 @@ import contextlib
 import io
 import json
 import unittest
+from typing import List, Tuple
 
 import helm_state
 
 
-def run_cli(args, stdin: str = ""):
+def run_cli(args: List[str], stdin: str = "") -> Tuple[int, str, str]:
     stdout = io.StringIO()
     stderr = io.StringIO()
     old_stdin = helm_state.sys.stdin
@@ -71,6 +72,29 @@ class HelmStateTest(unittest.TestCase):
             with self.subTest(logs=logs):
                 self.assertEqual(expected, helm_state.migration_state(logs.splitlines()))
 
+    def test_upgrade_revision_parses_table_and_json(self) -> None:
+        table = (
+            "NAME: stratum\n"
+            "LAST DEPLOYED: today\n"
+            "NAMESPACE: stratum\n"
+            "STATUS: deployed\n"
+            "REVISION: 7\n"
+        )
+        self.assertEqual(7, helm_state.upgrade_revision(table))
+        self.assertEqual(4, helm_state.upgrade_revision('{"revision": 4}'))
+        with self.assertRaises(ValueError):
+            helm_state.upgrade_revision("NAME: stratum\nSTATUS: deployed\n")
+        with self.assertRaises(ValueError):
+            helm_state.upgrade_revision('{"revision": 0}')
+
+    def test_migration_record_handles_failed_and_successful_lookup(self) -> None:
+        logs = ['{"msg":"migrations applied","versions":[]}']
+        self.assertEqual("unknown", helm_state.migration_record(logs, 1))
+        self.assertEqual("false", helm_state.migration_record(logs, 0))
+        self.assertEqual(
+            "unknown", helm_state.migration_record(["not json"], 0)
+        )
+
     def test_cli_migration_state(self) -> None:
         code, out, err = run_cli(
             ["migration-state"],
@@ -78,6 +102,22 @@ class HelmStateTest(unittest.TestCase):
         )
         self.assertEqual(0, code, err)
         self.assertEqual("false", out)
+
+    def test_cli_migration_record_failed_status(self) -> None:
+        code, out, err = run_cli(
+            ["migration-record", "--status", "1"],
+            '{"msg":"migrations applied","versions":["0001_init"]}\n',
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("unknown", out)
+
+    def test_cli_upgrade_revision(self) -> None:
+        code, out, err = run_cli(
+            ["upgrade-revision"],
+            "NAME: stratum\nREVISION: 5\n",
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("5", out)
 
     def test_cli_invalid_release_list_fails(self) -> None:
         code, out, err = run_cli(["release-live", "--release", "stratum"], "{bad")

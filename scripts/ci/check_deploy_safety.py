@@ -90,75 +90,98 @@ def _brace_body(text: str, open_index: int) -> Optional[str]:
     return None
 
 
-def _strip_hcl_heredocs(text: str) -> str:
-    """Blank HCL heredoc bodies while keeping line structure and openers."""
-    lines = text.splitlines(keepends=True)
-    opener = re.compile(r'<<-?\s*"?([A-Za-z_][A-Za-z0-9_-]*)"?')
-    result: List[str] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        result.append(line)
-        index += 1
-        match = opener.search(line)
-        if match is None:
-            continue
-        delimiter = match.group(1)
-        indented = "<<-" in match.group(0)
-        while index < len(lines):
-            body_line = lines[index]
-            index += 1
-            candidate = body_line.strip() if indented else body_line.rstrip("\r\n")
-            result.append("\n" if body_line.endswith("\n") else "")
-            if candidate == delimiter:
-                break
-    return "".join(result)
-
-
-def _strip_hcl_comments(text: str) -> str:
-    """Remove HCL comments while keeping strings and line structure."""
+def _strip_hcl(text: str) -> str:
+    """Blank HCL comments and heredoc bodies in one lexical pass."""
     result: List[str] = []
     index = 0
     length = len(text)
     while index < length:
         char = text[index]
         if char == '"':
-            start = index
+            result.append(char)
             index += 1
             while index < length:
-                if text[index] == "\\":
-                    index += 2
-                    continue
-                if text[index] == '"':
-                    index += 1
-                    break
+                inner = text[index]
+                result.append(inner)
                 index += 1
-            result.append(text[start:index])
+                if inner == "\\" and index < length:
+                    result.append(text[index])
+                    index += 1
+                    continue
+                if inner == '"':
+                    break
             continue
         if char == "#" or (
             char == "/" and index + 1 < length and text[index + 1] == "/"
         ):
-            newline = text.find("\n", index)
-            if newline == -1:
-                break
-            result.append("\n")
-            index = newline + 1
+            while index < length and text[index] != "\n":
+                result.append(" ")
+                index += 1
             continue
         if char == "/" and index + 1 < length and text[index + 1] == "*":
-            end = text.find("*/", index + 2)
-            if end == -1:
-                block = text[index:]
-                index = length
-            else:
-                block = text[index : end + 2]
-                index = end + 2
-            result.append(
-                "".join("\n" if item == "\n" else " " for item in block)
-            )
+            result.append(" ")
+            result.append(" ")
+            index += 2
+            while index < length:
+                if text[index] == "*" and index + 1 < length and text[index + 1] == "/":
+                    result.append(" ")
+                    result.append(" ")
+                    index += 2
+                    break
+                result.append("\n" if text[index] == "\n" else " ")
+                index += 1
             continue
+        if char == "<" and index + 1 < length and text[index + 1] == "<":
+            cursor = index + 2
+            indented = False
+            if cursor < length and text[cursor] == "-":
+                indented = True
+                cursor += 1
+            if cursor < length and (text[cursor].isalpha() or text[cursor] == "_"):
+                start = cursor
+                cursor += 1
+                while cursor < length and (
+                    text[cursor].isalnum() or text[cursor] in "_-"
+                ):
+                    cursor += 1
+                delimiter = text[start:cursor]
+                result.append(text[index:cursor])
+                index = cursor
+                while index < length and text[index] != "\n":
+                    if text[index] == "#" or (
+                        text[index] == "/"
+                        and index + 1 < length
+                        and text[index + 1] == "/"
+                    ):
+                        while index < length and text[index] != "\n":
+                            result.append(" ")
+                            index += 1
+                        break
+                    result.append(text[index])
+                    index += 1
+                if index < length:
+                    result.append("\n")
+                    index += 1
+                while index < length:
+                    line_end = text.find("\n", index)
+                    if line_end == -1:
+                        line_end = length
+                    line = text[index:line_end]
+                    candidate = (
+                        line.strip() if indented else line.rstrip("\r")
+                    )
+                    result.append("\n" if line_end < length else "")
+                    index = line_end + 1 if line_end < length else length
+                    if candidate == delimiter:
+                        break
+                continue
         result.append(char)
         index += 1
     return "".join(result)
+
+
+def _strip_hcl_comments(text: str) -> str:
+    return _strip_hcl(text)
 
 
 def _blocks(text: str, pattern: re.Pattern[str]) -> Dict[str, str]:
@@ -207,8 +230,8 @@ def _has_prevent_destroy(body: str) -> bool:
 
 def check_terraform_text(main_text: str, variables_text: str) -> List[str]:
     errors: List[str] = []
-    main_text = _strip_hcl_heredocs(_strip_hcl_comments(main_text))
-    variables_text = _strip_hcl_heredocs(_strip_hcl_comments(variables_text))
+    main_text = _strip_hcl(main_text)
+    variables_text = _strip_hcl(variables_text)
     resources = _resource_blocks(main_text)
     variables = _variable_blocks(variables_text)
 
@@ -388,17 +411,27 @@ def _logical_shell_lines(text: str) -> List[str]:
     """Join shell line continuations and return non-empty executable lines."""
     result: List[str] = []
     current = ""
+    base_indent = ""
     for raw_line in _shell_code(text).splitlines():
-        stripped = raw_line.strip()
-        current = f"{current} {stripped}".strip() if current else stripped
+        if not current:
+            stripped = raw_line.lstrip(" \t")
+            base_indent = raw_line[: len(raw_line) - len(stripped)]
+            current = stripped
+        else:
+            if raw_line.startswith(base_indent):
+                raw_line = raw_line[len(base_indent) :]
+            current += raw_line
         if current.endswith("\\"):
-            current = current[:-1].rstrip() + " "
+            current = current[:-1]
             continue
-        if current:
-            result.append(current)
+        line = current.strip()
+        if line:
+            result.append(line)
         current = ""
-    if current.strip():
-        result.append(current.strip())
+        base_indent = ""
+    line = current.strip()
+    if line:
+        result.append(line)
     return result
 
 
@@ -567,8 +600,20 @@ def _commands_in(text: str) -> Iterator[List[str]]:
         for tokens in _shell_command_tokens(line):
             yield tokens
         for inner in _command_substitutions(line):
-            for inner_line in _logical_shell_lines(inner):
-                yield from _shell_command_tokens(inner_line)
+            yield from _commands_in(inner)
+
+
+def _has_valid_nonzero_exit(text: str) -> bool:
+    for line in _logical_shell_lines(text):
+        for tokens in _shell_command_tokens(line):
+            if len(tokens) >= 2 and tokens[0] == "exit":
+                try:
+                    status = int(tokens[1])
+                except ValueError:
+                    continue
+                if 1 <= status <= 255:
+                    return True
+    return False
 
 
 def _option_values(tokens: List[str], option: str) -> List[Optional[str]]:
@@ -682,9 +727,9 @@ def check_bootstrap_text(text: str) -> List[str]:
                 "--query \"[?id=='${STATE_LOCK_ID}'].level | [0]\""
             )
         branch = command.split("then", 1)[1] if "then" in command else ""
-        if not re.search(r"\bexit\s+[1-9][0-9]*\b", branch):
+        if not _has_valid_nonzero_exit(branch):
             errors.append(
-                "bootstrap: az lock list failure branch must exit nonzero"
+                "bootstrap: az lock list failure branch must exit nonzero with a supported status"
             )
     group_lookup = re.search(
         r'if !\s+STATE_GROUP_ID="\$\(az group show'
@@ -707,9 +752,9 @@ def check_bootstrap_text(text: str) -> List[str]:
                 "bootstrap: state resource group ID lookup must use --query id"
             )
         branch = command.split("then", 1)[1] if "then" in command else ""
-        if not re.search(r"\bexit\s+[1-9][0-9]*\b", branch):
+        if not _has_valid_nonzero_exit(branch):
             errors.append(
-                "bootstrap: az group show failure branch must exit nonzero"
+                "bootstrap: az group show failure branch must exit nonzero with a supported status"
             )
     lock_id_definition = (
         'STATE_LOCK_ID="${STATE_GROUP_ID}/providers/'
@@ -733,103 +778,46 @@ def check_bootstrap_text(text: str) -> List[str]:
     return errors
 
 
-CURL_RE = re.compile(r"(?<![A-Za-z0-9_.-])curl(?![A-Za-z0-9_.-])")
-
-
-def _curl_args(line: str, start: int) -> List[str]:
-    args: List[str] = []
-    current: Optional[str] = None
-    index = start
-    length = len(line)
-
-    def finish() -> None:
-        nonlocal current
-        if current is not None:
-            args.append(current)
-            current = None
-
-    while index < length:
-        char = line[index]
-        if char in " \t":
-            finish()
-            index += 1
-            continue
-        if char in ";|&<>)":
-            finish()
-            break
-        if char == "'":
-            index += 1
-            value: List[str] = []
-            while index < length and line[index] != "'":
-                value.append(line[index])
-                index += 1
-            current = (current or "") + "".join(value)
-            index += 1
-            continue
-        if char == '"':
-            index += 1
-            value = []
-            while index < length:
-                if line[index] == "\\" and index + 1 < length:
-                    value.append(line[index + 1])
-                    index += 2
-                    continue
-                if line[index] == '"':
-                    break
-                value.append(line[index])
-                index += 1
-            current = (current or "") + "".join(value)
-            index += 1
-            continue
-        if char == "\\" and index + 1 < length:
-            current = (current or "") + line[index + 1]
-            index += 2
-            continue
-        current = (current or "") + char
-        index += 1
-    finish()
-    return args
-
-
 def _curl_timeout_errors(label: str, text: str) -> List[str]:
     errors: List[str] = []
-    for line in _logical_shell_lines(text):
-        for match in CURL_RE.finditer(line):
-            args = _curl_args(line, match.end())
-            invalid = False
-            values = 0
-            index = 0
-            while index < len(args):
-                arg = args[index]
-                raw: Optional[str] = None
-                if arg == "--max-time":
-                    if index + 1 < len(args):
-                        raw = args[index + 1]
-                        index += 2
-                    else:
-                        invalid = True
-                        index += 1
-                elif arg.startswith("--max-time="):
-                    raw = arg.split("=", 1)[1]
-                    index += 1
+    for tokens in _commands_in(text):
+        if not tokens or tokens[0] != "curl":
+            continue
+        args = tokens[1:]
+        invalid = False
+        values = 0
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            raw: Optional[str] = None
+            if arg == "--max-time":
+                if index + 1 < len(args):
+                    raw = args[index + 1]
+                    index += 2
                 else:
+                    invalid = True
                     index += 1
-                    continue
-                if raw is None:
-                    invalid = True
-                    continue
-                values += 1
-                try:
-                    seconds = float(raw)
-                except ValueError:
-                    invalid = True
-                    continue
-                if not math.isfinite(seconds) or seconds <= 0:
-                    invalid = True
-            if invalid or values == 0:
-                errors.append(
-                    f"{label}: curl request must set a positive --max-time: {line}"
-                )
+            elif arg.startswith("--max-time="):
+                raw = arg.split("=", 1)[1]
+                index += 1
+            else:
+                index += 1
+                continue
+            if raw is None:
+                invalid = True
+                continue
+            values += 1
+            try:
+                seconds = float(raw)
+            except ValueError:
+                invalid = True
+                continue
+            if not math.isfinite(seconds) or seconds <= 0:
+                invalid = True
+        if invalid or values == 0:
+            errors.append(
+                f"{label}: curl request must set a positive --max-time: {' '.join(tokens)}"
+            )
     return errors
 
 
@@ -940,6 +928,15 @@ def check_workflow_text(text: str) -> List[str]:
     errors: List[str] = []
     errors.extend(_curl_timeout_errors("workflow", text))
 
+    def step_timeout(step_match: Optional[re.Match[str]]) -> Optional[int]:
+        if step_match is None:
+            return None
+        match = re.search(
+            r"(?m)^        timeout-minutes:\s*(\d+)\s*$",
+            step_match.group(0),
+        )
+        return int(match.group(1)) if match else None
+
     budget_env = (
         r"(?m)^      BUDGET_ALERT_EMAIL:\s*\$\{\{\s*vars\.BUDGET_ALERT_EMAIL\s*\}\}\s*$"
     )
@@ -977,6 +974,11 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: preflight must reject OTEL_ENDPOINT values other than the bundled collector URL"
             )
+        errors.extend(
+            _step_condition_errors(
+                "Check required configuration", preflight.group(0)
+            )
+        )
 
     deploy_step = _find_step(text, "Deploy chart")
     deploy_code = _step_code(deploy_step)
@@ -999,19 +1001,51 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: Deploy chart must record APP_MIGRATIONS_APPLIED for rollback migration compatibility"
         )
-    if deploy_step is not None and not re.search(
-        r"(?m)^        timeout-minutes:\s*35\s*$", deploy_step.group(0)
-    ):
+    if 'UPGRADE_OUTPUT="$(helm upgrade --install' not in deploy_code:
         errors.append(
-            "workflow: Deploy chart must allow the full upgrade and atomic rollback window with timeout-minutes: 35"
+            "workflow: Deploy chart must capture the revision from the helm upgrade output"
         )
-    if "python3 scripts/ci/helm_state.py migration-state" not in deploy_code:
+    if "python3 scripts/ci/helm_state.py upgrade-revision" not in deploy_code:
         errors.append(
-            "workflow: Deploy chart must parse migration state with the tested helm_state helper"
+            "workflow: Deploy chart must parse the deployed revision with the tested helm_state helper"
+        )
+    if 'python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS"' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must parse migration record state with the tested helm_state helper"
+        )
+    if 'if ! MIGRATE_LOGS="$(kubectl -n "$NAMESPACE" logs "job/${RELEASE_NAME}-stratum-migrate"' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must guard the kubectl migrate log lookup under strict mode"
         )
     if 'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then' not in deploy_code:
         errors.append(
             "workflow: Deploy chart must verify the deployed revision follows the pre-deploy baseline"
+        )
+    if deploy_step is not None:
+        _require_commands(
+            errors,
+            "workflow: Deploy chart",
+            deploy_code,
+            (
+                (
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    "$RELEASE_NAME",
+                    "infra/helm/stratum",
+                ),
+                ("python3", "scripts/ci/helm_state.py", "upgrade-revision"),
+                (
+                    "python3",
+                    "scripts/ci/helm_state.py",
+                    "migration-record",
+                    "--status",
+                    "$MIGRATE_STATUS",
+                ),
+            ),
+        )
+        errors.extend(
+            _step_condition_errors("Deploy chart", deploy_step.group(0))
         )
 
     start_time_step = _find_step(text, "Record job start time")
@@ -1028,11 +1062,17 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Record job start time must run before checkout"
             )
+        errors.extend(
+            _step_condition_errors(
+                "Record job start time", start_time_step.group(0)
+            )
+        )
     if "github.run_started_at" in text:
         errors.append(
             "workflow: github.run_started_at is not a valid job timer property; use DEPLOY_JOB_STARTED_AT"
         )
 
+    baseline_order_step = _find_step(text, "Record application release state")
     reserve_step = _find_step(text, "Reserve job time for smoke and recovery")
     if reserve_step is None:
         errors.append(
@@ -1040,11 +1080,79 @@ def check_workflow_text(text: str) -> List[str]:
         )
     else:
         reserve_code = _step_code(reserve_step)
-        if (
-            "5400" not in reserve_code
-            or "3300" not in reserve_code
-            or "exit 1" not in reserve_code
+
+        def reserve_setting(name: str) -> Optional[int]:
+            match = re.search(rf"(?m)^{re.escape(name)}=(\d+)$", reserve_code)
+            return int(match.group(1)) if match else None
+
+        job_limit = reserve_setting("job_limit")
+        deploy_limit = reserve_setting("deploy_limit")
+        smoke_limit = reserve_setting("smoke_limit")
+        rollback_limit = reserve_setting("rollback_limit")
+        cleanup_margin = reserve_setting("cleanup_margin")
+        job_timeout_match = re.search(
+            r"(?m)^    timeout-minutes:\s*(\d+)\s*$", text
+        )
+        job_timeout = (
+            int(job_timeout_match.group(1)) if job_timeout_match else None
+        )
+        deploy_timeout = step_timeout(deploy_step)
+        smoke_timeout = step_timeout(_find_step(text, "Post-deploy smoke"))
+        rollback_timeout = step_timeout(
+            _find_step(text, "Roll back on smoke failure")
+        )
+        if None in (
+            job_limit,
+            deploy_limit,
+            smoke_limit,
+            rollback_limit,
+            cleanup_margin,
         ):
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery must declare the job budget limits"
+            )
+        if job_limit is not None and job_timeout != job_limit:
+            errors.append(
+                "workflow: job timeout-minutes must match job_limit in the job budget"
+            )
+        if deploy_limit is not None and deploy_timeout != deploy_limit:
+            errors.append(
+                "workflow: Deploy chart timeout-minutes must match deploy_limit in the job budget"
+            )
+        if smoke_limit is not None and smoke_timeout != smoke_limit:
+            errors.append(
+                "workflow: Post-deploy smoke timeout-minutes must match smoke_limit in the job budget"
+            )
+        if rollback_limit is not None and rollback_timeout != rollback_limit:
+            errors.append(
+                "workflow: Roll back on smoke failure timeout-minutes must match rollback_limit in the job budget"
+            )
+        if cleanup_margin is not None and cleanup_margin < 1:
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery must keep a positive job budget margin"
+            )
+        if (
+            job_limit is not None
+            and deploy_limit is not None
+            and smoke_limit is not None
+            and rollback_limit is not None
+            and cleanup_margin is not None
+            and job_limit <= deploy_limit + smoke_limit + rollback_limit + cleanup_margin
+        ):
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery job budget must be larger than the stage limits"
+            )
+        reserve_expression = (
+            "reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))"
+        )
+        if reserve_expression not in reserve_code:
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery must calculate reserve from the stage limits in the job budget"
+            )
+        budget_guard = (
+            'if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then'
+        )
+        if budget_guard not in reserve_code or "exit 1" not in reserve_code:
             errors.append(
                 "workflow: Reserve job time for smoke and recovery must fail before deploy when the job budget is low"
             )
@@ -1055,6 +1163,13 @@ def check_workflow_text(text: str) -> List[str]:
         if start_time_step is not None and start_time_step.start() > reserve_step.start():
             errors.append(
                 "workflow: Record job start time must run before the job time reserve"
+            )
+        if (
+            baseline_order_step is not None
+            and reserve_step.start() < baseline_order_step.start()
+        ):
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery must run after Record application release state"
             )
         if deploy_start != -1 and reserve_step.start() > deploy_start:
             errors.append(
@@ -1104,6 +1219,11 @@ def check_workflow_text(text: str) -> List[str]:
                     "$APP_ROLLBACK_REVISION",
                 ),
             ),
+        )
+        errors.extend(
+            _step_condition_errors(
+                "Record application release state", baseline_step.group(0)
+            )
         )
         if deploy_start != -1 and baseline_step.start() > deploy_start:
             errors.append(
@@ -1194,10 +1314,6 @@ def check_workflow_text(text: str) -> List[str]:
                 errors.append(
                     f"workflow: Post-deploy smoke is missing {fragment}"
                 )
-        if not re.search(r"(?m)^        timeout-minutes:\s*12\s*$", step):
-            errors.append(
-                "workflow: Post-deploy smoke must set timeout-minutes: 12"
-            )
         _require_fragments(
             errors,
             "workflow: Post-deploy smoke",
@@ -1255,15 +1371,28 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Roll back on smoke failure must run only when the smoke step fails"
             )
-        if not re.search(r"(?m)^        timeout-minutes:\s*25\s*$", step):
-            errors.append(
-                "workflow: Roll back on smoke failure must set timeout-minutes: 25"
-            )
         code = _step_code(failure_step)
         if 'if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then' not in code:
             errors.append(
                 "workflow: Roll back on smoke failure must verify Helm revision ownership before rollback"
             )
+        if "check_owned_revision() {" not in code:
+            errors.append(
+                "workflow: Roll back on smoke failure must define the Helm revision ownership check"
+            )
+        for mutation, label in (
+            ('helm rollback "$RELEASE_NAME"', "rollback"),
+            ('helm uninstall "$RELEASE_NAME"', "uninstall"),
+        ):
+            mutation_index = code.find(mutation)
+            if mutation_index == -1:
+                continue
+            previous_lines = code[:mutation_index].rstrip().splitlines()
+            if not previous_lines or previous_lines[-1].strip() != "check_owned_revision":
+                errors.append(
+                    "workflow: Roll back on smoke failure must re-check Helm revision ownership immediately before "
+                    f"helm {label}"
+                )
         if 'if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then' not in code:
             errors.append(
                 "workflow: Roll back on smoke failure must verify migration compatibility before rollback"
