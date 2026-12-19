@@ -166,6 +166,19 @@ class TerraformSafetyTest(unittest.TestCase):
         errors = check_deploy_safety.check_terraform_text(read(MAIN), mutated)
         self.assertTrue(any("default" in error.lower() for error in errors), errors)
 
+    def test_budget_amount_must_be_at_least_one(self) -> None:
+        text = read(VARIABLES).replace(
+            "condition     = var.monthly_budget_amount >= 1",
+            "condition     = var.monthly_budget_amount > 0",
+            1,
+        )
+        self.assertNotEqual(text, read(VARIABLES))
+        errors = check_deploy_safety.check_terraform_text(read(MAIN), text)
+        self.assertTrue(
+            any("monthly_budget_amount" in error and "at least 1" in error for error in errors),
+            errors,
+        )
+
     def test_budget_alert_ignores_monthly_start_date_drift(self) -> None:
         text = read(MAIN).replace(
             "ignore_changes = [time_period]",
@@ -337,6 +350,20 @@ class BootstrapSafetyTest(unittest.TestCase):
         self.assertTrue(
             any("BUDGET_ALERT_EMAIL" in error for error in errors), errors
         )
+
+    def test_bootstrap_rejects_budget_amount_below_one(self) -> None:
+        for old, new in (
+            ('[ "$((10#$BUDGET_INTEGER))" -lt 1 ]', '[ "$((10#$BUDGET_INTEGER))" -lt 0 ]'),
+            ('echo "error: MONTHLY_BUDGET_AMOUNT must be at least 1" >&2', 'echo "error: bad budget" >&2'),
+        ):
+            with self.subTest(old=old):
+                text = read(BOOTSTRAP).replace(old, new, 1)
+                self.assertNotEqual(text, read(BOOTSTRAP))
+                errors = check_deploy_safety.check_bootstrap_text(text)
+                self.assertTrue(
+                    any("MONTHLY_BUDGET_AMOUNT" in error and "1" in error for error in errors),
+                    errors,
+                )
 
     def test_bootstrap_sets_budget_and_cost_variables(self) -> None:
         text = read(BOOTSTRAP).replace(
@@ -540,6 +567,7 @@ class BootstrapExecutionTest(unittest.TestCase):
         group_error: bool = False,
         child_lock: bool = False,
         with_gh: bool = True,
+        monthly_budget: str = "100",
     ) -> Tuple[subprocess.CompletedProcess, str, str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -632,7 +660,7 @@ exit 0
                     "STATE_CONTAINER": "tfstate",
                     "STATE_KEY": "stratum/azure.tfstate",
                     "BUDGET_ALERT_EMAIL": "ops@example.com",
-                    "MONTHLY_BUDGET_AMOUNT": "100",
+                    "MONTHLY_BUDGET_AMOUNT": monthly_budget,
                     "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
                 }
             )
@@ -667,6 +695,23 @@ exit 0
         self.assertIn("--enable-delete-retention true", az_log)
         self.assertNotIn("lock delete", az_log)
         self.assertIn("variable set BUDGET_ALERT_EMAIL", gh_log)
+
+    def test_bootstrap_rejects_monthly_budget_below_one(self) -> None:
+        for amount in ("0", "0.0", "0.5", "0.99"):
+            with self.subTest(amount=amount):
+                result, az_log, _ = self.run_bootstrap(monthly_budget=amount)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("MONTHLY_BUDGET_AMOUNT must be at least 1", result.stderr)
+                self.assertNotIn("storage container create", az_log)
+
+    def test_bootstrap_accepts_monthly_budget_of_one(self) -> None:
+        for amount in ("1", "1.0", "1.50"):
+            with self.subTest(amount=amount):
+                result, _, gh_log = self.run_bootstrap(monthly_budget=amount)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(
+                    f"variable set MONTHLY_BUDGET_AMOUNT --body {amount}", gh_log
+                )
 
     def test_bootstrap_reuses_existing_can_not_delete_lock(self) -> None:
         result, az_log, _ = self.run_bootstrap(lock_level="CanNotDelete")
@@ -788,6 +833,25 @@ class SmokeSafetyTest(unittest.TestCase):
             [],
             check_deploy_safety.check_smoke_text("command -v curl >/dev/null\n"),
         )
+
+    def test_curl_timeout_is_required_per_transfer(self) -> None:
+        for text in (
+            "curl --max-time 5 https://a.test --next https://b.test\n",
+            "curl -m 5 https://a.test -: https://b.test\n",
+            "curl --next --max-time 5 https://b.test\n",
+        ):
+            with self.subTest(text=text):
+                errors = check_deploy_safety.check_smoke_text(text)
+                self.assertTrue(
+                    any("--max-time" in error and "transfer" in error for error in errors),
+                    errors,
+                )
+        for text in (
+            "curl --max-time 5 https://a.test --next --max-time 5 https://b.test\n",
+            "curl -m 5 https://a.test -: -m 5 https://b.test\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([], check_deploy_safety.check_smoke_text(text))
 
     def test_curl_short_timeout_option_is_enforced(self) -> None:
         cases = (
@@ -1064,10 +1128,13 @@ class WorkflowSafetyTest(unittest.TestCase):
             'python3 scripts/ci/helm_state.py owned-revision --revision "$APP_DEPLOYED_REVISION" --marker "$DEPLOY_RELEASE_MARKER"',
             text,
         )
-        self.assertIn(
-            'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then',
-            text,
-        )
+        for fragment in (
+            'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then',
+            'EXPECTED_APP_REVISION="$((APP_ROLLBACK_REVISION + 1))"',
+            'EXPECTED_APP_REVISION=1',
+            'if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then',
+        ):
+            self.assertIn(fragment, text)
 
     def test_workflow_pins_tested_helm_version(self) -> None:
         text = read(WORKFLOW)
@@ -1139,9 +1206,16 @@ class WorkflowSafetyTest(unittest.TestCase):
                 )
 
     def test_workflow_rejects_deployed_revision_not_following_baseline(self) -> None:
-        old = '            if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then\n'
+        old = '            if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then\n'
         self.assertIn(old, read(WORKFLOW))
         text = read(WORKFLOW).replace(old, "            if false; then\n", 1)
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(any("pre-deploy baseline" in error for error in errors), errors)
+
+    def test_workflow_rejects_non_live_release_not_at_revision_one(self) -> None:
+        old = "              EXPECTED_APP_REVISION=1\n"
+        self.assertIn(old, read(WORKFLOW))
+        text = read(WORKFLOW).replace(old, "              EXPECTED_APP_REVISION=0\n", 1)
         errors = check_deploy_safety.check_workflow_text(text)
         self.assertTrue(any("pre-deploy baseline" in error for error in errors), errors)
 
@@ -1210,7 +1284,7 @@ class WorkflowSafetyTest(unittest.TestCase):
                     f"APP_MIGRATIONS_APPLIED={expected}\n", env_file.read_text()
                 )
 
-    def test_rollback_refuses_foreign_revision_and_unverified_migrations(self) -> None:
+    def test_rollback_refuses_foreign_revision_and_automatic_upgrade_rollback(self) -> None:
         mutations = (
             (
                 '          if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then\n',
@@ -1218,9 +1292,9 @@ class WorkflowSafetyTest(unittest.TestCase):
                 "ownership",
             ),
             (
-                '            if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then\n',
-                "            if false; then\n",
-                "migration",
+                '            echo "error: automatic rollback of an existing release is disabled because schema compatibility with baseline revision $APP_ROLLBACK_REVISION cannot be confirmed after an earlier failed upgrade; verify schema compatibility and roll back manually" >&2\n',
+                "            true\n",
+                "schema compatibility",
             ),
         )
         for old, new, keyword in mutations:
@@ -1237,18 +1311,21 @@ class WorkflowSafetyTest(unittest.TestCase):
         cases = (
             (
                 '            if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then\n',
+                "\n            fi\n",
+                "\n              exit 1\n",
                 "ownership",
             ),
             (
-                '            if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then\n',
-                "migration",
+                '          if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then\n',
+                "\n          elif",
+                "\n            exit 1\n",
+                "automatic rollback",
             ),
         )
-        for condition, keyword in cases:
+        for condition, end_marker, exit_line, keyword in cases:
             with self.subTest(keyword=keyword):
                 start = base.index(condition)
-                fixture_end = base.index("\n            fi\n", start)
-                exit_line = "\n              exit 1\n"
+                fixture_end = base.index(end_marker, start)
                 exit_at = base.index(exit_line, start)
                 self.assertLess(exit_at, fixture_end)
                 mutated = base[:exit_at] + base[exit_at + len(exit_line):]
@@ -1261,31 +1338,34 @@ class WorkflowSafetyTest(unittest.TestCase):
                     errors,
                 )
 
-    def test_rollback_rechecks_ownership_immediately_before_helm_mutation(self) -> None:
-        cases = (
-            (
-                '            check_owned_revision\n            helm rollback "$RELEASE_NAME"',
-                '            helm rollback "$RELEASE_NAME"',
-                "rollback",
-            ),
-            (
-                '            check_owned_revision\n            helm uninstall "$RELEASE_NAME"',
-                '            helm uninstall "$RELEASE_NAME"',
-                "uninstall",
-            ),
+    def test_rollback_rechecks_ownership_immediately_before_uninstall(self) -> None:
+        old = '            check_owned_revision\n            helm uninstall "$RELEASE_NAME"'
+        self.assertIn(old, read(WORKFLOW))
+        text = read(WORKFLOW).replace(
+            old, '            helm uninstall "$RELEASE_NAME"', 1
         )
-        for old, new, action in cases:
-            with self.subTest(action=action):
-                self.assertIn(old, read(WORKFLOW))
-                text = read(WORKFLOW).replace(old, new, 1)
-                errors = check_deploy_safety.check_workflow_text(text)
-                self.assertTrue(
-                    any(
-                        "ownership" in error.lower() and action in error.lower()
-                        for error in errors
-                    ),
-                    errors,
-                )
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "ownership" in error.lower() and "uninstall" in error.lower()
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_rejects_automatic_upgrade_rollback(self) -> None:
+        old = '          if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then\n'
+        self.assertIn(old, read(WORKFLOW))
+        text = read(WORKFLOW).replace(
+            old,
+            old
+            + '            helm rollback "$RELEASE_NAME" "$APP_ROLLBACK_REVISION" -n "$NAMESPACE" --wait --timeout 10m\n',
+            1,
+        )
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(
+            any("automatic Helm rollback" in error for error in errors), errors
+        )
 
     def test_workflow_has_job_time_reserve_and_step_limits(self) -> None:
         text = read(WORKFLOW)
@@ -1308,7 +1388,7 @@ class WorkflowSafetyTest(unittest.TestCase):
         reserve = text[reserve_start:reserve_end]
         for setting in (
             "job_limit=120",
-            "deploy_limit=35",
+            "deploy_limit=45",
             "smoke_limit=20",
             "rollback_limit=25",
             "cleanup_margin=3",
@@ -1319,7 +1399,7 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertIn("DEPLOY_JOB_STARTED_AT", reserve)
         deploy_start = text.index("      - name: Deploy chart\n")
         deploy_end = text.index("      - name: ", deploy_start + 1)
-        self.assertIn("timeout-minutes: 35", text[deploy_start:deploy_end])
+        self.assertIn("timeout-minutes: 45", text[deploy_start:deploy_end])
         smoke_start = text.index("      - name: Post-deploy smoke\n")
         smoke_end = text.index("      - name: ", smoke_start + 1)
         self.assertIn("timeout-minutes: 20", text[smoke_start:smoke_end])
@@ -1346,7 +1426,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             ),
             (
                 "          reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))",
-                "          reserve=83",
+                "          reserve=93",
                 "job budget",
             ),
             (
@@ -1355,7 +1435,7 @@ class WorkflowSafetyTest(unittest.TestCase):
                 "job budget",
             ),
             (
-                "        timeout-minutes: 35\n",
+                "        timeout-minutes: 45\n",
                 "        timeout-minutes: 20\n",
                 "Deploy chart",
             ),
@@ -1390,7 +1470,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             for line in text[run:end].splitlines()
         ) + "\n"
         now = int(time.time())
-        for elapsed, expected in ((0, 0), (37 * 60, 0), (37 * 60 + 1, 1)):
+        for elapsed, expected in ((0, 0), (27 * 60, 0), (27 * 60 + 1, 1)):
             with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 bin_dir = tmp_path / "bin"
@@ -1412,7 +1492,30 @@ class WorkflowSafetyTest(unittest.TestCase):
                 )
                 self.assertEqual(expected, result.returncode, result.stderr)
                 if expected:
-                    self.assertIn("fewer than 83 minutes", result.stderr)
+                    self.assertIn("fewer than 93 minutes", result.stderr)
+
+    def test_workflow_deploy_budget_covers_helm_timeout_phases(self) -> None:
+        old = '            --timeout 10m)"\n'
+        self.assertIn(old, read(WORKFLOW))
+        text = read(WORKFLOW).replace(old, '            --timeout 15m)"\n', 1)
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(
+            any("Helm --timeout phases" in error for error in errors), errors
+        )
+
+    def test_workflow_curl_requires_timeout_per_transfer(self) -> None:
+        old = "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null\n"
+        self.assertIn(old, read(WORKFLOW))
+        new = (
+            "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz "
+            "--next http://127.0.0.1:18080/readyz >/dev/null\n"
+        )
+        text = read(WORKFLOW).replace(old, new, 1)
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(
+            any("--max-time" in error and "transfer" in error for error in errors),
+            errors,
+        )
 
     def test_workflow_curl_option_split_across_continuation_is_accepted(self) -> None:
         old = "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null\n"
@@ -1624,16 +1727,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             errors,
         )
 
-    def test_rollback_on_smoke_failure_uses_verified_target_or_uninstall(self) -> None:
-        text = read(WORKFLOW).replace(
-            'helm rollback "$RELEASE_NAME" "$APP_ROLLBACK_REVISION" -n "$NAMESPACE" --wait --timeout 10m',
-            'helm rollback "$RELEASE_NAME" 0 -n "$NAMESPACE"',
-        )
-        errors = check_deploy_safety.check_workflow_text(text)
-        self.assertTrue(
-            any("APP_ROLLBACK_REVISION" in error for error in errors), errors
-        )
-
+    def test_rollback_on_smoke_failure_uses_verified_uninstall(self) -> None:
         text = read(WORKFLOW).replace(
             'helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" --wait --timeout 10m',
             'helm uninstall "$RELEASE_NAME" -n "$NAMESPACE"',
