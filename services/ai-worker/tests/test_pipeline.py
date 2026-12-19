@@ -187,6 +187,21 @@ class PermanentFailingEmbedder:
         raise PermanentError("embedding_dimension_mismatch")
 
 
+class UsageFailingEmbedder:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        raise TransientError("embedding_unavailable", usage=4)
+
+
+class ConservativeFailingEmbedder:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        raise TransientError("embedding_unavailable", conservative_charge=True)
+
+
+class FailingSettleRepo(FakeRepo):
+    async def settle_ai_spend(self, tenant_id, period_start, reserved_micros, actual_micros):
+        raise AssertionError("permanent failure must not settle")
+
+
 def test_ai_spend_cap_fails_document_without_calling_providers() -> None:
     repo = FakeRepo()
     embedder = CountingEmbedder()
@@ -278,6 +293,69 @@ def test_ai_spend_keeps_the_reservation_on_a_permanent_provider_error() -> None:
 
     assert outcome.action == "dead_letter"
     assert outcome.error_code == "embedding_dimension_mismatch"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
+
+
+def test_ai_spend_keeps_the_reservation_without_settling_on_a_permanent_provider_error() -> None:
+    repo = FailingSettleRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=PermanentFailingEmbedder(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "dead_letter"
+    assert outcome.error_code == "embedding_dimension_mismatch"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
+
+
+def test_ai_spend_settles_partial_usage_after_a_transient_provider_error() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=UsageFailingEmbedder(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "retry"
+    assert outcome.error_code == "embedding_unavailable"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == 4
+
+
+def test_ai_spend_keeps_the_reservation_after_a_transient_error_with_unknown_paid_usage() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=ConservativeFailingEmbedder(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "retry"
+    assert outcome.error_code == "embedding_unavailable"
     key = (event.tenant_id, date(2026, 12, 1))
     assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
 

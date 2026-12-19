@@ -7,10 +7,19 @@ class PipelineError(Exception):
     code: str = "internal_error"
     retryable: bool = False
 
-    def __init__(self, code: str | None = None, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str | None = None,
+        detail: str | None = None,
+        *,
+        usage: object | None = None,
+        conservative_charge: bool = False,
+    ) -> None:
         if code:
             self.code = code
         self.detail = detail
+        self.usage = usage
+        self.conservative_charge = conservative_charge
         super().__init__(f"{self.code}: {detail}" if detail else self.code)
 
 

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/embed"
@@ -111,7 +112,9 @@ func TestOpenAIAdapterReportsTokenUsage(t *testing.T) {
 }
 
 func TestOpenAIAdapterRejectsWrongDimension(t *testing.T) {
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": []map[string]any{{"index": 0, "embedding": []float32{0.1, 0.2}}},
 		})
@@ -129,5 +132,37 @@ func TestOpenAIAdapterRejectsWrongDimension(t *testing.T) {
 	}
 	if _, err := client.Embed(context.Background(), []string{"hello"}); err == nil {
 		t.Fatal("expected a dimension mismatch error")
+	} else if !embed.IsPermanent(err) {
+		t.Fatalf("err = %v, want a permanent error", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("provider calls = %d, want 1 for a permanent response", got)
+	}
+}
+
+func TestOpenAIAdapterMarksServerErrorsTransient(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client, err := embed.New(embed.Config{
+		Provider: "openai",
+		BaseURL:  server.URL,
+		Model:    "test-model",
+		Dim:      1536,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := client.Embed(context.Background(), []string{"hello"}); err == nil {
+		t.Fatal("expected an error")
+	} else if embed.IsPermanent(err) {
+		t.Fatalf("err = %v, want a transient error", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("provider calls = %d, want 3 retries", got)
 	}
 }

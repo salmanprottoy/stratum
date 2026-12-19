@@ -30,7 +30,14 @@ The response includes:
 The window start is `floor(now / window)` in UTC, so a burst can span two
 adjacent windows. At most `RATE_LIMIT_REQUESTS` requests succeed in each
 window per tenant. Other tenants have independent counters. Set
-`RATE_LIMIT_REQUESTS=0` to disable the limit.
+`RATE_LIMIT_REQUESTS=0` to disable the limit. The stored window only moves
+forward: a delayed request from an older window does not reset a newer count
+and is rejected with `429`.
+
+The limiter runs after API-key authentication. Requests with a missing or
+invalid key receive `401` before tenant resolution, so they do not count
+against a tenant window. Use the cluster network policy or ingress limits to
+bound unauthenticated traffic.
 
 The state is in `tenant_rate_limit_state`. Counts update with one atomic
 `INSERT ... ON CONFLICT` statement.
@@ -71,11 +78,16 @@ insert in `SECURITY.md`.
 The API and worker share `tenant_ai_spend`, keyed by tenant and UTC calendar
 month. Values are integer microdollars (`1 USD = 1,000,000` microdollars).
 Token costs round up to the next whole microdollar with
-`ceil(tokens * price_per_million / 1,000,000)`.
+`ceil(tokens * price_micros_per_million / 1,000,000)`, where
+`price_micros_per_million` is the configured USD-per-million price multiplied
+by 1,000,000 and rounded half up to a whole microdollar.
 
 Before a paid provider call, the caller reserves a conservative estimate with
-an atomic `ON CONFLICT DO UPDATE ... WHERE spent + estimated <= budget`. A
-rejected reservation never calls the provider.
+an atomic `ON CONFLICT DO UPDATE ... WHERE spent + estimated <= budget`. The
+initial reservation for a month is checked against the cap too. If the first
+reservation is greater than the remaining cap, including any positive
+reservation when the cap is `0`, no ledger row is inserted. A rejected
+reservation never calls the provider.
 
 - **API search** (`POST /v1/search` vector or hybrid): reserves the query byte
   length as an input-token estimate, then settles to the provider's reported
@@ -87,11 +99,14 @@ rejected reservation never calls the provider.
   extraction), multiplied by the provider retry count. After the call it settles
   to reported token usage, or keeps the reservation when the provider reports no
   usage. The actual charge is capped at the reservation.
-- **Provider failures**: a transient failure releases the reservation to zero.
-  A permanent provider error keeps the reservation charged because the provider
-  may already have billed the request. If the cap is reached before a call, the
-  worker marks the document `FAILED` with `ai_spend_cap_exceeded` and
-  dead-letters the event without calling the provider.
+- **Provider failures**: a transient failure releases the reservation when no
+  paid attempt happened, or settles it to reported or accumulated token usage
+  when an earlier attempt was billed. If a paid attempt has unknown usage, the
+  reservation stays charged. A permanent provider error keeps the reservation
+  charged because the provider may already have billed the request. If the cap
+  is reached before a call, the worker marks the document `FAILED` with
+  `ai_spend_cap_exceeded` and dead-letters the event without calling the
+  provider.
 - **Crash safety**: a worker crash after reserving but before settling can leave
   the reservation charged until the month ends. This may reject some work
   early, but it never allows overspend.
@@ -148,15 +163,20 @@ Both tables cascade on tenant delete. The down migration drops both tables.
 
 ## Tests
 
-- `internal/app/limits_test.go`, `documents_test.go`, `search_test.go`: fixed
-  window behavior, quota errors, idempotent replay and spend settlement.
+- `internal/app/limits_test.go`, `documents_test.go`, `search_test.go`,
+  `spend_test.go`: fixed window behavior, stale-window protection, quota errors,
+  idempotent replay, spend settlement, permanent-error retention, cost rounding
+  and overflow safety.
 - `internal/httpapi/http_test.go`: `429` problem bodies and rate-limit headers.
-- `internal/config/config_test.go`: limit defaults, overrides and validation.
-- `internal/embed/embed_test.go`: provider token usage parsing.
-- `internal/store/integration_test.go`: atomic rate counters, tenant-locked
-  quotas, idempotency, delete freeing quota, concurrent spend reservations.
+- `internal/config/config_test.go`: limit defaults, overrides, USD rounding and
+  validation.
+- `internal/embed/embed_test.go`: provider token usage parsing and permanent
+  versus transient error classification.
+- `internal/store/integration_test.go`: atomic rate counters, stale-window
+  protection, tenant-locked quotas, idempotency, delete freeing quota, first
+  and concurrent spend reservations against the cap.
 - `services/ai-worker/tests/test_spend.py`, `test_pipeline.py`,
-  `test_providers.py`, `test_config.py`: pricing, config, usage parsing,
+  `test_providers.py`, `test_config.py`: pricing, config, usage accumulation,
   reservation/settlement/release and cap failure codes.
 - `services/ai-worker/tests/test_repository.py`: concurrent spend reservations
-  against PostgreSQL.
+  and the zero-budget pipeline path against PostgreSQL.

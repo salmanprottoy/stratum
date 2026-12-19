@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Literal, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from opentelemetry import trace
 from opentelemetry.propagate import extract
@@ -205,7 +205,11 @@ class Pipeline:
         try:
             result, usage = await call()
         except PermanentError:
-            await self._settle(event, reservation, reserved)
+            # The reservation is already charged. A permanent error may follow
+            # a billed provider response, so keep the full estimate.
+            raise
+        except TransientError as exc:
+            await self._settle_failed_call(event, reservation, exc, usage_cost)
             raise
         except Exception:
             await self._release_spend(event, reservation)
@@ -213,6 +217,35 @@ class Pipeline:
         actual = reserved if usage is None else min(usage_cost(usage), reserved)
         await self._settle(event, reservation, actual)
         return result
+
+    async def _settle_failed_call(
+        self,
+        event: DocumentUploaded,
+        reservation: tuple[date, int] | None,
+        error: PipelineError,
+        usage_cost: Callable[[Any], int],
+    ) -> None:
+        if reservation is None:
+            return
+        if error.conservative_charge:
+            # Paid attempts with unknown usage keep the full conservative
+            # reservation charged.
+            return
+        if error.usage is None:
+            await self._release_spend(event, reservation)
+            return
+        period_start, reserved = reservation
+        try:
+            actual = min(usage_cost(error.usage), reserved)
+            if actual != reserved:
+                await self.repo.settle_ai_spend(
+                    event.tenant_id, period_start, reserved, actual
+                )
+        except Exception:
+            logger.exception(
+                "could not settle ai spend after provider failure",
+                extra={"document_id": str(event.document_id)},
+            )
 
     async def _embed(self, event: DocumentUploaded, texts: list[str]) -> list[list[float]]:
         price = self.pricing.embedding_micros_per_million
