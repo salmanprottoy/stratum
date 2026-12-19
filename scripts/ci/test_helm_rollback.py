@@ -90,7 +90,10 @@ class HistoryCheckTest(unittest.TestCase):
 
 class CliTest(unittest.TestCase):
     def run_main(
-        self, app_history: Any, observability_history: Any
+        self,
+        app_history: Any,
+        observability_history: Any,
+        app_was_live: str = "true",
     ) -> Tuple[int, str, str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -109,6 +112,8 @@ class CliTest(unittest.TestCase):
                 "stratum-observability",
                 "--observability-namespace",
                 "observability",
+                "--app-was-live",
+                app_was_live,
             ]
             stdout = io.StringIO()
             stderr = io.StringIO()
@@ -152,6 +157,39 @@ class CliTest(unittest.TestCase):
         self.assertIn(
             "helm uninstall stratum-observability -n observability", stdout
         )
+
+    def test_upgrade_after_uninstalled_release_still_uninstalls(self) -> None:
+        code, stdout, stderr = self.run_main(
+            [
+                entry(1, "uninstalled"),
+                entry(2, "superseded"),
+                entry(3, "deployed"),
+            ],
+            [entry(1, "deployed")],
+            app_was_live="false",
+        )
+        self.assertEqual(0, code, stderr)
+        self.assertIn("app_rollback_revision=uninstall", stdout)
+        self.assertIn("app_rollback_command=helm uninstall stratum -n stratum", stdout)
+        self.assertIn("app_deployed_revision=3", stdout)
+
+    def test_prints_deployed_revision_for_ownership_check(self) -> None:
+        code, stdout, stderr = self.run_main(
+            [entry(1, "superseded"), entry(2, "deployed")],
+            [entry(1, "superseded"), entry(2, "deployed")],
+        )
+        self.assertEqual(0, code, stderr)
+        self.assertIn("app_deployed_revision=2", stdout)
+        self.assertIn("observability_deployed_revision=2", stdout)
+
+    def test_unicode_error_uses_invalid_json_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.json"
+            path.write_bytes(b"\xff\xfe")
+            _, error = check_helm_rollback.load_history(path, "app", "stratum")
+        self.assertIsNotNone(error)
+        self.assertIn("invalid JSON", error)
+        self.assertIn("stratum", error)
 
     def test_pending_latest_revision_fails(self) -> None:
         code, _, stderr = self.run_main(

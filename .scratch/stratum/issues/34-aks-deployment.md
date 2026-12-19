@@ -26,12 +26,28 @@ actual, 100% forecasted, 100% actual) to a required `BUDGET_ALERT_EMAIL`, a
 lifecycles for the lock and the PostgreSQL, Storage and Service Bus data
 services. The bootstrap adds a `CanNotDelete` lock to the state resource
 group and enables blob versioning and 30-day blob delete retention on the
-state account. The deploy workflow checks the Helm rollback history and
-previous manifest, runs a post-deploy smoke test through port-forwards, and
-rolls the application back to the verified revision (or uninstalls a first
-install) if smoke fails. See
+state account. Before deploying, the workflow reserves job time, records
+whether the application release was live and its baseline rollback target (or
+`uninstall` for a non-live release), and verifies the target manifest. It runs
+the post-deploy smoke test immediately after the chart deploy. On smoke
+failure it verifies that the current Helm revision is still the revision it
+deployed, refuses automatic upgrade rollback when migrations were applied or
+unknown, and otherwise restores the baseline or uninstalls the first or
+non-live release. After smoke passes it checks both rollback histories and
+manifests. Poll timeouts consume a smoke attempt, and the emergency access
+revocation procedure documents the lock step needed while keeping the
+deployment running. See
 [`docs/deploy/github-oidc-deploy.md`](../../../docs/deploy/github-oidc-deploy.md)
 and [`docs/deploy/aks-servicebus-runbook.md`](../../../docs/deploy/aks-servicebus-runbook.md).
+
+Review pass (2026-12-19): fixed fresh CodeRabbit findings on PR #24: recorded
+pre-deploy release state, added revision-ownership and migration-compatibility
+guards around automatic rollback, moved smoke before post-deploy verification
+so a failed rollback-evidence gate cannot leave an unverified app active,
+added job-time reservation and step limits, made safety checks parse executable
+shell and HCL heredocs, enforced exact bootstrap and curl options, parsed
+quoted workflow step keys, handled curl timeout 28 in smoke polls, loaded Helm
+history as UTF-8, and updated seed Job and emergency lock-revocation guidance.
 
 - [ ] The release owner approves the workflow, subscription, values and cost.
 - [ ] Bootstrap remote state and the OIDC identity, create the `aks`

@@ -57,7 +57,8 @@ endpoint, a reproduction, and the impact.
   secret files` step), passes the overlay to Helm with `-f`, which stores the
   values in the Helm release Secret, and puts the key in the seed Job command.
   Restrict access to the namespace and Helm release Secret, and delete the seed
-  Job after the first run; Helm deletes it only before the next hook run.
+  Job after every deployment, including upgrades; Helm deletes it only before
+  the next hook run.
 - The deploy principal gets `AcrPush` on the registry and
   `Azure Kubernetes Service RBAC Cluster Admin` on the cluster. The bootstrap
   gives it `Contributor` and `User Access Administrator` on the deploy scope

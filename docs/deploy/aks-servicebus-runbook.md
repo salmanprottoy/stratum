@@ -39,10 +39,11 @@ The repository has these assets:
   collector, Jaeger, Prometheus with the SLO alert rules, Alertmanager and
   Grafana with the Stratum pipeline dashboard.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
-  pushes both images, applies Terraform with remote state, installs the
-  observability stack and KEDA, and deploys the chart. After the chart deploy
-  it checks the Helm rollback path and runs a post-deploy smoke test through
-  port-forwards. It has not run against Azure.
+  pushes both images, applies Terraform with remote state,   installs the observability stack and KEDA, and deploys the chart. It records
+  the pre-deploy release state, runs a post-deploy smoke test through
+  port-forwards, and guards automatic recovery by revision ownership and
+  migration state. After smoke passes it checks the Helm rollback path. It has
+  not run against Azure.
 
 These gaps block a first run:
 
@@ -782,8 +783,8 @@ Expected:
 - The ScaledObject is `Ready=True` and `Active=False` while the queue is empty.
 - The API PDB shows `ALLOWED DISRUPTIONS` of at least 1.
 
-The seed Job spec and log contain `seed.apiKey`. After the tenant exists,
-delete the Job so the key is not left in the namespace:
+The seed Job spec and log contain `seed.apiKey`. Delete the Job after every
+deployment, including upgrades, so the key is not left in the namespace:
 
 ```bash
 kubectl -n stratum delete job stratum-stratum-seed
@@ -1008,7 +1009,7 @@ to fix an application error.
 |---|---|---|
 | Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
 | Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
-| The post-deploy smoke fails | The workflow runs the verified application rollback or uninstalls a first install, then fails. Check the result; use 11.1 if the automatic rollback failed | Smoke documents remain |
+| The post-deploy smoke fails | The workflow verifies release ownership and migration state, then rolls back the baseline revision or uninstalls a first install or non-live release and fails. It refuses automatic rollback if the revision changed or migrations changed or are unknown; check the result and use 11.1 | Smoke documents remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
@@ -1018,11 +1019,16 @@ to fix an application error.
 
 ### 11.1 Roll back the application
 
-The workflow's `Check rollback path` step validates `helm history -o json` and
-the previous revision manifest, then writes the exact rollback command to the
-step summary. A first install reports the uninstall path. If the post-deploy
-smoke step fails, the workflow runs that verified rollback (or uninstalls the
-first install) and fails the job. For the manual path, inspect the history
+Before deploying, the workflow records whether the application release was
+live and its rollback baseline, or `uninstall` when no release was live. If
+post-deploy smoke fails, it verifies that the current Helm revision is still
+the revision it deployed. For an upgrade, it refuses automatic rollback when
+the migrate hook applied migrations or the migration state is unknown. It
+otherwise runs the baseline rollback or uninstalls a first install or non-live
+release, then fails the job. After smoke passes, `Check rollback path`
+validates both histories with the recorded live-before state, compares the
+application target to the pre-deploy baseline, verifies the previous
+manifests, and writes the summary. For the manual path, inspect the history
 first:
 
 ```bash
@@ -1214,6 +1220,19 @@ rollback does not change them.
 - Do not purge the queue while you still need the evidence.
 - Dead letters expire after 30 days by default. The Terraform sets
   `P30D`.
+
+### 11.6 Emergency access revocation while keeping the deployment
+
+A `CanNotDelete` lock on the application or state resource group can block
+deletion of RBAC role assignments at the locked scope. Changing a principal ID
+or dropping a Terraform assignment does not revoke the old grant while the
+lock remains. For emergency revocation without tearing down the deployment,
+follow the lock backup, temporary lock removal, role removal or replacement,
+lock restore and verification steps in
+[github-oidc-deploy.md](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).
+Do not use the section 11.4 teardown procedure for this. Record the revocation
+and lock timeline, rotate affected credentials, and confirm `az lock list`
+shows `CanNotDelete` restored.
 
 ## 12. Close-out
 

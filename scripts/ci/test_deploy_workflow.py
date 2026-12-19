@@ -240,8 +240,8 @@ class DeployWorkflowTest(unittest.TestCase):
 
     def test_workflow_requires_release_aware_target_check(self):
         text = self.mutate(
-            '--release "$RELEASE_NAME"',
-            "--release stratum",
+            '--release "$RELEASE_NAME" \\\n            --api-replicas',
+            "--release stratum \\\n            --api-replicas",
         )
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("RELEASE_NAME" in error for error in errors), errors)
