@@ -16,6 +16,10 @@ endpoint, a reproduction, and the impact.
 - Integration tests cover cross-tenant reads and searches.
 - Chunks are deleted and re-inserted inside one transaction when a document is
   reprocessed. A redelivered event cannot create a second chunk set.
+- Per-tenant request rate limits, upload quotas and monthly AI spend caps are
+  stored in PostgreSQL so replicas share them. Quota checks lock the tenant row
+  in the upload transaction. Paid AI calls reserve spend atomically under the
+  cap before calling the provider. See [`docs/tenant-limits.md`](docs/tenant-limits.md).
 
 ## Credentials
 
@@ -71,7 +75,8 @@ endpoint, a reproduction, and the impact.
 
 ## Known gaps for a production review
 
-- No rate limiting per tenant yet.
+- Per-tenant limit overrides and an admin API are future work; every tenant
+  currently shares the configured deployment defaults.
 - No request-body virus scanning.
 - The local Grafana is anonymous with the default password. The AKS Grafana
   disables anonymous access.

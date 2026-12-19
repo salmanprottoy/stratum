@@ -38,6 +38,8 @@ class FakeRepo:
         self.completed: list[tuple] = []
         self.failed: list[str] = []
         self.released: list[tuple] = []
+        self.ai_spend: dict[tuple, int] = {}
+        self.ai_reservations: list[int] = []
 
     async def claim(self, document_id, tenant_id):
         self.claim_calls += 1
@@ -51,6 +53,26 @@ class FakeRepo:
 
     async def fail(self, document_id, tenant_id, error_code):
         self.failed.append(error_code)
+
+    async def reserve_ai_spend(self, tenant_id, period_start, amount_micros, cap_micros):
+        if amount_micros < 0 or cap_micros < 0:
+            raise ValueError("spend amounts must be non-negative")
+        if amount_micros == 0:
+            return True
+        key = (tenant_id, period_start)
+        current = self.ai_spend.get(key, 0)
+        if current + amount_micros > cap_micros:
+            return False
+        self.ai_spend[key] = current + amount_micros
+        self.ai_reservations.append(amount_micros)
+        return True
+
+    async def settle_ai_spend(self, tenant_id, period_start, reserved_micros, actual_micros):
+        if reserved_micros < 0 or actual_micros < 0:
+            raise ValueError("spend amounts must be non-negative")
+        key = (tenant_id, period_start)
+        current = self.ai_spend.get(key, 0)
+        self.ai_spend[key] = max(current - reserved_micros, 0) + actual_micros
 
 
 class FakeBlobs:

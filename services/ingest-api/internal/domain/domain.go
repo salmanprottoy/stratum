@@ -21,9 +21,20 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key reused with different content")
 	// ErrTooLarge means the upload exceeds the configured limit.
 	ErrTooLarge = errors.New("payload too large")
+	// ErrUploadQuota means the tenant has reached its stored document or byte quota.
+	ErrUploadQuota = errors.New("upload quota exceeded")
+	// ErrAISpendCap means the tenant has reached its monthly AI spend cap.
+	ErrAISpendCap = errors.New("ai spend cap exceeded")
 	// ErrInvalid means the request failed validation.
 	ErrInvalid = errors.New("invalid request")
 )
+
+// UploadQuota limits the documents and bytes one tenant may store. A zero
+// value disables that part of the quota.
+type UploadQuota struct {
+	MaxDocuments int64
+	MaxBytes     int64
+}
 
 // Status is the document lifecycle state stored in PostgreSQL.
 type Status string

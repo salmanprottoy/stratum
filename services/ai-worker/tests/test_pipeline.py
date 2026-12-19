@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, datetime, timezone
 
 import pytest
 
 from stratum_worker.errors import PermanentError, TransientError
 from stratum_worker.pipeline import Pipeline
+from stratum_worker.providers import Metadata
 from stratum_worker.repository import Claim
+from stratum_worker.spend import Pricing, TokenUsage
 from tests.fakes import (
     FakeBlobs,
     FakeEmbedder,
@@ -17,15 +20,25 @@ from tests.fakes import (
 )
 
 
-def build_pipeline(repo: FakeRepo, blobs=None, extractor=None, embedder=None) -> Pipeline:
+def build_pipeline(
+    repo: FakeRepo,
+    blobs=None,
+    extractor=None,
+    embedder=None,
+    metadata=None,
+    pricing: Pricing | None = None,
+    clock=None,
+) -> Pipeline:
     return Pipeline(
         repo=repo,
         blobs=blobs or FakeBlobs(b"invoice text"),
         extractor=extractor or FakeExtractor(),
         embedder=embedder or FakeEmbedder(),
-        metadata=FakeMetadata(),
+        metadata=metadata or FakeMetadata(),
         chunk_size=100,
         chunk_overlap=10,
+        pricing=pricing,
+        clock=clock,
     )
 
 
@@ -128,6 +141,145 @@ def test_unexpected_error_retries() -> None:
     assert outcome.action == "retry"
     assert outcome.error_code == "internal_error"
     assert repo.released == [(event.document_id, event.tenant_id)]
+
+
+class CountingEmbedder:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        return [[0.01] * 8 for _ in texts]
+
+
+class CountingMetadata:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def extract(self, text: str) -> Metadata:
+        self.calls += 1
+        return Metadata(title="Invoice")
+
+
+class UsageEmbedder:
+    async def embed(self, texts: list[str]) -> list[list[float]]:  # pragma: no cover
+        raise AssertionError("embed_with_usage must be used")
+
+    async def embed_with_usage(self, texts: list[str]):
+        return [[0.01] * 8 for _ in texts], 4
+
+
+class UsageMetadata:
+    async def extract(self, text: str) -> Metadata:  # pragma: no cover
+        raise AssertionError("extract_with_usage must be used")
+
+    async def extract_with_usage(self, text: str):
+        return Metadata(title="Invoice"), TokenUsage(input_tokens=7, output_tokens=3)
+
+
+class FailingEmbedder:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        raise TransientError("embedding_unavailable")
+
+
+class PermanentFailingEmbedder:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        raise PermanentError("embedding_dimension_mismatch")
+
+
+def test_ai_spend_cap_fails_document_without_calling_providers() -> None:
+    repo = FakeRepo()
+    embedder = CountingEmbedder()
+    metadata = CountingMetadata()
+    pipeline = build_pipeline(
+        repo,
+        embedder=embedder,
+        metadata=metadata,
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            llm_input_micros_per_million=1_000_000,
+            llm_output_micros_per_million=1_000_000,
+            monthly_budget_micros=0,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+
+    assert outcome.action == "dead_letter"
+    assert outcome.error_code == "ai_spend_cap_exceeded"
+    assert repo.failed == ["ai_spend_cap_exceeded"]
+    assert embedder.calls == 0
+    assert metadata.calls == 0
+
+
+def test_ai_spend_settles_reservations_to_actual_usage() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=UsageEmbedder(),
+        metadata=UsageMetadata(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            llm_input_micros_per_million=1_000_000,
+            llm_output_micros_per_million=2_000_000,
+            monthly_budget_micros=1_000,
+            llm_max_output_tokens=100,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "ack"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == 17
+    assert len(repo.ai_reservations) == 2
+    assert sum(repo.ai_reservations) > 17
+
+
+def test_ai_spend_releases_the_reservation_when_the_provider_fails() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=FailingEmbedder(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "retry"
+    assert outcome.error_code == "embedding_unavailable"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend.get(key, 0) == 0
+    assert len(repo.ai_reservations) == 1
+
+
+def test_ai_spend_keeps_the_reservation_on_a_permanent_provider_error() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=PermanentFailingEmbedder(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "dead_letter"
+    assert outcome.error_code == "embedding_dimension_mismatch"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
 
 
 @pytest.mark.parametrize("size", [1, 50, 500])

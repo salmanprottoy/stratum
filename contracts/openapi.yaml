@@ -9,6 +9,10 @@ info:
     Reciprocal Rank Fusion (ADR-007).
     Unmatched paths return 404. Unsupported methods return 405 with an Allow
     header. Both use application/problem+json with the Problem schema.
+    Per-tenant request rate limits return 429 with code rate_limited,
+    Retry-After and RateLimit-Limit, RateLimit-Remaining and RateLimit-Reset
+    headers. Upload quota failures use 429 with code upload_quota_exceeded.
+    AI spend cap failures use 429 with code ai_spend_cap_exceeded.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -99,6 +103,8 @@ paths:
           description: Content type is not PDF, plain text or Markdown.
         '422':
           description: The Idempotency-Key was reused with different content.
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           description: Internal error.
         '405':
@@ -127,6 +133,8 @@ paths:
           description: No document with that ID exists for this tenant.
         '401':
           description: Missing or invalid API key.
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
     delete:
@@ -162,6 +170,8 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           description: |
             Internal error. If the blob delete fails, the row and blob remain.
@@ -196,12 +206,42 @@ paths:
           description: Invalid query, limit or mode.
         '401':
           description: Missing or invalid API key.
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '502':
           description: The embedding provider or database failed.
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
 components:
   responses:
+    TooManyRequests:
+      description: |
+        A per-tenant limit rejected the request. The Problem code is
+        rate_limited, upload_quota_exceeded or ai_spend_cap_exceeded.
+        Rate-limited responses include Retry-After. When rate limiting is
+        enabled, /v1 responses include the RateLimit-* headers.
+      headers:
+        Retry-After:
+          description: Seconds until the rate-limit window resets.
+          schema:
+            type: integer
+            minimum: 1
+        RateLimit-Limit:
+          description: Requests allowed per tenant window.
+          schema:
+            type: integer
+        RateLimit-Remaining:
+          description: Requests remaining in the current tenant window.
+          schema:
+            type: integer
+        RateLimit-Reset:
+          description: Seconds until the current tenant window resets.
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     MethodNotAllowed:
       description: Method not allowed for this path.
       headers:

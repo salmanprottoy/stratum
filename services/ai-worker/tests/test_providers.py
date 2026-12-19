@@ -12,8 +12,10 @@ from stratum_worker.providers import (
     CircuitBreaker,
     FakeEmbedder,
     FakeMetadataExtractor,
+    OpenAIEmbedder,
     OpenAIMetadataExtractor,
 )
+from stratum_worker.spend import TokenUsage
 
 
 def test_fake_embedder_is_deterministic_and_normalized() -> None:
@@ -46,6 +48,24 @@ def test_circuit_breaker_opens_and_recovers() -> None:
     assert breaker.allow()
 
 
+def test_embedder_reports_token_usage() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}],
+                "usage": {"prompt_tokens": 5, "total_tokens": 5},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    embedder = OpenAIEmbedder("http://llm", "key", "model", dim=3, client=client)
+    vectors, tokens = asyncio.run(embedder.embed_with_usage(["hello"]))
+
+    assert len(vectors) == 1
+    assert tokens == 5
+
+
 def test_llm_extractor_returns_valid_metadata() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/chat/completions")
@@ -75,6 +95,42 @@ def test_llm_extractor_returns_valid_metadata() -> None:
     metadata = asyncio.run(extractor.extract("Acme invoice, total due"))
     assert metadata.document_type == "invoice"
     assert metadata.entities == ["Acme"]
+
+
+def test_llm_extractor_sends_output_limit_and_reports_usage() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 123
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "title": "Invoice",
+                                    "summary": "Total due",
+                                    "language": "en",
+                                    "document_type": "invoice",
+                                    "entities": ["Acme"],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    extractor = OpenAIMetadataExtractor(
+        "http://llm", "key", "model", client=client, max_output_tokens=123
+    )
+    metadata, usage = asyncio.run(extractor.extract_with_usage("Acme invoice"))
+
+    assert metadata.title == "Invoice"
+    assert usage == TokenUsage(input_tokens=11, output_tokens=3)
 
 
 def test_llm_extractor_rejects_invalid_json() -> None:

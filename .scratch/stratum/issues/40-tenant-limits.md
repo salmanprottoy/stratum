@@ -1,0 +1,25 @@
+# 40: Per-tenant rate limits, upload quotas and AI spend caps
+
+**What to build:** Enforce shared per-tenant limits across API and worker replicas: a request rate limit, document and byte upload quotas, and a monthly AI spend cap with clear 429 responses and worker failure codes.
+
+**Blocked by:** 07, 09, 16, 19, 30
+
+**Status:** ready-for-human
+
+**Verification:** Tests were written before the implementation and failed first: Go tests failed with undefined limit types and fields (`app.RateLimiter`, `domain.UploadQuota`, config and HTTP fields) and the Python suite failed with `ModuleNotFoundError: No module named 'stratum_worker.spend'`. The API uses PostgreSQL so all replicas share the same rate-limit window and quota check. The worker and API share the AI spend ledger.
+
+On 2026-12-19:
+- `make check` passed: `go vet`, `go test -race ./...`, 125 pytest passed (18 skipped), 18 retrieval tests and 145 CI guardrail tests.
+- `helm lint` (kind values), `helm template` (AKS and kind), `scripts/ci/check_aks_render.py`, `scripts/ci/check_observability.py` and `docker compose config` passed.
+- `make test-integration` was not run: the Docker daemon was unavailable on this host. `go test -tags=integration -run '^$' ./...` compiled the integration tests successfully. The CI integration job runs the new store and repository tests against PostgreSQL, including the quota-full replay case.
+- Review pass: OpenAPI 429 responses use one shared component with rate-limit headers; Helm scopes API and worker limit env vars to those deployments; relay ignores invalid API-only limit env vars; worker spend control is centralized; the quota-full concurrent replay branch has store and app tests.
+
+- [x] A tenant gets `429 rate_limited` with `Retry-After` and rate-limit headers after the configured request limit; other tenants are unaffected and the window resets.
+- [x] A new upload gets `429 upload_quota_exceeded` when the tenant reaches its document or stored-byte quota; an idempotent replay still returns 200 and deleting a document frees quota. Other tenants are unaffected.
+- [x] Worker AI calls reserve against the tenant's monthly spend cap; reserved spend is settled to actual token usage, a cap failure marks the document `FAILED` with `ai_spend_cap_exceeded` without calling the provider, and a provider error releases the reservation.
+- [x] API search embedding reserves and settles against the same cap and returns `429 ai_spend_cap_exceeded` when the cap is reached.
+- [x] Configuration, OpenAPI, Helm values, compose defaults and operator docs describe the defaults and codes.
+- [x] `make check` is green.
+- [ ] `make test-integration` is green when Docker is available; the Docker daemon was unavailable during this run.
+
+Limits use configured defaults for every tenant. Per-tenant overrides are future work. Spend is recorded in microdollars for the UTC calendar month; a worker crash after a reservation can leave the conservative reservation charged until the month ends, which never allows overspend.

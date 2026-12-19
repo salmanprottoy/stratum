@@ -25,6 +25,7 @@ type Server struct {
 	Docs           *app.Documents
 	Search         *app.Search
 	Auth           Authenticator
+	Limiter        *app.RateLimiter
 	Log            *slog.Logger
 	Metrics        *telemetry.Metrics
 	MaxUploadBytes int64
@@ -60,7 +61,7 @@ func (s *Server) Routes() http.Handler {
 	})
 
 	router.Route("/v1", func(r chi.Router) {
-		r.Use(s.authenticate)
+		r.Use(s.authenticate, s.rateLimit)
 		r.Post("/documents", s.createDocument)
 		r.Get("/documents/{id}", s.getDocument)
 		r.Delete("/documents/{id}", s.deleteDocument)

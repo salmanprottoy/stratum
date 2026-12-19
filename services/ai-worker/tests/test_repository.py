@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+from datetime import date
 from uuid import uuid4
 
 import asyncpg
@@ -322,6 +324,38 @@ async def test_requeue_stale_respects_the_batch_limit() -> None:
     finally:
         await repo.close()
         await delete_tenants(dsn, tenant_ids)
+
+
+async def test_ai_spend_reservations_respect_the_cap_under_concurrency() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, _ = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    period = date(2026, 12, 1)
+    try:
+        results = await asyncio.gather(
+            *(repo.reserve_ai_spend(tenant_id, period, 30, 100) for _ in range(10))
+        )
+        assert sum(results) == 3
+
+        await repo.settle_ai_spend(tenant_id, period, 30, 10)
+        assert await repo.reserve_ai_spend(tenant_id, period, 30, 100) is True
+        assert await repo.reserve_ai_spend(tenant_id, period, 1, 100) is False
+        assert await repo.reserve_ai_spend(tenant_id, date(2027, 1, 1), 100, 100) is True
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            spent = await connection.fetchval(
+                "SELECT spent_microdollars FROM tenant_ai_spend "
+                "WHERE tenant_id = $1 AND period_start = $2",
+                tenant_id,
+                period,
+            )
+        finally:
+            await connection.close()
+        assert spent == 100
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
 
 
 async def test_claim_complete_and_duplicate_delivery() -> None:
