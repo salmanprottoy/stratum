@@ -32,3 +32,13 @@ func TestTokenCostMicrosDoesNotOverflow(t *testing.T) {
 		t.Fatalf("oversized token cost = %d, want MaxInt64", got)
 	}
 }
+
+func TestReservationCostMicrosClampsOverflow(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	if got := reservationCostMicros(2, maxInt/2+1, 1<<62); got != math.MaxInt64 {
+		t.Fatalf("overflowing retry reservation = %d, want MaxInt64", got)
+	}
+	if got, want := reservationCostMicros(10, 0, 20_000), tokenCostMicros(10, 20_000); got != want {
+		t.Fatalf("reservation with invalid attempts = %d, want single-attempt cost %d", got, want)
+	}
+}
