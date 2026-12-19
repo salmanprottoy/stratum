@@ -137,6 +137,10 @@ def _strip_hcl(text: str) -> str:
             if cursor < length and text[cursor] == "-":
                 indented = True
                 cursor += 1
+            quote_char = ""
+            if cursor < length and text[cursor] in "\"'":
+                quote_char = text[cursor]
+                cursor += 1
             if cursor < length and (text[cursor].isalpha() or text[cursor] == "_"):
                 start = cursor
                 cursor += 1
@@ -145,6 +149,8 @@ def _strip_hcl(text: str) -> str:
                 ):
                     cursor += 1
                 delimiter = text[start:cursor]
+                if quote_char and cursor < length and text[cursor] == quote_char:
+                    cursor += 1
                 result.append(text[index:cursor])
                 index = cursor
                 while index < length and text[index] != "\n":
