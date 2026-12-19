@@ -738,6 +738,27 @@ class SmokeSafetyTest(unittest.TestCase):
         )
         self.assertTrue(any("--max-time" in error for error in errors), errors)
 
+    def test_command_substitution_with_apostrophe_in_double_quotes_is_rejected(self) -> None:
+        errors = check_deploy_safety.check_smoke_text(
+            'echo "It\'s $(curl -fsS https://example.test)"\n'
+        )
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
+        self.assertEqual(
+            [],
+            check_deploy_safety.check_smoke_text(
+                'echo "It\'s $(curl -fsS --max-time 5 https://example.test)"\n'
+            ),
+        )
+
+    def test_indented_continuation_preserves_meaningful_whitespace(self) -> None:
+        text = "  curl --max-ti\\\n  me 5 https://example.test\n"
+        errors = check_deploy_safety.check_smoke_text(text)
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
+        self.assertEqual(
+            ["curl --max-ti  me 5 https://example.test"],
+            check_deploy_safety._logical_shell_lines(text),
+        )
+
     def test_env_prefixed_curl_without_timeout_is_rejected(self) -> None:
         errors = check_deploy_safety.check_smoke_text(
             'NO_PROXY=localhost curl -fsS http://example.test/readyz\n'
@@ -1206,6 +1227,17 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertIn(old, read(WORKFLOW))
         text = read(WORKFLOW).replace(old, new, 1)
         self.assertEqual([], check_deploy_safety.check_workflow_text(text))
+
+    def test_workflow_indented_continuation_preserves_shell_whitespace(self) -> None:
+        old = "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null\n"
+        new = (
+            "          curl -fsS --max-ti\\\n"
+            "            me 5 http://127.0.0.1:18080/readyz >/dev/null\n"
+        )
+        self.assertIn(old, read(WORKFLOW))
+        text = read(WORKFLOW).replace(old, new, 1)
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
 
     def test_commented_out_workflow_safeguards_are_rejected(self) -> None:
         cases = (
