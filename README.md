@@ -111,7 +111,10 @@ Alertmanager has no external notification receiver by default.
 | GET | `/healthz`, `/readyz` | Liveness and readiness |
 
 The contract is [`contracts/openapi.yaml`](contracts/openapi.yaml). Event
-envelopes are in [`contracts/events/`](contracts/events).
+envelopes are in [`contracts/events/`](contracts/events). Per-tenant limits
+return `429` with `application/problem+json` codes `rate_limited`,
+`upload_quota_exceeded` or `ai_spend_cap_exceeded`; see
+[`docs/tenant-limits.md`](docs/tenant-limits.md).
 
 ## Architecture
 
@@ -145,6 +148,15 @@ The API, relay, worker and sweeper read environment variables. The most importan
 | `LLM_PROVIDER` | `fake` | Worker only |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | – | Empty disables export |
 | `MAX_UPLOAD_BYTES` | 33554432 | API and worker |
+| `RATE_LIMIT_REQUESTS` | `600` | Requests per tenant window; `0` disables |
+| `RATE_LIMIT_WINDOW` | `1m` | Fixed rate-limit window |
+| `TENANT_MAX_DOCUMENTS` | `1000` | Document rows per tenant; `0` disables |
+| `TENANT_MAX_STORAGE_BYTES` | `1073741824` | Stored bytes per tenant (`1 GiB`); `0` disables |
+| `AI_MONTHLY_BUDGET_USD` | `10` | Per-tenant AI spend cap per UTC month |
+| `EMBEDDING_PRICE_PER_MILLION_TOKENS` | `0.02` | API and worker embedding price |
+| `LLM_INPUT_PRICE_PER_MILLION_TOKENS` | `0.15` | Worker extraction input price |
+| `LLM_OUTPUT_PRICE_PER_MILLION_TOKENS` | `0.60` | Worker extraction output price |
+| `LLM_MAX_OUTPUT_TOKENS` | `500` | Worker extraction output limit |
 | `OUTBOX_RETENTION` | `720h` | Published outbox rows older than this are deleted; `0` keeps them |
 | `CLAIM_LEASE_SECONDS` | 600 | How long a `PROCESSING` claim stays live |
 | `LEASE_SWEEP_SECONDS` | 60 | How often the sweeper checks for expired claims |
@@ -152,6 +164,12 @@ The API, relay, worker and sweeper read environment variables. The most importan
 
 On Azure, no static secret is used: `STORAGE_BACKEND=azure` and
 `BROKER_BACKEND=servicebus` authenticate with Workload Identity.
+
+Per-tenant request rate limits, upload quotas and AI spend caps share
+PostgreSQL state across replicas; see [`docs/tenant-limits.md`](docs/tenant-limits.md)
+for defaults, `429` codes and the spend reservation model. Local compose and
+kind disable the request and upload limits for smoke and load runs; Helm and
+AKS defaults stay finite.
 
 An always-on sweeper next to the relay runs every `LEASE_SWEEP_SECONDS`;
 compose runs it as its own service. A `PROCESSING` document older than
@@ -266,6 +284,9 @@ sets a 30-day default message TTL, so its dead letters expire too.
   separately (ADR-009).
 - pgxpool does not expose a live waiter count, so the pool metric is
   `pg_pool_acquired_connections` plus an empty-acquire counter.
+- Tenant limits use deployment-wide defaults. Per-tenant overrides are future
+  work, and a crash after an AI spend reservation can keep the conservative
+  estimate charged until the month ends (never allowing overspend).
 
 ## License
 

@@ -62,6 +62,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request", err.Error())
 			return
 		}
+		if errors.Is(err, domain.ErrAISpendCap) {
+			writeProblem(w, http.StatusTooManyRequests, "ai_spend_cap_exceeded", "AI spend cap reached", "The tenant has reached its monthly AI spend cap.")
+			return
+		}
 		s.log().Error("search", "error", err)
 		writeProblem(w, http.StatusBadGateway, "search_unavailable", "Search unavailable", "The search backend did not answer.")
 		return
