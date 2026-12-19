@@ -40,10 +40,13 @@ The repository has these assets:
   Grafana with the Stratum pipeline dashboard.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
   pushes both images, applies Terraform with remote state,   installs the observability stack and KEDA, and deploys the chart. It records
-  the pre-deploy release state, runs a post-deploy smoke test through
-  port-forwards, and guards automatic recovery by revision ownership and
-  migration state. After smoke passes it checks the Helm rollback path. It has
-  not run against Azure.
+  the pre-deploy release state, parses the deployed revision from the Helm
+  upgrade output, runs a post-deploy smoke test through port-forwards, and
+  guards automatic recovery by revision ownership (re-checked immediately
+  before each Helm mutation), migration state and a compute-validated job time
+  budget. Helm has no compare-and-set operation, so operators must freeze
+  concurrent release changes during recovery. After smoke passes it checks the
+  Helm rollback path. It has not run against Azure.
 
 These gaps block a first run:
 
@@ -1022,10 +1025,16 @@ to fix an application error.
 Before deploying, the workflow records whether the application release was
 live and its rollback baseline, or `uninstall` when no release was live. If
 post-deploy smoke fails, it verifies that the current Helm revision is still
-the revision it deployed. For an upgrade, it refuses automatic rollback when
-the migrate hook applied migrations or the migration state is unknown. It
-otherwise runs the baseline rollback or uninstalls a first install or non-live
-release, then fails the job. After smoke passes, `Check rollback path`
+the revision it deployed and re-checks ownership immediately before each Helm
+mutation. Helm has no compare-and-set operation, so operators must freeze
+concurrent deploys, rollbacks and uninstalls of the release during recovery
+and coordinate through the shared `deploy-aks` workflow concurrency group; the
+re-check narrows the race but cannot eliminate it. For an upgrade, it refuses
+automatic rollback when the migrate hook applied migrations or the migration
+state is unknown. It otherwise runs the baseline rollback or uninstalls a
+first install or non-live release, then fails the job. Smoke failure does not
+guarantee the previous release was restored; inspect the recovery step and
+history. After smoke passes, `Check rollback path`
 validates both histories with the recorded live-before state, compares the
 application target to the pre-deploy baseline, verifies the previous
 manifests, and writes the summary. For the manual path, inspect the history
@@ -1051,7 +1060,14 @@ them by hand if needed.
 A Helm rollback does not run the migration job. The migration hook is
 annotated `pre-install,pre-upgrade` only. The schema stays at the newer
 version. Roll back the application only when the old code works with that
-schema.
+schema. The workflow narrows the ownership race by re-checking the Helm
+revision immediately before rollback or uninstall, but Helm has no
+compare-and-set operation. Freeze concurrent deploys, rollbacks and uninstalls
+of the release during recovery, and coordinate with other operators through
+the shared `deploy-aks` workflow concurrency group. For emergency access
+revocation while keeping the deployment, use the lock and durable Terraform
+procedure in
+[`github-oidc-deploy.md`](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).
 
 ### 11.2 Stop intake and pause the worker
 

@@ -37,15 +37,18 @@ The job:
    the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 8. Renders a private values overlay from the Terraform outputs and environment
-   secrets. A first step records the job start epoch for the time budget. Before
-   deploying, it reserves at least 55 minutes of the 90-minute job for the chart
-   upgrade, smoke and recovery, records whether the application release was live
-   and deployed before this deploy, and records the baseline rollback target
-   (the current deployed revision, or `uninstall` when no release was live) and
-   verifies that target manifest.
-9. Runs `helm upgrade --install` with `--atomic`, then records the deployed
-   Helm revision and whether the migrate hook applied migrations (or `unknown`
-   when the hook logs cannot be confirmed).
+   secrets. A first step records the job start epoch for the time budget. After
+   recording whether the application release was live and deployed before this
+   deploy and verifying the baseline rollback target manifest (the current
+   deployed revision, or `uninstall` when no release was live), it reserves the
+   computed time for the chart upgrade, smoke and recovery from the same stage
+   limits as the step timeouts (currently 75 of 120 minutes) immediately before
+   the deploy.
+9. Runs `helm upgrade --install` with `--atomic` while capturing its output,
+   parses the deployed Helm revision from that output with the tested helper,
+   checks it follows the pre-deploy baseline when the release was live, and
+   records whether the migrate hook applied migrations (or `unknown` when the
+   hook log lookup fails or cannot be parsed).
 10. Runs the post-deploy smoke test immediately through port-forwards to the
     API and Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one
     trace. It uses `SEED_API_KEY`, removes the port-forwards when the step
@@ -53,13 +56,17 @@ The job:
     limit. A poll timeout consumes one attempt; the document `FAILED` state
     still fails at once.
 11. If the smoke test fails, verifies that the current Helm revision is still
-    the revision this run deployed. For an upgrade, it also refuses automatic
-    rollback when the deploy applied migrations or could not confirm migration
-    state; the operator must check schema compatibility and roll back
-    manually. Otherwise it rolls the application back to the baseline
-    revision and checks the API and relay rollouts, or uninstalls a first
-    install or a release that was not live before the deploy. The job still
-    fails so an operator reviews the result.
+    the revision this run deployed, and re-checks ownership immediately before
+    each Helm mutation. For an upgrade, it also refuses automatic rollback when
+    the deploy applied migrations or could not confirm migration state; the
+    operator must check schema compatibility and roll back manually. Otherwise
+    it rolls the application back to the baseline revision and checks the API
+    and relay rollouts, or uninstalls a first install or a release that was not
+    live before the deploy. The job still fails so an operator reviews the
+    result. Helm has no compare-and-set operation, so the re-check narrows but
+    cannot eliminate the race with another operator. Freeze concurrent deploys,
+    rollbacks and uninstalls of the release during recovery and share the
+    `deploy-aks` concurrency group coordination with all operators.
 12. After smoke passes, verifies observability and deployment, checks the
     rollback path for both releases with the recorded live-before state,
     compares the history target to the pre-deploy baseline, reads the previous
@@ -443,11 +450,18 @@ grant while the lock exists. This differs from the teardown procedure below.
 
 For an emergency revocation while the deployment stays running:
 
-1. Get incident approval and identify the affected scope and lock. Use
-   `terraform output -raw resource_group_lock` and `az lock list` for the
-   application lock, or `$STATE_LOCK_NAME` in `$STATE_RESOURCE_GROUP` for the
-   state lock. Save the lock properties before changing them:
+1. Get incident approval and identify the affected scope and lock. Set the
+   lock name and resource group explicitly for the selected lock before any
+   backup or delete. For the application lock, use
+   `terraform output -raw resource_group` and
+   `terraform output -raw resource_group_lock`. For the state lock, use the
+   bootstrap values:
    ```bash
+   export RESOURCE_GROUP="$(terraform output -raw resource_group)"
+   export LOCK_NAME="$(terraform output -raw resource_group_lock)"
+   # For the state lock, use:
+   # export RESOURCE_GROUP="${TF_STATE_RESOURCE_GROUP:?set TF_STATE_RESOURCE_GROUP}"
+   # export LOCK_NAME="${STATE_LOCK_NAME:-stratum-state-protect}"
    az lock show --name "$LOCK_NAME" --resource-group "$RESOURCE_GROUP" -o json \
      > /tmp/stratum-lock-backup.json
    ```
@@ -459,7 +473,19 @@ For an emergency revocation while the deployment stays running:
    name, level `CanNotDelete` and notes, or restore the application lock with
    Terraform. Run `terraform plan` for the application scope and confirm there
    is no drift, then verify `az lock list` shows `CanNotDelete` again.
-5. Record the revocation and lock timeline in the incident log. Rotate any
+5. Disable the compromised GitHub OIDC credential immediately in Entra, for
+   example delete its federated credential or disable the app registration, so
+   no new workflow token can use the old identity.
+6. Make a durable Terraform configuration or input change so the next apply
+   cannot recreate the revoked grant. In particular, if `deploy_principal_id`
+   still names the revoked principal, Terraform recreates
+   `azurerm_role_assignment.deploy_acr_push` in
+   `infra/terraform/azure/main.tf` (and the other deploy role assignments). Set
+   `deploy_principal_id = ""` or update it to the replacement principal in a
+   reviewed change, run `terraform plan`, and confirm the plan has no create or
+   replace action for the revoked deploy role assignments before deployments
+   resume.
+7. Record the revocation and lock timeline in the incident log. Rotate any
    affected credentials, and keep the teardown procedure below separate from
    this emergency path.
 

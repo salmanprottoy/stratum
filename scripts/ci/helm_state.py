@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Any, List, Optional
 
@@ -56,6 +57,28 @@ def latest_revision(history: Any) -> int:
     return max(revisions)
 
 
+def upgrade_revision(output: str) -> int:
+    stripped = output.strip()
+    if not stripped:
+        raise ValueError("Helm upgrade output is empty")
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        revision = parsed.get("revision")
+        if _valid_revision(revision):
+            return revision
+        raise ValueError("Helm upgrade JSON has no valid revision")
+    matches = re.findall(r"(?m)^\s*REVISION:\s*(\d+)\s*$", output)
+    if not matches:
+        raise ValueError("Helm upgrade output has no REVISION line")
+    revision = int(matches[-1])
+    if not _valid_revision(revision):
+        raise ValueError("Helm upgrade REVISION is not a positive integer")
+    return revision
+
+
 def migration_state(lines: List[str]) -> str:
     applied = "unknown"
     for line in lines:
@@ -80,6 +103,12 @@ def migration_state(lines: List[str]) -> str:
     return applied
 
 
+def migration_record(lines: List[str], logs_status: int) -> str:
+    if logs_status != 0:
+        return "unknown"
+    return migration_state(lines)
+
+
 def _load(stream: Any) -> Any:
     try:
         return json.load(stream)
@@ -94,7 +123,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     release.add_argument("--release", required=True)
     sub.add_parser("deployed-revision")
     sub.add_parser("latest-revision")
+    sub.add_parser("upgrade-revision")
     sub.add_parser("migration-state")
+    record = sub.add_parser("migration-record")
+    record.add_argument("--status", type=int, required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -104,8 +136,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(deployed_revision(_load(sys.stdin)))
         elif args.command == "latest-revision":
             print(latest_revision(_load(sys.stdin)))
+        elif args.command == "upgrade-revision":
+            print(upgrade_revision(sys.stdin.read()))
         elif args.command == "migration-state":
             print(migration_state(sys.stdin.read().splitlines()))
+        elif args.command == "migration-record":
+            print(
+                migration_record(
+                    sys.stdin.read().splitlines(), args.status
+                )
+            )
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

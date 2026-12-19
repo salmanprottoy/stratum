@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Optional, Tuple
@@ -240,6 +241,30 @@ class TerraformSafetyTest(unittest.TestCase):
         self.assertIn('"keep // and # inside"', stripped)
         self.assertNotIn("drop me", stripped)
 
+    def test_quoted_heredoc_marker_does_not_hide_lifecycle(self) -> None:
+        text = read(MAIN)
+        start = text.index('resource "azurerm_storage_account" "main"')
+        lifecycle = text.index("  lifecycle {", start)
+        mutated = text[:lifecycle] + '  notes = "<<EOF"\n' + text[lifecycle:]
+        self.assertEqual(
+            [], check_deploy_safety.check_terraform_text(mutated, read(VARIABLES))
+        )
+
+    def test_block_comment_marker_inside_heredoc_does_not_hide_lifecycle(self) -> None:
+        text = read(MAIN)
+        start = text.index('resource "azurerm_management_lock" "resource_group"')
+        notes = text.index("  notes      = \"", start)
+        line_end = text.index("\n", notes)
+        replacement = (
+            "  notes      = <<-EOT\n"
+            "    /* not a block comment\n"
+            "  EOT"
+        )
+        mutated = text[:notes] + replacement + text[line_end:]
+        self.assertEqual(
+            [], check_deploy_safety.check_terraform_text(mutated, read(VARIABLES))
+        )
+
     def test_block_commented_prevent_destroy_does_not_count(self) -> None:
         text = read(MAIN)
         start = text.index('resource "azurerm_storage_account" "main"')
@@ -462,8 +487,20 @@ class BootstrapSafetyTest(unittest.TestCase):
                 "az lock list",
             ),
         )
+        group_exit = (
+            'echo "error: failed to resolve state resource group ID; refusing to create a lock" >&2\n  exit 1'
+        )
+        lock_exit = (
+            'echo "error: failed to read existing state resource group locks; refusing to create a lock" >&2\n  exit 1'
+        )
+        cases = list(cases) + [
+            (group_exit, group_exit.replace("  exit 1", '  echo "exit 1"'), "az group show"),
+            (group_exit, group_exit.replace("  exit 1", "  exit 256"), "az group show"),
+            (lock_exit, lock_exit.replace("  exit 1", '  echo "exit 1"'), "az lock list"),
+            (lock_exit, lock_exit.replace("  exit 1", "  exit 256"), "az lock list"),
+        ]
         for old, new, expected in cases:
-            with self.subTest(expected=expected):
+            with self.subTest(expected=expected, new=new):
                 self.assertIn(old, original)
                 text = original.replace(old, new, 1)
                 errors = check_deploy_safety.check_bootstrap_text(text)
@@ -665,6 +702,35 @@ class SmokeSafetyTest(unittest.TestCase):
         )
         self.assertEqual([], check_deploy_safety.check_smoke_text(text))
 
+    def test_curl_option_split_across_line_continuation_is_accepted(self) -> None:
+        text = "curl -fsS --max-ti\\\nme 5 http://example.test/readyz >/dev/null\n"
+        self.assertEqual([], check_deploy_safety.check_smoke_text(text))
+
+    def test_echo_mentioning_curl_is_accepted(self) -> None:
+        self.assertEqual(
+            [], check_deploy_safety.check_smoke_text('echo "Waiting for curl"\n')
+        )
+
+    def test_command_substitution_curl_without_timeout_is_rejected(self) -> None:
+        errors = check_deploy_safety.check_smoke_text(
+            'body="$(curl -fsS http://example.test/readyz)"\n'
+        )
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
+
+    def test_env_prefixed_curl_without_timeout_is_rejected(self) -> None:
+        errors = check_deploy_safety.check_smoke_text(
+            'NO_PROXY=localhost curl -fsS http://example.test/readyz\n'
+        )
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
+
+    def test_curl_url_fragment_is_not_a_comment(self) -> None:
+        self.assertEqual(
+            [],
+            check_deploy_safety.check_smoke_text(
+                "curl -fsS --max-time 5 http://example.test/readyz#ready >/dev/null\n"
+            ),
+        )
+
     def test_curl_timeout_in_trailing_comment_is_rejected(self) -> None:
         text = "curl -fsS http://example.test/readyz >/dev/null # --max-time 5\n"
         errors = check_deploy_safety.check_smoke_text(text)
@@ -760,6 +826,26 @@ class WorkflowSafetyTest(unittest.TestCase):
                 "      - name: Check rollback path\n        'if': false\n",
                 "Check rollback path",
             ),
+            (
+                "      - name: Check required configuration\n",
+                "      - name: Check required configuration\n        if: false\n",
+                "Check required configuration",
+            ),
+            (
+                "      - name: Record job start time\n",
+                "      - name: Record job start time\n        if: false\n",
+                "Record job start time",
+            ),
+            (
+                "      - name: Record application release state\n",
+                "      - name: Record application release state\n        if: false\n",
+                "Record application release state",
+            ),
+            (
+                "      - name: Deploy chart\n",
+                "      - name: Deploy chart\n        if: false\n",
+                "Deploy chart",
+            ),
         )
         for old, new, step_name in mutations:
             with self.subTest(step=step_name):
@@ -839,7 +925,12 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertIn("APP_DEPLOYED_REVISION", text)
         self.assertIn("APP_MIGRATIONS_APPLIED", text)
         self.assertIn("--app-was-live \"$APP_RELEASE_LIVE_BEFORE_DEPLOY\"", text)
-        self.assertIn("python3 scripts/ci/helm_state.py migration-state", text)
+        self.assertIn('UPGRADE_OUTPUT="$(helm upgrade --install', text)
+        self.assertIn("python3 scripts/ci/helm_state.py upgrade-revision", text)
+        self.assertIn(
+            'python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS"',
+            text,
+        )
         self.assertIn("python3 scripts/ci/helm_state.py latest-revision", text)
         self.assertIn(
             'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then',
@@ -859,24 +950,25 @@ class WorkflowSafetyTest(unittest.TestCase):
         marker = '          echo "APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED" >> "$GITHUB_ENV"\n'
         end = text.index(marker, start) + len(marker)
         block = text[start:end]
-        script = "\n".join(
+        script = "set -euo pipefail\n" + "\n".join(
             line[10:] if line.startswith("          ") else line
             for line in block.splitlines()
         ) + "\n"
         cases = (
-            ('{"msg":"migrations applied","versions":[]}', "false"),
-            ('{"msg":"migrations applied","versions":null}', "false"),
-            ('{"msg":"migrations applied","versions":["0001_init"]}', "true"),
-            ("not json", "unknown"),
+            ('{"msg":"migrations applied","versions":[]}', "0", "false"),
+            ('{"msg":"migrations applied","versions":null}', "0", "false"),
+            ('{"msg":"migrations applied","versions":["0001_init"]}', "0", "true"),
+            ("not json", "0", "unknown"),
+            ('{"msg":"migrations applied","versions":["0001_init"]}', "1", "unknown"),
         )
-        for logs, expected in cases:
-            with self.subTest(logs=logs), tempfile.TemporaryDirectory() as tmp:
+        for logs, status, expected in cases:
+            with self.subTest(logs=logs, status=status), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 bin_dir = tmp_path / "bin"
                 bin_dir.mkdir()
                 fake_kubectl = bin_dir / "kubectl"
                 fake_kubectl.write_text(
-                    "#!/bin/sh\nprintf '%s\\n' '" + logs + "'\n"
+                    "#!/bin/sh\nprintf '%s\\n' \"$FAKE_MIGRATE_LOGS\"\nexit \"$FAKE_KUBECTL_STATUS\"\n"
                 )
                 fake_kubectl.chmod(0o755)
                 env_file = tmp_path / "github_env"
@@ -888,6 +980,8 @@ class WorkflowSafetyTest(unittest.TestCase):
                         "NAMESPACE": "stratum",
                         "RELEASE_NAME": "stratum",
                         "GITHUB_ENV": str(env_file),
+                        "FAKE_MIGRATE_LOGS": logs,
+                        "FAKE_KUBECTL_STATUS": status,
                     }
                 )
                 result = subprocess.run(
@@ -901,33 +995,6 @@ class WorkflowSafetyTest(unittest.TestCase):
                 self.assertEqual(
                     f"APP_MIGRATIONS_APPLIED={expected}\n", env_file.read_text()
                 )
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            bin_dir = tmp_path / "bin"
-            bin_dir.mkdir()
-            fake_kubectl = bin_dir / "kubectl"
-            fake_kubectl.write_text("#!/bin/sh\nexit 1\n")
-            fake_kubectl.chmod(0o755)
-            env_file = tmp_path / "github_env"
-            env_file.write_text("")
-            env = os.environ.copy()
-            env.update(
-                {
-                    "PATH": f"{bin_dir}:{env.get('PATH', '')}",
-                    "NAMESPACE": "stratum",
-                    "RELEASE_NAME": "stratum",
-                    "GITHUB_ENV": str(env_file),
-                }
-            )
-            result = subprocess.run(
-                ["bash", "-c", script],
-                cwd=REPO,
-                env=env,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual("APP_MIGRATIONS_APPLIED=unknown\n", env_file.read_text())
 
     def test_rollback_refuses_foreign_revision_and_unverified_migrations(self) -> None:
         mutations = (
@@ -951,12 +1018,42 @@ class WorkflowSafetyTest(unittest.TestCase):
                     any(keyword in error.lower() for error in errors), errors
                 )
 
+    def test_rollback_rechecks_ownership_immediately_before_helm_mutation(self) -> None:
+        cases = (
+            (
+                '            check_owned_revision\n            helm rollback "$RELEASE_NAME"',
+                '            helm rollback "$RELEASE_NAME"',
+                "rollback",
+            ),
+            (
+                '            check_owned_revision\n            helm uninstall "$RELEASE_NAME"',
+                '            helm uninstall "$RELEASE_NAME"',
+                "uninstall",
+            ),
+        )
+        for old, new, action in cases:
+            with self.subTest(action=action):
+                self.assertIn(old, read(WORKFLOW))
+                text = read(WORKFLOW).replace(old, new, 1)
+                errors = check_deploy_safety.check_workflow_text(text)
+                self.assertTrue(
+                    any(
+                        "ownership" in error.lower() and action in error.lower()
+                        for error in errors
+                    ),
+                    errors,
+                )
+
     def test_workflow_has_job_time_reserve_and_step_limits(self) -> None:
         text = read(WORKFLOW)
-        self.assertIn("    timeout-minutes: 90\n", text)
+        self.assertIn("    timeout-minutes: 120\n", text)
         self.assertIn("      - name: Record job start time\n", text)
         self.assertLess(
             text.index("      - name: Record job start time\n"),
+            text.index("      - name: Record application release state\n"),
+        )
+        self.assertLess(
+            text.index("      - name: Record application release state\n"),
             text.index("      - name: Reserve job time for smoke and recovery\n"),
         )
         self.assertLess(
@@ -966,8 +1063,16 @@ class WorkflowSafetyTest(unittest.TestCase):
         reserve_start = text.index("      - name: Reserve job time for smoke and recovery\n")
         reserve_end = text.index("      - name: ", reserve_start + 1)
         reserve = text[reserve_start:reserve_end]
-        self.assertIn("3300", reserve)
-        self.assertIn("5400", reserve)
+        for setting in (
+            "job_limit=120",
+            "deploy_limit=35",
+            "smoke_limit=12",
+            "rollback_limit=25",
+            "cleanup_margin=3",
+            "reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))",
+            'if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then',
+        ):
+            self.assertIn(setting, reserve)
         self.assertIn("DEPLOY_JOB_STARTED_AT", reserve)
         deploy_start = text.index("      - name: Deploy chart\n")
         deploy_end = text.index("      - name: ", deploy_start + 1)
@@ -992,8 +1097,18 @@ class WorkflowSafetyTest(unittest.TestCase):
                 "run_started_at",
             ),
             (
-                'if [ "$remaining" -lt 3300 ]; then',
-                'if [ "$remaining" -lt 2100 ]; then',
+                '          if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then',
+                "          if false; then",
+                "job budget",
+            ),
+            (
+                "          reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))",
+                "          reserve=75",
+                "job budget",
+            ),
+            (
+                "          job_limit=120\n",
+                "          job_limit=70\n",
                 "job budget",
             ),
             (
@@ -1008,13 +1123,55 @@ class WorkflowSafetyTest(unittest.TestCase):
             ),
         )
         for old, new, expected in mutations:
-            with self.subTest(expected=expected):
+            with self.subTest(expected=expected, new=new):
                 self.assertIn(old, read(WORKFLOW))
                 text = read(WORKFLOW).replace(old, new, 1)
                 errors = check_deploy_safety.check_workflow_text(text)
                 self.assertTrue(
                     any(expected in error for error in errors), errors
                 )
+
+    def test_workflow_job_budget_is_validated_from_related_limits(self) -> None:
+        text = read(WORKFLOW).replace(
+            "    timeout-minutes: 120\n", "    timeout-minutes: 130\n", 1
+        ).replace("          job_limit=120\n", "          job_limit=130\n", 1)
+        self.assertEqual([], check_deploy_safety.check_workflow_text(text))
+
+    def test_workflow_job_time_reserve_runtime_budget(self) -> None:
+        text = read(WORKFLOW)
+        start = text.index("      - name: Reserve job time for smoke and recovery\n")
+        run = text.index("        run: |\n", start) + len("        run: |\n")
+        end = text.index("\n      - ", run)
+        script = "\n".join(
+            line[10:] if line.startswith("          ") else line
+            for line in text[run:end].splitlines()
+        ) + "\n"
+        now = int(time.time())
+        for elapsed, expected in ((0, 0), (45 * 60, 0), (45 * 60 + 1, 1)):
+            with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
+                env = os.environ.copy()
+                env["GITHUB_STEP_SUMMARY"] = str(Path(tmp) / "summary")
+                env["DEPLOY_JOB_STARTED_AT"] = str(now - elapsed)
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=REPO,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(expected, result.returncode, result.stderr)
+                if expected:
+                    self.assertIn("fewer than 75 minutes", result.stderr)
+
+    def test_workflow_curl_option_split_across_continuation_is_accepted(self) -> None:
+        old = "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null\n"
+        new = (
+            "          curl -fsS --max-ti\\\n"
+            "          me 5 http://127.0.0.1:18080/readyz >/dev/null\n"
+        )
+        self.assertIn(old, read(WORKFLOW))
+        text = read(WORKFLOW).replace(old, new, 1)
+        self.assertEqual([], check_deploy_safety.check_workflow_text(text))
 
     def test_commented_out_workflow_safeguards_are_rejected(self) -> None:
         cases = (

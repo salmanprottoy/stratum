@@ -48,8 +48,11 @@ endpoint, a reproduction, and the impact.
   budget alert at 80% actual, 100% forecasted and 100% actual spend. The budget
   sends email only and does not stop spending. The deploy workflow checks the
   Helm rollback path, runs a post-deploy smoke test through port-forwards with
-  bounded `curl` requests, and runs the verified application rollback (or
-  uninstalls a first install) when smoke fails. The seed key is passed through
+  bounded `curl` requests, and attempts a verified application rollback (or
+  uninstall of a first install) when smoke fails. Automatic rollback is refused
+  when migrations were applied or unknown, or when Helm revision ownership
+  cannot be confirmed; a smoke failure does not guarantee the previous release
+  was restored. The seed key is passed through
   the smoke step environment and is not echoed, but `scripts/smoke.sh` puts it
   in `curl -H` arguments, so it is visible in the runner process list during
   that step. The workflow also writes it to the mode-0600 values overlay at
