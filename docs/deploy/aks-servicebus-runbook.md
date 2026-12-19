@@ -44,11 +44,13 @@ The repository has these assets:
   release state, parses the deployed revision from the Helm upgrade output,
   runs a post-deploy smoke test through port-forwards, and guards recovery by
   deployment-marker and revision ownership (re-checked immediately before
-  uninstall) plus a compute-validated job time budget. It never automatically
-  rolls back an existing release; it uninstalls only a first install or
-  non-live revision-1 release. Helm has no compare-and-set operation, so
-  operators must freeze concurrent release changes from before baseline capture
-  through recovery. After smoke passes it checks the Helm rollback path. It has
+  uninstall, but not atomic with it) plus a compute-validated job time budget.
+  It never automatically rolls back an existing release in smoke-failure
+  recovery; it uninstalls only a first install or non-live release that
+  deployed the expected baseline revision. Helm has no compare-and-set
+  operation, so operators must freeze deploys, rollbacks, uninstalls and manual
+  release changes from before baseline capture through recovery. After smoke
+  passes it checks the Helm rollback path. It has
   not run against Azure.
 
 These gaps block a first run:
@@ -379,8 +381,10 @@ Check the plan:
 - The plan includes one `azurerm_consumption_budget_subscription` with three
   enabled notifications to the approved `budget_alert_email`, and one
   `azurerm_management_lock` with `lock_level = "CanNotDelete"`. A plan that
-  destroys or replaces a data service fails because of `prevent_destroy`;
-  use rollback instead.
+  destroys or replaces a data service fails because of `prevent_destroy`.
+  Stop, correct or revert the Terraform change, and review a new plan; a Helm
+  rollback does not change the Terraform configuration. If replacement is
+  intentional, require a separately approved data migration or teardown.
 - AKS shows `oidc_issuer_enabled = true`,
   `workload_identity_enabled = true` and Azure RBAC enabled.
 - The Service Bus queue shows `max_delivery_count = 3`,
@@ -1016,8 +1020,8 @@ to fix an application error.
 | Trigger | Action | Data effect |
 |---|---|---|
 | Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
-| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Inspect committed migrations and schema compatibility before retrying | Database rows from the failed hook may remain |
-| The post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, uninstalls only a first install or non-live revision-1 release, and fails. Check schema compatibility and use 11.1 | Smoke documents remain |
+| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision before smoke. Inspect committed migrations and schema compatibility before retrying | Database rows from the failed hook may remain |
+| The post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, uninstalls only a first install or non-live release that deployed the expected baseline revision, and fails. Check schema compatibility and use 11.1 | Smoke documents remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
@@ -1029,22 +1033,32 @@ to fix an application error.
 
 Before deploying, the workflow records whether the application release was
 live and its rollback baseline, or `uninstall` when no release was live. It
-also gives the Helm release a unique deployment marker for that run. Freeze
-concurrent deploys, rollbacks, uninstalls and manual release changes from
-before baseline capture until smoke and recovery finish, and coordinate through
-the shared `deploy-aks` workflow concurrency group. If post-deploy smoke fails,
-it verifies that the current Helm revision and deployment marker still belong
-to this run and re-checks ownership immediately before uninstall. It never
-runs automatic Helm rollback of an existing release: a failed earlier Helm
-upgrade can commit migrations before atomic rollback, so a later no-op migrate
-hook does not prove the baseline schema is compatible. It uninstalls only a
-first install or non-live release that deployed revision 1 after confirming
-ownership, then fails the job. Smoke failure does not guarantee the previous
-release was restored; inspect the recovery step and history. After smoke
-passes, `Check rollback path` validates both histories with the recorded
-live-before state, compares the application target to the pre-deploy baseline,
-verifies the previous manifests, and writes the summary. For the manual path,
-inspect the history first:
+classifies the release from `helm list --all` as live, present or absent, and
+records the highest retained Helm revision separately. The expected deployed
+revision is the live baseline plus one, or the highest retained revision plus
+one for a present non-live release; only a verified absent release uses
+revision 0 and expected revision 1. An unreadable retained history for a
+present non-live release fails the baseline. It gives the Helm release a
+unique deployment marker for
+that run. Freeze all deploys, rollbacks, uninstalls and manual release changes
+from before baseline capture until smoke and recovery finish; the shared
+`deploy-aks` concurrency group does not serialize manual Helm commands. If
+post-deploy smoke fails, it verifies that the current Helm revision and
+deployment marker still belong to this run and re-checks ownership immediately
+before uninstall; Helm has no compare-and-set operation and the check is not
+atomic with uninstall. The smoke-failure recovery step never runs automatic
+Helm rollback of an existing release: a failed earlier Helm upgrade can commit
+migrations before atomic rollback, so a later no-op migrate hook does not
+prove the baseline schema is compatible. The deploy step's `--atomic` flag can
+still roll back a failed upgrade before smoke runs; committed migrations remain,
+so inspect schema compatibility before retrying. Recovery uninstalls only a
+first install or non-live release that deployed the expected baseline revision
+after confirming ownership, then fails the job. Smoke failure does not
+guarantee that the previous release was restored; inspect the recovery step
+and history. After smoke passes, `Check rollback path` validates both histories
+with the recorded live-before state, compares the application target to the
+pre-deploy baseline, verifies the previous manifests, and writes the summary.
+For the manual path, inspect the history first:
 
 ```bash
 helm history stratum -n stratum
@@ -1252,9 +1266,11 @@ lock remains. For emergency revocation without tearing down the deployment,
 follow the lock backup, temporary lock removal, role removal or replacement,
 lock restore and verification steps in
 [github-oidc-deploy.md](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).
-Do not use the section 11.4 teardown procedure for this. Record the revocation
-and lock timeline, rotate affected credentials, and confirm `az lock list`
-shows `CanNotDelete` restored.
+Run that procedure's preflight before removing the lock to load the approved
+`deploy.local.tfvars` inputs and PostgreSQL password, and pass the reviewed
+empty or replacement `deploy_principal_id`. Do not use the section 11.4
+teardown procedure for this. Record the revocation and lock timeline, rotate
+affected credentials, and confirm `az lock list` shows `CanNotDelete` restored.
 
 ## 12. Close-out
 

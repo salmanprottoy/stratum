@@ -51,13 +51,18 @@ endpoint, a reproduction, and the impact.
   (`Microsoft.Consumption/budgets/write`) even when `DEPLOY_SCOPE` is narrower.
   The deploy workflow checks the Helm rollback path, runs a post-deploy smoke
   test through port-forwards with bounded `curl` requests, and attempts a
-  guarded recovery when smoke fails. It verifies the release deployment marker
-  and revision before each Helm mutation and freezes release changes from
-  baseline capture through recovery. It never automatically rolls back an
-  existing release because schema compatibility cannot be confirmed after an
-  earlier failed upgrade; a first install or non-live revision-1 release is
-  uninstalled only after ownership is confirmed. A smoke failure does not
-  guarantee the previous release was restored. The seed key is passed through
+  guarded recovery when smoke fails. During smoke-failure recovery it verifies
+  the release deployment marker and revision before uninstall; the check is
+  not atomic with uninstall. It never automatically rolls back an existing
+  release because schema compatibility cannot be confirmed after an earlier
+  failed upgrade; a first install or non-live release that deployed the
+  expected baseline revision is uninstalled only after ownership is confirmed.
+  The deploy command's `--atomic` flag can still roll back a failed upgrade
+  before smoke runs, and that atomic rollback does not revert migrations. The
+  workflow concurrency group serializes workflow runs only, not manual Helm
+  commands; operators must freeze deploys, rollbacks, uninstalls and manual
+  release changes from before baseline capture until smoke and recovery finish.
+  A smoke failure does not guarantee the previous release was restored. The seed key is passed through
   the smoke step environment and is not echoed, but `scripts/smoke.sh` puts it
   in `curl -H` arguments, so it is visible in the runner process list during
   that step. The workflow also writes it to the mode-0600 values overlay at

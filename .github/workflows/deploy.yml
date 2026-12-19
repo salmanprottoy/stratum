@@ -15,7 +15,7 @@ jobs:
     name: deploy to AKS
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     environment:
       name: aks
     permissions:
@@ -255,7 +255,24 @@ jobs:
       - name: Record application release state
         run: |
           set -euo pipefail
-          APP_RELEASE_LIVE_BEFORE_DEPLOY="$(helm list --all -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py release-live --release "$RELEASE_NAME")"
+          APP_RELEASE_STATE="$(helm list --all -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py release-state --release "$RELEASE_NAME")"
+          APP_RELEASE_LIVE_BEFORE_DEPLOY=false
+          APP_RELEASE_PRESENT_BEFORE_DEPLOY=false
+          case "$APP_RELEASE_STATE" in
+            live)
+              APP_RELEASE_LIVE_BEFORE_DEPLOY=true
+              APP_RELEASE_PRESENT_BEFORE_DEPLOY=true
+              ;;
+            present)
+              APP_RELEASE_PRESENT_BEFORE_DEPLOY=true
+              ;;
+            absent)
+              ;;
+            *)
+              echo "error: could not classify the application Helm release state" >&2
+              exit 1
+              ;;
+          esac
           echo "APP_RELEASE_LIVE_BEFORE_DEPLOY=$APP_RELEASE_LIVE_BEFORE_DEPLOY" >> "$GITHUB_ENV"
           if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then
             APP_ROLLBACK_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py deployed-revision)"
@@ -265,15 +282,32 @@ jobs:
             fi
             helm get manifest "$RELEASE_NAME" -n "$NAMESPACE" --revision "$APP_ROLLBACK_REVISION" >/dev/null
             echo "APP_ROLLBACK_REVISION=$APP_ROLLBACK_REVISION" >> "$GITHUB_ENV"
+            echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_ROLLBACK_REVISION + 1))" >> "$GITHUB_ENV"
           else
             echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"
+            APP_HIGHEST_RETAINED_REVISION=0
+            if [ "$APP_RELEASE_PRESENT_BEFORE_DEPLOY" = "true" ]; then
+              if ! APP_RETAINED_HISTORY="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json)"; then
+                echo "error: could not resolve retained Helm history for the non-live release" >&2
+                exit 1
+              fi
+              if ! APP_HIGHEST_RETAINED_REVISION="$(printf '%s\n' "$APP_RETAINED_HISTORY" | python3 scripts/ci/helm_state.py latest-revision)"; then
+                echo "error: could not resolve retained Helm history for the non-live release" >&2
+                exit 1
+              fi
+            fi
+            if ! [[ "$APP_HIGHEST_RETAINED_REVISION" =~ ^[0-9]+$ ]]; then
+              echo "error: could not resolve retained Helm history for the non-live release" >&2
+              exit 1
+            fi
+            echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_HIGHEST_RETAINED_REVISION + 1))" >> "$GITHUB_ENV"
           fi
 
       - name: Reserve job time for smoke and recovery
         run: |
           set -euo pipefail
-          job_limit=120
-          deploy_limit=45
+          job_limit=180
+          deploy_limit=65
           smoke_limit=20
           rollback_limit=25
           cleanup_margin=3
@@ -288,7 +322,7 @@ jobs:
 
       - name: Deploy chart
         id: deploy_chart
-        timeout-minutes: 45
+        timeout-minutes: 65
         run: |
           set -euo pipefail
           UPGRADE_OUTPUT="$(helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
@@ -302,14 +336,9 @@ jobs:
           printf '%s\n' "$UPGRADE_OUTPUT"
           APP_DEPLOYED_REVISION=unknown
           if APP_DEPLOYED_REVISION="$(printf '%s\n' "$UPGRADE_OUTPUT" | python3 scripts/ci/helm_state.py upgrade-revision)" && [[ "$APP_DEPLOYED_REVISION" =~ ^[0-9]+$ ]]; then
-            if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then
-              EXPECTED_APP_REVISION="$((APP_ROLLBACK_REVISION + 1))"
-            else
-              EXPECTED_APP_REVISION=1
-            fi
-            if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then
+            if [ "$APP_DEPLOYED_REVISION" != "${APP_EXPECTED_DEPLOYED_REVISION:-}" ]; then
               APP_DEPLOYED_REVISION=unknown
-              echo "::warning::deployed Helm revision does not follow the pre-deploy baseline; automatic rollback will be skipped"
+              echo "::warning::deployed Helm revision does not follow the expected baseline revision; automatic rollback will be skipped"
             fi
           else
             APP_DEPLOYED_REVISION=unknown

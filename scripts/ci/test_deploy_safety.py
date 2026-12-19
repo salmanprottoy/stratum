@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -1128,13 +1129,18 @@ class WorkflowSafetyTest(unittest.TestCase):
             'python3 scripts/ci/helm_state.py owned-revision --revision "$APP_DEPLOYED_REVISION" --marker "$DEPLOY_RELEASE_MARKER"',
             text,
         )
-        for fragment in (
-            'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then',
-            'EXPECTED_APP_REVISION="$((APP_ROLLBACK_REVISION + 1))"',
-            'EXPECTED_APP_REVISION=1',
-            'if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then',
-        ):
-            self.assertIn(fragment, text)
+        self.assertIn(
+            'if [ "$APP_DEPLOYED_REVISION" != "${APP_EXPECTED_DEPLOYED_REVISION:-}" ]; then',
+            text,
+        )
+        self.assertIn(
+            'echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_ROLLBACK_REVISION + 1))" >> "$GITHUB_ENV"',
+            text,
+        )
+        self.assertIn(
+            'echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_HIGHEST_RETAINED_REVISION + 1))" >> "$GITHUB_ENV"',
+            text,
+        )
         self.assertIn(
             'echo "Migrate hook record: APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED"',
             text,
@@ -1154,21 +1160,21 @@ class WorkflowSafetyTest(unittest.TestCase):
             for line in text[start:end].splitlines()
         ) + "\n"
         cases = (
-            ("true", "2", "REVISION: 3\n", "3"),
-            ("true", "2", "REVISION: 4\n", "unknown"),
-            ("false", "uninstall", "REVISION: 1\n", "1"),
-            ("false", "uninstall", "REVISION: 2\n", "unknown"),
-            ("true", "2", "not helm output\n", "unknown"),
+            ("3", "REVISION: 3\n", "3"),
+            ("3", "REVISION: 4\n", "unknown"),
+            ("1", "REVISION: 1\n", "1"),
+            ("3", "REVISION: 2\n", "unknown"),
+            ("", "REVISION: 1\n", "unknown"),
+            ("3", "not helm output\n", "unknown"),
         )
-        for live, rollback, output, expected in cases:
-            with self.subTest(live=live, output=output), tempfile.TemporaryDirectory() as tmp:
+        for expected_revision, output, expected in cases:
+            with self.subTest(expected_revision=expected_revision, output=output), tempfile.TemporaryDirectory() as tmp:
                 env_file = Path(tmp) / "github_env"
                 env_file.write_text("")
                 env = os.environ.copy()
                 env.update(
                     {
-                        "APP_RELEASE_LIVE_BEFORE_DEPLOY": live,
-                        "APP_ROLLBACK_REVISION": rollback,
+                        "APP_EXPECTED_DEPLOYED_REVISION": expected_revision,
                         "UPGRADE_OUTPUT": output,
                         "GITHUB_ENV": str(env_file),
                     }
@@ -1184,6 +1190,124 @@ class WorkflowSafetyTest(unittest.TestCase):
                 self.assertEqual(
                     f"APP_DEPLOYED_REVISION={expected}\n", env_file.read_text()
                 )
+
+    def test_application_baseline_retained_history_runtime(self) -> None:
+        text = read(WORKFLOW)
+        start = text.index("      - name: Record application release state\n")
+        run = text.index("        run: |\n", start) + len("        run: |\n")
+        end = text.index("\n      - ", run)
+        script = "set -euo pipefail\n" + "\n".join(
+            line[10:] if line.startswith("          ") else line
+            for line in text[run:end].splitlines()
+        ) + "\n"
+        cases = (
+            (
+                "verified absent release",
+                [],
+                "",
+                False,
+                "APP_ROLLBACK_REVISION=uninstall\nAPP_EXPECTED_DEPLOYED_REVISION=1\n",
+                None,
+            ),
+            (
+                "non-live retained",
+                [{"name": "stratum", "status": "uninstalled"}],
+                json.dumps(
+                    [
+                        {"revision": 1, "status": "uninstalled"},
+                        {"revision": 2, "status": "uninstalled"},
+                    ]
+                ),
+                False,
+                "APP_RELEASE_LIVE_BEFORE_DEPLOY=false\nAPP_ROLLBACK_REVISION=uninstall\nAPP_EXPECTED_DEPLOYED_REVISION=3\n",
+                None,
+            ),
+            (
+                "non-live retained history lookup failure",
+                [{"name": "stratum", "status": "uninstalled"}],
+                "",
+                True,
+                None,
+                "could not resolve retained Helm history",
+            ),
+            (
+                "live release",
+                [{"name": "stratum", "status": "deployed"}],
+                json.dumps(
+                    [
+                        {"revision": 1, "status": "superseded"},
+                        {"revision": 2, "status": "deployed"},
+                    ]
+                ),
+                False,
+                "APP_RELEASE_LIVE_BEFORE_DEPLOY=true\nAPP_ROLLBACK_REVISION=2\nAPP_EXPECTED_DEPLOYED_REVISION=3\n",
+                None,
+            ),
+            (
+                "invalid retained history",
+                [{"name": "stratum", "status": "uninstalled"}],
+                json.dumps([{"revision": "bad", "status": "uninstalled"}]),
+                False,
+                None,
+                "could not resolve retained Helm history",
+            ),
+        )
+        for (
+            label,
+            releases,
+            history,
+            history_failure,
+            expected,
+            expected_error,
+        ) in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                fake_helm = bin_dir / "helm"
+                fake_helm.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "case \"$*\" in\n"
+                    "  list*) printf '%s\\n' \"$FAKE_HELM_LIST\" ;;\n"
+                    "  history*)\n"
+                    "    if [ -n \"${FAKE_HISTORY_MISSING:-}\" ]; then exit 1; fi\n"
+                    "    printf '%s\\n' \"$FAKE_HELM_HISTORY\" ;;\n"
+                    "  get*) exit 0 ;;\n"
+                    "  *) exit 1 ;;\n"
+                    "esac\n"
+                )
+                fake_helm.chmod(0o755)
+                env_file = tmp_path / "github_env"
+                env_file.write_text("")
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                        "NAMESPACE": "stratum",
+                        "RELEASE_NAME": "stratum",
+                        "GITHUB_ENV": str(env_file),
+                        "FAKE_HELM_LIST": json.dumps(releases),
+                        "FAKE_HELM_HISTORY": history,
+                    }
+                )
+                if history_failure:
+                    env["FAKE_HISTORY_MISSING"] = "1"
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=REPO,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                if expected is None:
+                    self.assertNotEqual(0, result.returncode)
+                    if expected_error is not None:
+                        self.assertIn(expected_error, result.stderr)
+                else:
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    lines = env_file.read_text().splitlines()
+                    for line in expected.splitlines():
+                        self.assertIn(line, lines)
 
     def test_workflow_deploy_migration_evidence_must_be_published(self) -> None:
         old = '          echo "Migrate hook record: APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED"\n'
@@ -1361,18 +1485,22 @@ class WorkflowSafetyTest(unittest.TestCase):
                 )
 
     def test_workflow_rejects_deployed_revision_not_following_baseline(self) -> None:
-        old = '            if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then\n'
+        old = '            if [ "$APP_DEPLOYED_REVISION" != "${APP_EXPECTED_DEPLOYED_REVISION:-}" ]; then\n'
         self.assertIn(old, read(WORKFLOW))
         text = read(WORKFLOW).replace(old, "            if false; then\n", 1)
         errors = check_deploy_safety.check_workflow_text(text)
-        self.assertTrue(any("pre-deploy baseline" in error for error in errors), errors)
+        self.assertTrue(any("expected baseline" in error for error in errors), errors)
 
-    def test_workflow_rejects_non_live_release_not_at_revision_one(self) -> None:
-        old = "              EXPECTED_APP_REVISION=1\n"
+    def test_workflow_requires_retained_history_expected_revision(self) -> None:
+        old = '            echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_HIGHEST_RETAINED_REVISION + 1))" >> "$GITHUB_ENV"\n'
         self.assertIn(old, read(WORKFLOW))
-        text = read(WORKFLOW).replace(old, "              EXPECTED_APP_REVISION=0\n", 1)
+        text = read(WORKFLOW).replace(
+            old,
+            '            echo "APP_EXPECTED_DEPLOYED_REVISION=1" >> "$GITHUB_ENV"\n',
+            1,
+        )
         errors = check_deploy_safety.check_workflow_text(text)
-        self.assertTrue(any("pre-deploy baseline" in error for error in errors), errors)
+        self.assertTrue(any("retained" in error.lower() for error in errors), errors)
 
     def test_deploy_migration_recording_uses_helper_results(self) -> None:
         text = read(WORKFLOW)
@@ -1524,7 +1652,7 @@ class WorkflowSafetyTest(unittest.TestCase):
 
     def test_workflow_has_job_time_reserve_and_step_limits(self) -> None:
         text = read(WORKFLOW)
-        self.assertIn("    timeout-minutes: 120\n", text)
+        self.assertIn("    timeout-minutes: 180\n", text)
         self.assertIn("      - name: Record job start time\n", text)
         self.assertLess(
             text.index("      - name: Record job start time\n"),
@@ -1542,8 +1670,8 @@ class WorkflowSafetyTest(unittest.TestCase):
         reserve_end = text.index("      - name: ", reserve_start + 1)
         reserve = text[reserve_start:reserve_end]
         for setting in (
-            "job_limit=120",
-            "deploy_limit=45",
+            "job_limit=180",
+            "deploy_limit=65",
             "smoke_limit=20",
             "rollback_limit=25",
             "cleanup_margin=3",
@@ -1554,7 +1682,7 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertIn("DEPLOY_JOB_STARTED_AT", reserve)
         deploy_start = text.index("      - name: Deploy chart\n")
         deploy_end = text.index("      - name: ", deploy_start + 1)
-        self.assertIn("timeout-minutes: 45", text[deploy_start:deploy_end])
+        self.assertIn("timeout-minutes: 65", text[deploy_start:deploy_end])
         smoke_start = text.index("      - name: Post-deploy smoke\n")
         smoke_end = text.index("      - name: ", smoke_start + 1)
         self.assertIn("timeout-minutes: 20", text[smoke_start:smoke_end])
@@ -1581,16 +1709,16 @@ class WorkflowSafetyTest(unittest.TestCase):
             ),
             (
                 "          reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))",
-                "          reserve=93",
+                "          reserve=113",
                 "job budget",
             ),
             (
-                "          job_limit=120\n",
+                "          job_limit=180\n",
                 "          job_limit=70\n",
                 "job budget",
             ),
             (
-                "        timeout-minutes: 45\n",
+                "        timeout-minutes: 65\n",
                 "        timeout-minutes: 20\n",
                 "Deploy chart",
             ),
@@ -1611,9 +1739,47 @@ class WorkflowSafetyTest(unittest.TestCase):
 
     def test_workflow_job_budget_is_validated_from_related_limits(self) -> None:
         text = read(WORKFLOW).replace(
-            "    timeout-minutes: 120\n", "    timeout-minutes: 130\n", 1
-        ).replace("          job_limit=120\n", "          job_limit=130\n", 1)
+            "    timeout-minutes: 180\n", "    timeout-minutes: 190\n", 1
+        ).replace("          job_limit=180\n", "          job_limit=190\n", 1)
         self.assertEqual([], check_deploy_safety.check_workflow_text(text))
+
+    def test_workflow_job_budget_low_time_branch_needs_its_own_exit(self) -> None:
+        base = read(WORKFLOW)
+        guard = (
+            '          if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then\n'
+            '            echo "::error::fewer than ${reserve} minutes remain in the ${job_limit}-minute deploy job; refusing to deploy without upgrade, smoke and recovery time" >&2\n'
+            "            exit 1\n"
+            "          fi\n"
+        )
+        self.assertIn(guard, base)
+        mutated_cases = (
+            (
+                "unrelated branch exit",
+                '          if [ -z "${DEPLOY_JOB_STARTED_AT:-}" ]; then\n'
+                "            exit 1\n"
+                "          fi\n"
+                '          if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then\n'
+                '            echo "::error::fewer than ${reserve} minutes remain in the ${job_limit}-minute deploy job; refusing to deploy without upgrade, smoke and recovery time" >&2\n'
+                "          fi\n",
+            ),
+            (
+                "nested conditional exit",
+                '          if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then\n'
+                '            echo "::error::fewer than ${reserve} minutes remain in the ${job_limit}-minute deploy job; refusing to deploy without upgrade, smoke and recovery time" >&2\n'
+                '            if [ -z "${DEPLOY_JOB_STARTED_AT:-}" ]; then\n'
+                "              exit 1\n"
+                "            fi\n"
+                "          fi\n",
+            ),
+        )
+        for label, replacement in mutated_cases:
+            with self.subTest(label=label):
+                errors = check_deploy_safety.check_workflow_text(
+                    base.replace(guard, replacement, 1)
+                )
+                self.assertTrue(
+                    any("fail before deploy" in error for error in errors), errors
+                )
 
     def test_workflow_job_time_reserve_runtime_budget(self) -> None:
         text = read(WORKFLOW)
@@ -1625,7 +1791,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             for line in text[run:end].splitlines()
         ) + "\n"
         now = int(time.time())
-        for elapsed, expected in ((0, 0), (27 * 60, 0), (27 * 60 + 1, 1)):
+        for elapsed, expected in ((0, 0), (67 * 60, 0), (67 * 60 + 1, 1)):
             with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 bin_dir = tmp_path / "bin"
@@ -1647,16 +1813,21 @@ class WorkflowSafetyTest(unittest.TestCase):
                 )
                 self.assertEqual(expected, result.returncode, result.stderr)
                 if expected:
-                    self.assertIn("fewer than 93 minutes", result.stderr)
+                    self.assertIn("fewer than 113 minutes", result.stderr)
 
     def test_workflow_deploy_budget_covers_helm_timeout_phases(self) -> None:
+        base = read(WORKFLOW)
         old = '            --timeout 10m)"\n'
-        self.assertIn(old, read(WORKFLOW))
-        text = read(WORKFLOW).replace(old, '            --timeout 15m)"\n', 1)
-        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertIn(old, base)
+        tight = base.replace(old, '            --timeout 11m)"\n', 1)
+        errors = check_deploy_safety.check_workflow_text(tight)
         self.assertTrue(
-            any("Helm --timeout phases" in error for error in errors), errors
+            any("Helm --timeout waits" in error for error in errors), errors
         )
+        exact = tight.replace(
+            "          deploy_limit=65\n", "          deploy_limit=67\n", 1
+        ).replace("        timeout-minutes: 65\n", "        timeout-minutes: 67\n", 1)
+        self.assertEqual([], check_deploy_safety.check_workflow_text(exact))
 
     def test_workflow_curl_requires_timeout_per_transfer(self) -> None:
         old = "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null\n"
@@ -1713,6 +1884,30 @@ class WorkflowSafetyTest(unittest.TestCase):
                     self.assertTrue(
                         any("--max-time" in error for error in errors), errors
                     )
+
+    def test_workflow_quoted_run_key_is_scanned_for_curl_timeouts(self) -> None:
+        base = read(WORKFLOW)
+        obs_start = base.index("      - name: Verify observability\n")
+        marker = "        run: |\n"
+        run_at = base.index(marker, obs_start)
+        timed = "          curl -fsS --max-time 5 http://127.0.0.1:19090/-/ready >/dev/null\n"
+        untimed = "          curl -fsS http://127.0.0.1:19090/-/ready >/dev/null\n"
+        self.assertIn(timed, base)
+        for key in ('"run"', "'run'"):
+            with self.subTest(key=key):
+                quoted = (
+                    base[:run_at]
+                    + f"        {key}: |\n"
+                    + base[run_at + len(marker):]
+                )
+                self.assertEqual(
+                    [], check_deploy_safety.check_workflow_text(quoted)
+                )
+                mutated = quoted.replace(timed, untimed, 1)
+                errors = check_deploy_safety.check_workflow_text(mutated)
+                self.assertTrue(
+                    any("--max-time" in error for error in errors), errors
+                )
 
     def test_workflow_folded_run_block_folds_command_lines(self) -> None:
         base = read(WORKFLOW)
