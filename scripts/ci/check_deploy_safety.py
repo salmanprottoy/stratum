@@ -830,6 +830,23 @@ def check_smoke_text(text: str) -> List[str]:
     return _curl_timeout_errors("smoke", text)
 
 
+def _fold_yaml_block(text: str) -> str:
+    """Fold a YAML '>' block scalar into its script text."""
+    result = ""
+    previous_more_indented = False
+    for line in text.splitlines():
+        if not line.strip():
+            result += "\n"
+            previous_more_indented = False
+            continue
+        more_indented = line[0] in " \t"
+        if result and not result.endswith("\n"):
+            result += "\n" if previous_more_indented or more_indented else " "
+        result += line
+        previous_more_indented = more_indented
+    return result
+
+
 def _step_run_script(step: str) -> str:
     lines = step.splitlines()
     for index, line in enumerate(lines):
@@ -842,12 +859,14 @@ def _step_run_script(step: str) -> str:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             return value
+        folded = value.startswith(">")
         body: List[str] = []
         for raw in lines[index + 1 :]:
             if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= base:
                 break
             body.append(raw)
-        return textwrap.dedent("\n".join(body))
+        script = textwrap.dedent("\n".join(body))
+        return _fold_yaml_block(script) if folded else script
     return ""
 
 

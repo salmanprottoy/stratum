@@ -1253,11 +1253,29 @@ class WorkflowSafetyTest(unittest.TestCase):
                 self.assertEqual(
                     [], check_deploy_safety.check_workflow_text(header)
                 )
-                mutated = header.replace(timed, untimed, 1)
-                errors = check_deploy_safety.check_workflow_text(mutated)
-                self.assertTrue(
-                    any("--max-time" in error for error in errors), errors
-                )
+                if variant.startswith("|"):
+                    mutated = header.replace(timed, untimed, 1)
+                    errors = check_deploy_safety.check_workflow_text(mutated)
+                    self.assertTrue(
+                        any("--max-time" in error for error in errors), errors
+                    )
+
+    def test_workflow_folded_run_block_folds_command_lines(self) -> None:
+        base = read(WORKFLOW)
+        cleanup = "      - name: Clean up runner secret files\n"
+        insert_at = base.index(cleanup)
+        folded_step = (
+            "      - name: Check folded curl\n"
+            "        run: >\n"
+            "          curl -fsS\n"
+            "          --max-time 5 http://127.0.0.1:19090/-/ready >/dev/null\n\n"
+        )
+        valid = base[:insert_at] + folded_step + base[insert_at:]
+        self.assertEqual([], check_deploy_safety.check_workflow_text(valid))
+        unbounded = folded_step.replace("          --max-time 5 ", "")
+        mutated = base[:insert_at] + unbounded + base[insert_at:]
+        errors = check_deploy_safety.check_workflow_text(mutated)
+        self.assertTrue(any("--max-time" in error for error in errors), errors)
 
     def test_commented_out_workflow_safeguards_are_rejected(self) -> None:
         cases = (
