@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 MICROS_PER_USD = 1_000_000
 MAX_MICROS = 1 << 62
+AI_SPEND_CAP_EXCEEDED = "ai_spend_cap_exceeded"
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,13 @@ from .providers import (
     MetadataExtractor,
 )
 from .repository import Repository
-from .spend import Pricing, TokenUsage, cost_micros, month_start
+from .spend import (
+    AI_SPEND_CAP_EXCEEDED,
+    Pricing,
+    TokenUsage,
+    cost_micros,
+    month_start,
+)
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer("stratum-ai-worker")
@@ -167,7 +173,7 @@ class Pipeline:
             self.pricing.monthly_budget_micros,
         )
         if not allowed:
-            raise PermanentError("ai_spend_cap_exceeded")
+            raise PermanentError(AI_SPEND_CAP_EXCEEDED)
         return period_start, amount_micros
 
     async def _settle(

@@ -12,6 +12,7 @@ from pgvector.asyncpg import register_vector
 
 from .errors import PermanentError
 from .events import EVENT_TYPE, SCHEMA_VERSION
+from .spend import AI_SPEND_CAP_EXCEEDED
 
 
 @dataclass(frozen=True)
@@ -66,13 +67,14 @@ class Repository:
                         OR (status = 'PROCESSING'
                             AND processing_started_at < NOW() - make_interval(secs => $3))
                         OR (status = 'FAILED'
-                            AND error_code = 'ai_spend_cap_exceeded')
+                            AND error_code = $4)
                    )
                 RETURNING id
                 """,
                 document_id,
                 tenant_id,
                 self.lease_seconds,
+                AI_SPEND_CAP_EXCEEDED,
             )
             if claimed is not None:
                 return Claim("claimed", "PROCESSING")

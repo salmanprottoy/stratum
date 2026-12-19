@@ -22,9 +22,28 @@ type UsageEmbedder interface {
 	EmbedWithUsage(ctx context.Context, texts []string) ([][]float32, int, error)
 }
 
+// RetryingEmbedder reports the maximum provider attempts for one Embed call.
+// Search reserves spend for the full retry budget.
+type RetryingEmbedder interface {
+	Attempts() int
+}
+
 func monthStart(t time.Time) time.Time {
 	t = t.UTC()
 	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+func reservationCostMicros(tokens, attempts int, priceMicrosPerMillion int64) int64 {
+	if tokens <= 0 || priceMicrosPerMillion <= 0 {
+		return 0
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	if tokens > math.MaxInt/attempts {
+		return math.MaxInt64
+	}
+	return tokenCostMicros(tokens*attempts, priceMicrosPerMillion)
 }
 
 func tokenCostMicros(tokens int, priceMicrosPerMillion int64) int64 {
