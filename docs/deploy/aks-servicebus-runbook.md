@@ -39,15 +39,17 @@ The repository has these assets:
   collector, Jaeger, Prometheus with the SLO alert rules, Alertmanager and
   Grafana with the Stratum pipeline dashboard.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
-  pushes both images, applies Terraform with remote state,   installs the observability stack and KEDA, and deploys the chart. It records
-  the pre-deploy release state, parses the deployed revision from the Helm
-  upgrade output, runs a post-deploy smoke test through port-forwards, and
-  guards automatic recovery by deployment-marker and revision ownership
-  (re-checked immediately before each Helm mutation), migration state and a
-  compute-validated job time
-  budget. Helm has no compare-and-set operation, so operators must freeze
-  concurrent release changes during recovery. After smoke passes it checks the
-  Helm rollback path. It has not run against Azure.
+  pushes both images, applies Terraform with remote state, installs the
+  observability stack and KEDA, and deploys the chart. It records the pre-deploy
+  release state, parses the deployed revision from the Helm upgrade output,
+  runs a post-deploy smoke test through port-forwards, and guards recovery by
+  deployment-marker and revision ownership (re-checked immediately before
+  uninstall) plus a compute-validated job time budget. It never automatically
+  rolls back an existing release; it uninstalls only a first install or
+  non-live revision-1 release. Helm has no compare-and-set operation, so
+  operators must freeze concurrent release changes from before baseline capture
+  through recovery. After smoke passes it checks the Helm rollback path. It has
+  not run against Azure.
 
 These gaps block a first run:
 
@@ -109,7 +111,7 @@ resource.
 | `namespace` | No | `stratum` | `stratum` |
 | `release_name` | No | `stratum` | `stratum` |
 | `postgres_admin_login` | No | `stratumadmin` | `stratumadmin` |
-| `monthly_budget_amount` | No | `100` | Approved monthly subscription budget amount |
+| `monthly_budget_amount` | No | `100` | Approved monthly subscription budget amount; minimum 1 |
 | `budget_alert_email` | Yes | none | Approved email mailbox for budget alerts |
 | `tags` | No | project and owner | Add cost and owner tags |
 
@@ -267,9 +269,11 @@ az account show --query "{name:name,id:id,tenantId:tenantId}" -o table
 ```
 
 The operator needs `Contributor` and `User Access Administrator` on the
-subscription, or `Owner`. Terraform creates role assignments and federated
-credentials. Neither role grants AKS data-plane access or ACR push access by
-default. Section 5 and section 6 cover those two checks.
+subscription, or `Owner`, plus permission to create subscription budgets
+(`Microsoft.Consumption/budgets/write`, for example `Cost Management
+Contributor`). Terraform creates role assignments and federated credentials.
+Neither role grants AKS data-plane access or ACR push access by default.
+Section 5 and section 6 cover those two checks.
 
 Check the resource providers:
 

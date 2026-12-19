@@ -342,6 +342,8 @@ jobs:
             APP_MIGRATIONS_APPLIED=unknown
           fi
           echo "APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED" >> "$GITHUB_ENV"
+          echo "Migrate hook record: APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED"
+          echo "- Migrate hook record: \`APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post-deploy smoke
         id: smoke
