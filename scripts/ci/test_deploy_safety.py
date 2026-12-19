@@ -1135,6 +1135,161 @@ class WorkflowSafetyTest(unittest.TestCase):
             'if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then',
         ):
             self.assertIn(fragment, text)
+        self.assertIn(
+            'echo "Migrate hook record: APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED"',
+            text,
+        )
+        self.assertIn(
+            'echo "- Migrate hook record: \\`APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED\\`" >> "$GITHUB_STEP_SUMMARY"',
+            text,
+        )
+
+    def test_deploy_revision_baseline_runtime(self) -> None:
+        text = read(WORKFLOW)
+        start = text.index("          APP_DEPLOYED_REVISION=unknown\n")
+        marker = '          echo "APP_DEPLOYED_REVISION=$APP_DEPLOYED_REVISION" >> "$GITHUB_ENV"\n'
+        end = text.index(marker, start) + len(marker)
+        script = "set -euo pipefail\n" + "\n".join(
+            line[10:] if line.startswith("          ") else line
+            for line in text[start:end].splitlines()
+        ) + "\n"
+        cases = (
+            ("true", "2", "REVISION: 3\n", "3"),
+            ("true", "2", "REVISION: 4\n", "unknown"),
+            ("false", "uninstall", "REVISION: 1\n", "1"),
+            ("false", "uninstall", "REVISION: 2\n", "unknown"),
+            ("true", "2", "not helm output\n", "unknown"),
+        )
+        for live, rollback, output, expected in cases:
+            with self.subTest(live=live, output=output), tempfile.TemporaryDirectory() as tmp:
+                env_file = Path(tmp) / "github_env"
+                env_file.write_text("")
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "APP_RELEASE_LIVE_BEFORE_DEPLOY": live,
+                        "APP_ROLLBACK_REVISION": rollback,
+                        "UPGRADE_OUTPUT": output,
+                        "GITHUB_ENV": str(env_file),
+                    }
+                )
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=REPO,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(
+                    f"APP_DEPLOYED_REVISION={expected}\n", env_file.read_text()
+                )
+
+    def test_workflow_deploy_migration_evidence_must_be_published(self) -> None:
+        old = '          echo "Migrate hook record: APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED"\n'
+        self.assertIn(old, read(WORKFLOW))
+        errors = check_deploy_safety.check_workflow_text(
+            read(WORKFLOW).replace(old, "", 1)
+        )
+        self.assertTrue(
+            any("migration hook record" in error for error in errors), errors
+        )
+
+    def test_smoke_failure_recovery_runtime(self) -> None:
+        text = read(WORKFLOW)
+        start = text.index("      - name: Roll back on smoke failure\n")
+        run = text.index("        run: |\n", start) + len("        run: |\n")
+        end = text.index("\n      - ", run)
+        script = "set -euo pipefail\n" + "\n".join(
+            line[10:] if line.startswith("          ") else line
+            for line in text[run:end].splitlines()
+        ) + "\n"
+        marker = "deploy-123-1"
+        cases = (
+            (
+                "1",
+                "2",
+                marker,
+                [{"revision": 2, "status": "deployed", "description": marker}],
+                "automatic rollback of an existing release is disabled",
+                False,
+                False,
+            ),
+            (
+                "uninstall",
+                "1",
+                marker,
+                [{"revision": 1, "status": "deployed", "description": marker}],
+                "used the verified rollback path",
+                True,
+                False,
+            ),
+            (
+                "uninstall",
+                "1",
+                marker,
+                [{"revision": 1, "status": "deployed", "description": "other"}],
+                "cannot confirm the current Helm release",
+                False,
+                False,
+            ),
+            (
+                "1",
+                "unknown",
+                marker,
+                [{"revision": 1, "status": "deployed", "description": marker}],
+                "deployed revision is unknown",
+                False,
+                False,
+            ),
+        )
+        for rollback, deployed, release_marker, history, expected, allow_uninstall, allow_rollback in cases:
+            with self.subTest(expected=expected, deployed=deployed), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                helm_log = tmp_path / "helm.log"
+                fake_helm = bin_dir / "helm"
+                fake_helm.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "printf '%s\\n' \"$*\" >> \"$FAKE_HELM_LOG\"\n"
+                    "case \"$*\" in\n"
+                    "  history*) printf '%s\\n' \"$FAKE_HELM_HISTORY\" ;;\n"
+                    "  uninstall*|rollback*) exit 0 ;;\n"
+                    "  *) exit 1 ;;\n"
+                    "esac\n"
+                )
+                fake_helm.chmod(0o755)
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                        "NAMESPACE": "stratum",
+                        "RELEASE_NAME": "stratum",
+                        "DEPLOY_RELEASE_MARKER": marker,
+                        "APP_DEPLOYED_REVISION": deployed,
+                        "APP_ROLLBACK_REVISION": rollback,
+                        "APP_MIGRATIONS_APPLIED": "false",
+                        "FAKE_HELM_LOG": str(helm_log),
+                        "FAKE_HELM_HISTORY": __import__("json").dumps(history),
+                    }
+                )
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=REPO,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(expected, result.stdout + result.stderr)
+                calls = helm_log.read_text() if helm_log.exists() else ""
+                if allow_uninstall:
+                    self.assertIn("uninstall stratum -n stratum", calls)
+                else:
+                    self.assertNotIn("uninstall", calls)
+                if not allow_rollback:
+                    self.assertNotIn("rollback", calls)
 
     def test_workflow_pins_tested_helm_version(self) -> None:
         text = read(WORKFLOW)

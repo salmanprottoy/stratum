@@ -1208,6 +1208,13 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: Deploy chart must record APP_MIGRATIONS_APPLIED for rollback migration compatibility"
         )
+    if (
+        'echo "Migrate hook record: APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED"' not in deploy_code
+        or 'Migrate hook record: \\`APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED\\`" >> "$GITHUB_STEP_SUMMARY"' not in deploy_code
+    ):
+        errors.append(
+            "workflow: Deploy chart must publish the migration hook record in the log and job summary"
+        )
     if 'UPGRADE_OUTPUT="$(helm upgrade --install' not in deploy_code:
         errors.append(
             "workflow: Deploy chart must capture the revision from the helm upgrade output"
