@@ -11,6 +11,41 @@ import (
 	"github.com/stratum-project/stratum/services/ingest-api/internal/testutil"
 )
 
+type advancingRateStore struct {
+	repo  *testutil.FakeRepo
+	now   *time.Time
+	delay time.Duration
+}
+
+func (s advancingRateStore) HitRateLimit(ctx context.Context, tenantID uuid.UUID, windowStart time.Time, limit int) (int, bool, error) {
+	count, allowed, err := s.repo.HitRateLimit(ctx, tenantID, windowStart, limit)
+	*s.now = s.now.Add(s.delay)
+	return count, allowed, err
+}
+
+func TestRateLimiterExcludesStoreLatencyFromResetAfter(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	now := time.Date(2026, 12, 19, 12, 0, 30, 0, time.UTC)
+	limiter := &app.RateLimiter{
+		Store: advancingRateStore{
+			repo:  repo,
+			now:   &now,
+			delay: 10 * time.Second,
+		},
+		Requests: 1,
+		Window:   time.Minute,
+		Clock:    func() time.Time { return now },
+	}
+
+	result, err := limiter.Allow(context.Background(), uuid.New())
+	if err != nil {
+		t.Fatalf("Allow: %v", err)
+	}
+	if !result.Allowed || result.ResetAfter != 20*time.Second {
+		t.Fatalf("result = %+v, want reset after 20s excluding store latency", result)
+	}
+}
+
 func TestRateLimiterAllowsUpToTheLimitThenResets(t *testing.T) {
 	repo := testutil.NewFakeRepo()
 	now := time.Date(2026, 12, 19, 12, 0, 30, 0, time.UTC)

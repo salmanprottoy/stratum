@@ -42,15 +42,20 @@ func (l *RateLimiter) Allow(ctx context.Context, tenantID uuid.UUID) (RateLimitR
 	if l.Store == nil {
 		return RateLimitResult{}, fmt.Errorf("rate limit store is not configured")
 	}
-	now := time.Now().UTC()
-	if l.Clock != nil {
-		now = l.Clock().UTC()
+	clockNow := func() time.Time {
+		now := time.Now().UTC()
+		if l.Clock != nil {
+			now = l.Clock().UTC()
+		}
+		return now
 	}
+	now := clockNow()
 	windowStart := now.Truncate(window)
 	count, allowed, err := l.Store.HitRateLimit(ctx, tenantID, windowStart, l.Requests)
 	if err != nil {
 		return RateLimitResult{}, fmt.Errorf("rate limit: %w", err)
 	}
+	after := clockNow()
 	if count > l.Requests {
 		count = l.Requests
 	}
@@ -62,6 +67,6 @@ func (l *RateLimiter) Allow(ctx context.Context, tenantID uuid.UUID) (RateLimitR
 		Allowed:    allowed,
 		Limit:      l.Requests,
 		Remaining:  remaining,
-		ResetAfter: windowStart.Add(window).Sub(now),
+		ResetAfter: windowStart.Add(window).Sub(after),
 	}, nil
 }

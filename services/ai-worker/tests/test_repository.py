@@ -464,6 +464,69 @@ async def test_pipeline_ai_spend_cap_uses_the_real_ledger_with_zero_budget() -> 
         await delete_tenants(dsn, [tenant_id])
 
 
+async def test_claim_reclaims_a_cap_failed_document_after_budget_is_restored() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    other_tenant_id, other_document_id = await seed_document(dsn)
+    await mark_failed(dsn, other_document_id, "pdf_parse_failed")
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    event = make_event(
+        b"hello", tenant_id=tenant_id, document_id=str(document_id)
+    )
+    try:
+        failed_pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor("hello"),
+            embedder=FakeEmbedder(),
+            metadata=FakeMetadata(),
+            chunk_size=100,
+            chunk_overlap=10,
+            pricing=Pricing(
+                embedding_micros_per_million=1_000_000,
+                monthly_budget_micros=0,
+            ),
+            clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+        )
+        failed = await failed_pipeline.handle(event)
+        assert failed.action == "dead_letter"
+        assert failed.error_code == "ai_spend_cap_exceeded"
+        skipped = await repo.claim(other_document_id, other_tenant_id)
+        assert skipped.kind == "skip"
+        assert skipped.status == "FAILED"
+
+        restored_pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor("hello"),
+            embedder=FakeEmbedder(vectors=[[0.01] * 1536]),
+            metadata=FakeMetadata(),
+            chunk_size=100,
+            chunk_overlap=10,
+            pricing=Pricing(
+                embedding_micros_per_million=1_000_000,
+                monthly_budget_micros=1_000,
+            ),
+            clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+        )
+        recovered = await restored_pipeline.handle(event)
+        assert recovered.action == "ack"
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code FROM documents WHERE id = $1",
+                document_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "INDEXED"
+        assert row["error_code"] is None
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id, other_tenant_id])
+
+
 async def test_claim_complete_and_duplicate_delivery() -> None:
     dsn = os.environ["TEST_DATABASE_URL"]
     tenant_id, document_id = await seed_document(dsn)

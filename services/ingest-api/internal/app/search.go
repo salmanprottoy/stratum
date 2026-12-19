@@ -101,7 +101,13 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 			if estimatedTokens < 1 {
 				estimatedTokens = 1
 			}
-			reserved = tokenCostMicros(estimatedTokens, price)
+			attempts := 1
+			if retrying, ok := s.Embedder.(interface{ Attempts() int }); ok {
+				if n := retrying.Attempts(); n > 1 {
+					attempts = n
+				}
+			}
+			reserved = tokenCostMicros(estimatedTokens*attempts, price)
 			if reserved > 0 {
 				if s.Spend == nil {
 					return nil, fmt.Errorf("ai spend store is not configured")
@@ -132,7 +138,7 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 		if embedErr != nil {
 			if reserved > 0 {
 				actual := int64(0)
-				if embed.IsPermanent(embedErr) {
+				if embed.IsPermanent(embedErr) || embed.IsUnknownUsage(embedErr) {
 					actual = reserved
 				} else if usedTokens > 0 {
 					actual = tokenCostMicros(usedTokens, price)

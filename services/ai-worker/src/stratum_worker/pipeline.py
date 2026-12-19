@@ -212,7 +212,9 @@ class Pipeline:
             await self._settle_failed_call(event, reservation, exc, usage_cost)
             raise
         except Exception:
-            await self._release_spend(event, reservation)
+            # An unexpected provider failure does not prove that no request
+            # was billed. Keep the reservation unless the adapter classifies
+            # the failure as a TransientError with known usage or no usage.
             raise
         actual = reserved if usage is None else min(usage_cost(usage), reserved)
         await self._settle(event, reservation, actual)

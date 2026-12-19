@@ -21,16 +21,45 @@ EXTRACT_SYSTEM_PROMPT = (
 MAX_EXTRACT_CHARS = 12000
 
 
+def _token_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _request_may_have_billed(exc: httpx.HTTPError) -> bool:
+    if isinstance(
+        exc,
+        (
+            httpx.HTTPStatusError,
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.LocalProtocolError,
+            httpx.UnsupportedProtocol,
+        ),
+    ):
+        return False
+    return True
+
+
 def _embedding_tokens(payload: object) -> int | None:
     if not isinstance(payload, dict):
         return None
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         return None
-    tokens = usage.get("total_tokens") or usage.get("prompt_tokens")
-    if not isinstance(tokens, (int, float)):
-        return None
-    return int(tokens)
+    tokens = usage.get("total_tokens")
+    if tokens is None or tokens == 0:
+        tokens = usage.get("prompt_tokens")
+    return _token_count(tokens)
 
 
 def _completion_usage(payload: object) -> TokenUsage | None:
@@ -39,11 +68,13 @@ def _completion_usage(payload: object) -> TokenUsage | None:
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         return None
-    prompt = usage.get("prompt_tokens")
-    completion = usage.get("completion_tokens", 0)
-    if not isinstance(prompt, (int, float)) or not isinstance(completion, (int, float)):
+    if "prompt_tokens" not in usage or "completion_tokens" not in usage:
         return None
-    return TokenUsage(input_tokens=int(prompt), output_tokens=int(completion or 0))
+    prompt = _token_count(usage.get("prompt_tokens"))
+    completion = _token_count(usage.get("completion_tokens"))
+    if prompt is None or completion is None:
+        return None
+    return TokenUsage(input_tokens=prompt, output_tokens=completion)
 
 
 def _attach_usage(
@@ -142,6 +173,8 @@ class OpenAIEmbedder:
                     )
                     response.raise_for_status()
                 except httpx.HTTPError as exc:
+                    if _request_may_have_billed(exc):
+                        paid_unknown = True
                     last = exc
                     continue
                 try:
@@ -290,6 +323,8 @@ class OpenAIMetadataExtractor:
                     )
                     response.raise_for_status()
                 except httpx.HTTPError as exc:
+                    if _request_may_have_billed(exc):
+                        paid_unknown = True
                     last_error = exc
                     continue
                 try:
