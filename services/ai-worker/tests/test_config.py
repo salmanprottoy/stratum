@@ -52,6 +52,60 @@ def test_rejects_zero_lease_sweep_interval(monkeypatch) -> None:
         Settings.from_env()
 
 
+def test_loads_limit_and_spend_defaults(monkeypatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgres://x")
+    monkeypatch.setenv("STORAGE_CONNECTION_STRING", "UseDevelopmentStorage=true")
+    for name in (
+        "AI_MONTHLY_BUDGET_USD",
+        "EMBEDDING_PRICE_PER_MILLION_TOKENS",
+        "LLM_INPUT_PRICE_PER_MILLION_TOKENS",
+        "LLM_OUTPUT_PRICE_PER_MILLION_TOKENS",
+        "LLM_MAX_OUTPUT_TOKENS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings.from_env()
+    assert settings.ai_monthly_budget_micros == 10_000_000
+    assert settings.embedding_price_micros_per_million == 20_000
+    assert settings.llm_input_price_micros_per_million == 150_000
+    assert settings.llm_output_price_micros_per_million == 600_000
+    assert settings.llm_max_output_tokens == 500
+
+
+def test_reads_limit_and_spend_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgres://x")
+    monkeypatch.setenv("STORAGE_CONNECTION_STRING", "UseDevelopmentStorage=true")
+    monkeypatch.setenv("AI_MONTHLY_BUDGET_USD", "2.5")
+    monkeypatch.setenv("EMBEDDING_PRICE_PER_MILLION_TOKENS", "0.01")
+    monkeypatch.setenv("LLM_INPUT_PRICE_PER_MILLION_TOKENS", "0.20")
+    monkeypatch.setenv("LLM_OUTPUT_PRICE_PER_MILLION_TOKENS", "0.80")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "123")
+    settings = Settings.from_env()
+    assert settings.ai_monthly_budget_micros == 2_500_000
+    assert settings.embedding_price_micros_per_million == 10_000
+    assert settings.llm_input_price_micros_per_million == 200_000
+    assert settings.llm_output_price_micros_per_million == 800_000
+    assert settings.llm_max_output_tokens == 123
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("AI_MONTHLY_BUDGET_USD", "-1"),
+        ("AI_MONTHLY_BUDGET_USD", "NaN"),
+        ("EMBEDDING_PRICE_PER_MILLION_TOKENS", "-0.01"),
+        ("LLM_INPUT_PRICE_PER_MILLION_TOKENS", "soon"),
+        ("LLM_OUTPUT_PRICE_PER_MILLION_TOKENS", "-1"),
+        ("LLM_MAX_OUTPUT_TOKENS", "0"),
+    ],
+)
+def test_rejects_invalid_limit_and_spend_settings(monkeypatch, name, value) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgres://x")
+    monkeypatch.setenv("STORAGE_CONNECTION_STRING", "UseDevelopmentStorage=true")
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError):
+        Settings.from_env()
+
+
 def test_rejects_wrong_embedding_dimension(monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgres://x")
     monkeypatch.setenv("STORAGE_CONNECTION_STRING", "UseDevelopmentStorage=true")

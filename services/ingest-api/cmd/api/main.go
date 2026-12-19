@@ -12,6 +12,7 @@ import (
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/app"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/config"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/embed"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/httpapi"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/storage"
@@ -82,14 +83,33 @@ func main() {
 		}
 	}()
 
+	embeddingPrice := cfg.EmbeddingPriceMicros
+	if cfg.EmbeddingProvider == "fake" {
+		embeddingPrice = 0
+	}
 	server := &httpapi.Server{
 		Docs: &app.Documents{
 			Repo:           db,
 			Blobs:          blobs,
 			MaxUploadBytes: cfg.MaxUploadBytes,
+			UploadQuota: domain.UploadQuota{
+				MaxDocuments: cfg.TenantMaxDocuments,
+				MaxBytes:     cfg.TenantMaxStorageBytes,
+			},
 		},
-		Search:         &app.Search{Repo: db, Embedder: embedder},
-		Auth:           db,
+		Search: &app.Search{
+			Repo:                  db,
+			Embedder:              embedder,
+			Spend:                 db,
+			EmbeddingPriceMicros:  embeddingPrice,
+			AIMonthlyBudgetMicros: cfg.AIMonthlyBudgetMicros,
+		},
+		Auth: db,
+		Limiter: &app.RateLimiter{
+			Store:    db,
+			Requests: cfg.RateLimitRequests,
+			Window:   cfg.RateLimitWindow,
+		},
 		Log:            logger,
 		Metrics:        metrics,
 		MaxUploadBytes: cfg.MaxUploadBytes,

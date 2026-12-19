@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,7 +121,7 @@ func TestInsertDocumentAndOutboxIsAtomic(t *testing.T) {
 	doc := sampleDocument(tenantID, "idem-1")
 	ev := sampleEvent(tenantID)
 
-	if err := db.InsertDocumentWithOutbox(ctx, doc, ev); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, doc, ev, domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	found, err := db.FindByIdempotencyKey(ctx, tenantID, "idem-1")
@@ -132,7 +133,7 @@ func TestInsertDocumentAndOutboxIsAtomic(t *testing.T) {
 	}
 
 	duplicate := sampleDocument(tenantID, "idem-1")
-	if err := db.InsertDocumentWithOutbox(ctx, duplicate, sampleEvent(tenantID)); !errors.Is(err, domain.ErrDuplicateKey) {
+	if err := db.InsertDocumentWithOutbox(ctx, duplicate, sampleEvent(tenantID), domain.UploadQuota{}); !errors.Is(err, domain.ErrDuplicateKey) {
 		t.Fatalf("duplicate err = %v, want ErrDuplicateKey", err)
 	}
 }
@@ -140,7 +141,7 @@ func TestInsertDocumentAndOutboxIsAtomic(t *testing.T) {
 func TestGetDocumentHidesOtherTenants(t *testing.T) {
 	ctx, db, tenantID, admin := setup(t)
 	doc := sampleDocument(tenantID, "idem-1")
-	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	other := uuid.New()
@@ -184,7 +185,7 @@ func TestDeleteDocumentRemovesChunksAndKeepsOutbox(t *testing.T) {
 	}
 
 	doc := sampleDocument(tenantID, "idem-delete")
-	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	for i, content := range []string{"first chunk", "second chunk"} {
@@ -224,7 +225,7 @@ func TestDeleteDocumentRemovesChunksAndKeepsOutbox(t *testing.T) {
 		t.Fatalf("insert other tenant: %v", err)
 	}
 	otherDoc := sampleDocument(other, "idem-other")
-	if err := db.InsertDocumentWithOutbox(ctx, otherDoc, sampleEvent(other)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, otherDoc, sampleEvent(other), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert other document: %v", err)
 	}
 	if err := db.DeleteDocument(ctx, tenantID, otherDoc.ID); !errors.Is(err, domain.ErrNotFound) {
@@ -244,7 +245,7 @@ func TestSearchIsTenantScoped(t *testing.T) {
 	}
 
 	doc := sampleDocument(tenantID, "idem-1")
-	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	if _, err := admin.Exec(ctx, `
@@ -259,7 +260,7 @@ func TestSearchIsTenantScoped(t *testing.T) {
 		t.Fatalf("insert other tenant: %v", err)
 	}
 	otherDoc := sampleDocument(other, "idem-2")
-	if err := db.InsertDocumentWithOutbox(ctx, otherDoc, sampleEvent(other)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, otherDoc, sampleEvent(other), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert other doc: %v", err)
 	}
 	if _, err := admin.Exec(ctx, `
@@ -295,7 +296,7 @@ func TestSearchTextFindsNaturalLanguageQuestion(t *testing.T) {
 	}
 
 	doc := sampleDocument(tenantID, "idem-natural-language")
-	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	contents := []string{
@@ -363,11 +364,11 @@ func TestSearchTextRanksDottedAction(t *testing.T) {
 	}
 
 	direct := sampleDocument(tenantID, "idem-dotted-direct")
-	if err := db.InsertDocumentWithOutbox(ctx, direct, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, direct, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert direct: %v", err)
 	}
 	decoy := sampleDocument(tenantID, "idem-dotted-decoy")
-	if err := db.InsertDocumentWithOutbox(ctx, decoy, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, decoy, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert decoy: %v", err)
 	}
 
@@ -421,7 +422,7 @@ func TestSearchTextMatchesStemmedLexeme(t *testing.T) {
 	}
 
 	doc := sampleDocument(tenantID, "idem-stemmed-lexeme")
-	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	content := "They were agreeing on the plan."
@@ -455,7 +456,7 @@ func TestSearchVectorRecallsASmallTenantAmongMany(t *testing.T) {
 		t.Fatalf("insert large tenant: %v", err)
 	}
 	largeDoc := sampleDocument(largeTenant, "idem-large-tenant")
-	if err := db.InsertDocumentWithOutbox(ctx, largeDoc, sampleEvent(largeTenant)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, largeDoc, sampleEvent(largeTenant), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert large document: %v", err)
 	}
 	// The large tenant owns every nearest neighbour of the query. A plain
@@ -470,7 +471,7 @@ func TestSearchVectorRecallsASmallTenantAmongMany(t *testing.T) {
 	}
 
 	smallDoc := sampleDocument(tenantID, "idem-small-tenant")
-	if err := db.InsertDocumentWithOutbox(ctx, smallDoc, sampleEvent(tenantID)); err != nil {
+	if err := db.InsertDocumentWithOutbox(ctx, smallDoc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert small document: %v", err)
 	}
 	if _, err := admin.Exec(ctx, `
@@ -489,6 +490,261 @@ func TestSearchVectorRecallsASmallTenantAmongMany(t *testing.T) {
 	}
 }
 
+func TestHitRateLimitIsAtomicPerTenantAndWindow(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	other := uuid.New()
+	if _, err := admin.Exec(ctx, `INSERT INTO tenants (id, slug) VALUES ($1, $2)`, other, "rate-"+other.String()[:8]); err != nil {
+		t.Fatalf("insert other tenant: %v", err)
+	}
+	window := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	for want := 1; want <= 2; want++ {
+		count, allowed, err := db.HitRateLimit(ctx, tenantID, window, 2)
+		if err != nil {
+			t.Fatalf("hit %d: %v", want, err)
+		}
+		if !allowed || count != want {
+			t.Fatalf("hit %d = count %d allowed %v, want %d and true", want, count, allowed, want)
+		}
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, tenantID, window, 2); err != nil || allowed {
+		t.Fatalf("third hit allowed = %v, err = %v, want false", allowed, err)
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, other, window, 2); err != nil || !allowed {
+		t.Fatalf("other tenant allowed = %v, err = %v, want true", allowed, err)
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, tenantID, window.Add(time.Minute), 2); err != nil || !allowed {
+		t.Fatalf("next window allowed = %v, err = %v, want true", allowed, err)
+	}
+}
+
+func TestHitRateLimitDoesNotResetANewerWindow(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	newer := time.Date(2026, 12, 19, 12, 1, 0, 0, time.UTC)
+	older := newer.Add(-time.Minute)
+	for want := 1; want <= 2; want++ {
+		count, allowed, err := db.HitRateLimit(ctx, tenantID, newer, 2)
+		if err != nil || !allowed || count != want {
+			t.Fatalf("newer hit %d = %d, %v, %v", want, count, allowed, err)
+		}
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, tenantID, older, 2); err != nil || allowed {
+		t.Fatalf("older window = allowed %v, err %v, want denied", allowed, err)
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, tenantID, newer, 2); err != nil || allowed {
+		t.Fatalf("newer window after stale hit = allowed %v, err %v, want still denied", allowed, err)
+	}
+	var windowStart time.Time
+	var count int
+	if err := admin.QueryRow(ctx, `SELECT window_start, request_count FROM tenant_rate_limit_state WHERE tenant_id = $1`, tenantID).Scan(&windowStart, &count); err != nil {
+		t.Fatalf("read rate state: %v", err)
+	}
+	if !windowStart.Equal(newer) || count != 2 {
+		t.Fatalf("stored state = %v/%d, want %v/2", windowStart, count, newer)
+	}
+}
+
+func TestHitRateLimitAllowsOnlyTheLimitUnderConcurrency(t *testing.T) {
+	ctx, db, tenantID, _ := setup(t)
+	window := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	results := make(chan bool, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, allowed, err := db.HitRateLimit(ctx, tenantID, window, 3)
+			if err != nil {
+				t.Errorf("HitRateLimit: %v", err)
+				return
+			}
+			results <- allowed
+		}()
+	}
+	wg.Wait()
+	close(results)
+	allowed := 0
+	for ok := range results {
+		if ok {
+			allowed++
+		}
+	}
+	if allowed != 3 {
+		t.Fatalf("allowed = %d, want 3", allowed)
+	}
+}
+
+func TestInsertDocumentEnforcesTheTenantDocumentQuota(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	quota := domain.UploadQuota{MaxDocuments: 1, MaxBytes: 100}
+	first := sampleDocument(tenantID, "idem-quota-1")
+	first.ByteSize = 10
+	if err := db.InsertDocumentWithOutbox(ctx, first, sampleEvent(tenantID), quota); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	second := sampleDocument(tenantID, "idem-quota-2")
+	second.ByteSize = 10
+	if err := db.InsertDocumentWithOutbox(ctx, second, sampleEvent(tenantID), quota); !errors.Is(err, domain.ErrUploadQuota) {
+		t.Fatalf("second insert err = %v, want ErrUploadQuota", err)
+	}
+	var documents, events int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM documents WHERE tenant_id = $1`, tenantID).Scan(&documents); err != nil {
+		t.Fatalf("count documents: %v", err)
+	}
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1`, tenantID).Scan(&events); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if documents != 1 || events != 1 {
+		t.Fatalf("documents = %d, outbox = %d, want 1 and 1", documents, events)
+	}
+
+	other := uuid.New()
+	if _, err := admin.Exec(ctx, `INSERT INTO tenants (id, slug) VALUES ($1, $2)`, other, "quota-"+other.String()[:8]); err != nil {
+		t.Fatalf("insert other tenant: %v", err)
+	}
+	otherDoc := sampleDocument(other, "idem-quota-other")
+	if err := db.InsertDocumentWithOutbox(ctx, otherDoc, sampleEvent(other), quota); err != nil {
+		t.Fatalf("other tenant insert: %v", err)
+	}
+
+	if err := db.DeleteDocument(ctx, tenantID, first.ID); err != nil {
+		t.Fatalf("delete first: %v", err)
+	}
+	if err := db.InsertDocumentWithOutbox(ctx, second, sampleEvent(tenantID), quota); err != nil {
+		t.Fatalf("insert after delete: %v", err)
+	}
+}
+
+func TestInsertDocumentEnforcesTheTenantByteQuota(t *testing.T) {
+	ctx, db, tenantID, _ := setup(t)
+	quota := domain.UploadQuota{MaxBytes: 15}
+	first := sampleDocument(tenantID, "idem-bytes-1")
+	first.ByteSize = 10
+	if err := db.InsertDocumentWithOutbox(ctx, first, sampleEvent(tenantID), quota); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	second := sampleDocument(tenantID, "idem-bytes-2")
+	second.ByteSize = 6
+	if err := db.InsertDocumentWithOutbox(ctx, second, sampleEvent(tenantID), quota); !errors.Is(err, domain.ErrUploadQuota) {
+		t.Fatalf("second insert err = %v, want ErrUploadQuota", err)
+	}
+	third := sampleDocument(tenantID, "idem-bytes-3")
+	third.ByteSize = 5
+	if err := db.InsertDocumentWithOutbox(ctx, third, sampleEvent(tenantID), quota); err != nil {
+		t.Fatalf("insert at exact byte quota: %v", err)
+	}
+}
+
+func TestInsertDocumentReplaysAnExistingKeyWhenTheQuotaIsFull(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	quota := domain.UploadQuota{MaxDocuments: 1}
+	first := sampleDocument(tenantID, "idem-quota-replay")
+	first.ByteSize = 10
+	if err := db.InsertDocumentWithOutbox(ctx, first, sampleEvent(tenantID), quota); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	replay := sampleDocument(tenantID, "idem-quota-replay")
+	replay.ByteSize = 10
+	if err := db.InsertDocumentWithOutbox(ctx, replay, sampleEvent(tenantID), quota); !errors.Is(err, domain.ErrDuplicateKey) {
+		t.Fatalf("replay insert err = %v, want ErrDuplicateKey", err)
+	}
+	var documents int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM documents WHERE tenant_id = $1`, tenantID).Scan(&documents); err != nil {
+		t.Fatalf("count documents: %v", err)
+	}
+	if documents != 1 {
+		t.Fatalf("documents = %d, want 1", documents)
+	}
+}
+
+func TestAISpendFirstReservationEnforcesTheMonthlyCap(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	period := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period, 1, 0); err != nil || allowed {
+		t.Fatalf("zero-cap first reservation = %v, %v, want false", allowed, err)
+	}
+	over := period.AddDate(0, 1, 0)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, over, 101, 100); err != nil || allowed {
+		t.Fatalf("oversized first reservation = %v, %v, want false", allowed, err)
+	}
+	var rejected int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM tenant_ai_spend WHERE tenant_id = $1 AND period_start = ANY($2::date[])`, tenantID, []string{"2027-01-01", "2027-02-01"}).Scan(&rejected); err != nil {
+		t.Fatalf("count rejected spend rows: %v", err)
+	}
+	if rejected != 0 {
+		t.Fatalf("rejected reservations inserted %d rows, want 0", rejected)
+	}
+	exact := over.AddDate(0, 1, 0)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, exact, 100, 100); err != nil || !allowed {
+		t.Fatalf("exact-cap first reservation = %v, %v, want true", allowed, err)
+	}
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, exact, 1, 100); err != nil || allowed {
+		t.Fatalf("reservation over exact cap = %v, %v, want false", allowed, err)
+	}
+}
+
+func TestAISpendReservationsRespectTheMonthlyCap(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	period := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period, 60, 100); err != nil || !allowed {
+		t.Fatalf("reserve 60 = %v, %v, want true", allowed, err)
+	}
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period, 50, 100); err != nil || allowed {
+		t.Fatalf("reserve 50 over cap = %v, %v, want false", allowed, err)
+	}
+	if err := db.SettleAISpend(ctx, tenantID, period, 60, 20); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period, 80, 100); err != nil || !allowed {
+		t.Fatalf("reserve 80 after refund = %v, %v, want true", allowed, err)
+	}
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period, 1, 100); err != nil || allowed {
+		t.Fatalf("reserve over cap = %v, %v, want false", allowed, err)
+	}
+	var spent int64
+	if err := admin.QueryRow(ctx, `
+		SELECT spent_microdollars FROM tenant_ai_spend
+		 WHERE tenant_id = $1 AND period_start = $2::date`, tenantID, "2026-12-01").Scan(&spent); err != nil {
+		t.Fatalf("read spend: %v", err)
+	}
+	if spent != 100 {
+		t.Fatalf("spent = %d, want 100", spent)
+	}
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period.AddDate(0, 1, 0), 100, 100); err != nil || !allowed {
+		t.Fatalf("next month = %v, %v, want true", allowed, err)
+	}
+}
+
+func TestAISpendConcurrentReservationsNeverExceedTheCap(t *testing.T) {
+	ctx, db, tenantID, _ := setup(t)
+	period := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	results := make(chan bool, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			allowed, err := db.ReserveAISpend(ctx, tenantID, period, 30, 100)
+			if err != nil {
+				t.Errorf("ReserveAISpend: %v", err)
+				return
+			}
+			results <- allowed
+		}()
+	}
+	wg.Wait()
+	close(results)
+	allowed := 0
+	for ok := range results {
+		if ok {
+			allowed++
+		}
+	}
+	if allowed != 3 {
+		t.Fatalf("allowed = %d, want 3", allowed)
+	}
+}
+
 func TestSearchThroughPgBouncer(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL_PGBOUNCER")
 	if dsn == "" {
@@ -501,7 +757,7 @@ func TestSearchThroughPgBouncer(t *testing.T) {
 		t.Fatalf("embed: %v", err)
 	}
 	doc := sampleDocument(tenantID, "idem-pool")
-	if err := direct.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID)); err != nil {
+	if err := direct.InsertDocumentWithOutbox(ctx, doc, sampleEvent(tenantID), domain.UploadQuota{}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	if _, err := admin.Exec(ctx, `

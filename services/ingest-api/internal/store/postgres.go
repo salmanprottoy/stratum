@@ -110,7 +110,7 @@ func (s *Store) DeleteDocument(ctx context.Context, tenantID, documentID uuid.UU
 // InsertDocumentWithOutbox commits the document and the event in one
 // transaction. A unique violation on (tenant_id, idempotency_key) returns
 // domain.ErrDuplicateKey so the use case can replay the winner.
-func (s *Store) InsertDocumentWithOutbox(ctx context.Context, doc domain.Document, ev domain.OutboxEvent) error {
+func (s *Store) InsertDocumentWithOutbox(ctx context.Context, doc domain.Document, ev domain.OutboxEvent, quota domain.UploadQuota) error {
 	meta := doc.ExtractedMeta
 	if len(meta) == 0 {
 		meta = []byte(`{}`)
@@ -120,6 +120,37 @@ func (s *Store) InsertDocumentWithOutbox(ctx context.Context, doc domain.Documen
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if quota.MaxDocuments > 0 || quota.MaxBytes > 0 {
+		var locked uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, doc.TenantID).Scan(&locked); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrNotFound
+			}
+			return err
+		}
+		var count, used int64
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*), COALESCE(sum(byte_size), 0)::bigint
+			  FROM documents
+			 WHERE tenant_id = $1`, doc.TenantID).Scan(&count, &used); err != nil {
+			return err
+		}
+		if (quota.MaxDocuments > 0 && count+1 > quota.MaxDocuments) ||
+			(quota.MaxBytes > 0 && used+doc.ByteSize > quota.MaxBytes) {
+			var replay bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM documents WHERE tenant_id = $1 AND idempotency_key = $2
+				)`, doc.TenantID, doc.IdempotencyKey).Scan(&replay); err != nil {
+				return err
+			}
+			if replay {
+				return domain.ErrDuplicateKey
+			}
+			return domain.ErrUploadQuota
+		}
+	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO documents
@@ -143,6 +174,84 @@ func (s *Store) InsertDocumentWithOutbox(ctx context.Context, doc domain.Documen
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// HitRateLimit atomically counts one request in a fixed tenant window. It
+// returns allowed=false when the limit is already reached.
+func (s *Store) HitRateLimit(ctx context.Context, tenantID uuid.UUID, windowStart time.Time, limit int) (int, bool, error) {
+	if limit <= 0 {
+		return 0, true, nil
+	}
+	var count int
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO tenant_rate_limit_state (tenant_id, window_start, request_count)
+		VALUES ($1, $2, 1)
+		ON CONFLICT (tenant_id) DO UPDATE
+		   SET window_start = EXCLUDED.window_start,
+		       request_count = CASE
+		           WHEN tenant_rate_limit_state.window_start = EXCLUDED.window_start
+		               THEN tenant_rate_limit_state.request_count + 1
+		           ELSE 1
+		       END,
+		       updated_at = NOW()
+		 WHERE tenant_rate_limit_state.window_start < EXCLUDED.window_start
+		    OR (tenant_rate_limit_state.window_start = EXCLUDED.window_start
+		        AND tenant_rate_limit_state.request_count < $3)
+		RETURNING request_count`, tenantID, windowStart, limit).Scan(&count)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return limit, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return count, true, nil
+}
+
+// ReserveAISpend atomically adds a conservative reservation when the tenant's
+// monthly spend stays within capMicros.
+func (s *Store) ReserveAISpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, amountMicros, capMicros int64) (bool, error) {
+	if amountMicros < 0 || capMicros < 0 {
+		return false, fmt.Errorf("ai spend amounts must be non-negative")
+	}
+	if amountMicros == 0 {
+		return true, nil
+	}
+	if amountMicros > capMicros {
+		return false, nil
+	}
+	var spent int64
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO tenant_ai_spend (tenant_id, period_start, spent_microdollars)
+		SELECT $1::uuid, $2::date, $3::bigint
+		 WHERE $3::bigint <= $4::bigint
+		ON CONFLICT (tenant_id, period_start) DO UPDATE
+		   SET spent_microdollars = tenant_ai_spend.spent_microdollars + EXCLUDED.spent_microdollars,
+		       updated_at = NOW()
+		 WHERE tenant_ai_spend.spent_microdollars + EXCLUDED.spent_microdollars <= $4
+		RETURNING spent_microdollars`,
+		tenantID, periodStart.UTC().Format("2006-01-02"), amountMicros, capMicros).Scan(&spent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SettleAISpend replaces a reservation with its actual cost. A provider error
+// calls it with actualMicros=0 to release the reservation.
+func (s *Store) SettleAISpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, reservedMicros, actualMicros int64) error {
+	if reservedMicros < 0 || actualMicros < 0 {
+		return fmt.Errorf("ai spend amounts must be non-negative")
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE tenant_ai_spend
+		   SET spent_microdollars = GREATEST(spent_microdollars - $3 + $4, 0),
+		       updated_at = NOW()
+		 WHERE tenant_id = $1 AND period_start = $2::date`,
+		tenantID, periodStart.UTC().Format("2006-01-02"), reservedMicros, actualMicros)
+	return err
 }
 
 func (s *Store) Authenticate(ctx context.Context, apiKey string) (uuid.UUID, error) {

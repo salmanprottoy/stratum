@@ -11,7 +11,82 @@ from typing import Protocol
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from .errors import PermanentError, TransientError
+from .errors import PermanentError, PipelineError, TransientError
+from .spend import TokenUsage
+
+EXTRACT_SYSTEM_PROMPT = (
+    "Extract JSON with keys title, summary, language, "
+    "document_type, entities (array of strings)."
+)
+MAX_EXTRACT_CHARS = 12000
+
+
+def _token_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _request_may_have_billed(exc: httpx.HTTPError) -> bool:
+    if isinstance(
+        exc,
+        (
+            httpx.HTTPStatusError,
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.LocalProtocolError,
+            httpx.UnsupportedProtocol,
+        ),
+    ):
+        return False
+    return True
+
+
+def _embedding_tokens(payload: object) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    tokens = usage.get("total_tokens")
+    if tokens is None or tokens == 0:
+        tokens = usage.get("prompt_tokens")
+    return _token_count(tokens)
+
+
+def _completion_usage(payload: object) -> TokenUsage | None:
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    if "prompt_tokens" not in usage or "completion_tokens" not in usage:
+        return None
+    prompt = _token_count(usage.get("prompt_tokens"))
+    completion = _token_count(usage.get("completion_tokens"))
+    if prompt is None or completion is None:
+        return None
+    return TokenUsage(input_tokens=prompt, output_tokens=completion)
+
+
+def _attach_usage(
+    error: PipelineError,
+    paid_unknown: bool,
+    saw_usage: bool,
+    usage: object,
+) -> None:
+    if paid_unknown:
+        error.conservative_charge = True
+    elif saw_usage:
+        error.usage = usage
 
 
 class Metadata(BaseModel):
@@ -63,19 +138,31 @@ class OpenAIEmbedder:
         model: str,
         dim: int = 1536,
         client: httpx.AsyncClient | None = None,
+        max_retries: int = 3,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.dim = dim
         self._client = client
+        self.max_retries = max(1, max_retries)
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        vectors, _ = await self.embed_with_usage(texts)
+        return vectors
+
+    async def embed_with_usage(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], int | None]:
         if not texts:
-            return []
+            return [], None
         client = self._client or httpx.AsyncClient(timeout=30.0)
+        last: Exception | None = None
+        billed_tokens = 0
+        saw_usage = False
+        paid_unknown = False
         try:
-            for attempt in range(3):
+            for attempt in range(self.max_retries):
                 if attempt:
                     await asyncio.sleep(attempt * 0.25)
                 try:
@@ -85,17 +172,44 @@ class OpenAIEmbedder:
                         json={"model": self.model, "input": texts},
                     )
                     response.raise_for_status()
-                    data = response.json()["data"]
-                    vectors = [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
-                    if len(vectors) != len(texts):
-                        raise TransientError("embedding_count_mismatch")
-                    if any(len(v) != self.dim for v in vectors):
-                        raise PermanentError("embedding_dimension_mismatch")
-                    return vectors
-                except (httpx.HTTPError, KeyError, ValueError) as exc:
+                except httpx.HTTPError as exc:
+                    if _request_may_have_billed(exc):
+                        paid_unknown = True
                     last = exc
                     continue
-            raise TransientError("embedding_unavailable", str(last))
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    paid_unknown = True
+                    last = exc
+                    continue
+                tokens = _embedding_tokens(payload)
+                if tokens is None:
+                    paid_unknown = True
+                else:
+                    billed_tokens += tokens
+                    saw_usage = True
+                try:
+                    data = payload["data"]
+                    vectors = [
+                        item["embedding"]
+                        for item in sorted(data, key=lambda d: d["index"])
+                    ]
+                    if len(vectors) != len(texts):
+                        error = TransientError("embedding_count_mismatch")
+                        _attach_usage(error, paid_unknown, saw_usage, billed_tokens)
+                        raise error
+                    if any(len(v) != self.dim for v in vectors):
+                        raise PermanentError("embedding_dimension_mismatch")
+                except (KeyError, TypeError, ValueError) as exc:
+                    last = exc
+                    continue
+                if paid_unknown:
+                    return vectors, None
+                return vectors, (billed_tokens if saw_usage else None)
+            error = TransientError("embedding_unavailable", str(last))
+            _attach_usage(error, paid_unknown, saw_usage, billed_tokens)
+            raise error
         finally:
             if self._client is None:
                 await client.aclose()
@@ -163,19 +277,31 @@ class OpenAIMetadataExtractor:
         client: httpx.AsyncClient | None = None,
         breaker: CircuitBreaker | None = None,
         max_retries: int = 3,
+        max_output_tokens: int = 500,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self._client = client
         self.breaker = breaker or CircuitBreaker()
-        self.max_retries = max_retries
+        self.max_retries = max(1, max_retries)
+        self.max_output_tokens = max(1, max_output_tokens)
 
     async def extract(self, text: str) -> Metadata:
+        metadata, _ = await self.extract_with_usage(text)
+        return metadata
+
+    async def extract_with_usage(
+        self, text: str
+    ) -> tuple[Metadata, TokenUsage | None]:
         if not self.breaker.allow():
             raise TransientError("llm_circuit_open")
         client = self._client or httpx.AsyncClient(timeout=60.0)
         last_error: Exception | None = None
+        input_tokens = 0
+        output_tokens = 0
+        saw_usage = False
+        paid_unknown = False
         try:
             for attempt in range(self.max_retries):
                 if attempt:
@@ -187,34 +313,58 @@ class OpenAIMetadataExtractor:
                         json={
                             "model": self.model,
                             "temperature": 0,
+                            "max_tokens": self.max_output_tokens,
                             "response_format": {"type": "json_object"},
                             "messages": [
-                                {
-                                    "role": "system",
-                                    "content": (
-                                        "Extract JSON with keys title, summary, language, "
-                                        "document_type, entities (array of strings)."
-                                    ),
-                                },
-                                {"role": "user", "content": text[:12000]},
+                                {"role": "system", "content": EXTRACT_SYSTEM_PROMPT},
+                                {"role": "user", "content": text[:MAX_EXTRACT_CHARS]},
                             ],
                         },
                     )
                     response.raise_for_status()
-                    content = response.json()["choices"][0]["message"]["content"]
-                    metadata = Metadata.model_validate_json(content)
-                    self.breaker.record_success()
-                    return metadata
-                except ValidationError as exc:
-                    last_error = PermanentError("extraction_invalid", str(exc))
-                    continue
-                except (httpx.HTTPError, KeyError, ValueError) as exc:
+                except httpx.HTTPError as exc:
+                    if _request_may_have_billed(exc):
+                        paid_unknown = True
                     last_error = exc
                     continue
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    paid_unknown = True
+                    last_error = exc
+                    continue
+                usage = _completion_usage(payload)
+                if usage is None:
+                    paid_unknown = True
+                else:
+                    input_tokens += usage.input_tokens
+                    output_tokens += usage.output_tokens
+                    saw_usage = True
+                try:
+                    content = payload["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    last_error = exc
+                    continue
+                try:
+                    metadata = Metadata.model_validate_json(content)
+                except (ValidationError, TypeError, ValueError) as exc:
+                    last_error = PermanentError("extraction_invalid", str(exc))
+                    continue
+                self.breaker.record_success()
+                if paid_unknown:
+                    return metadata, None
+                if saw_usage:
+                    return metadata, TokenUsage(input_tokens, output_tokens)
+                return metadata, None
             self.breaker.record_failure()
             if isinstance(last_error, PermanentError):
                 raise last_error
-            raise TransientError("llm_unavailable", str(last_error))
+            error = TransientError("llm_unavailable", str(last_error))
+            if paid_unknown:
+                error.conservative_charge = True
+            elif saw_usage:
+                error.usage = TokenUsage(input_tokens, output_tokens)
+            raise error
         finally:
             if self._client is None:
                 await client.aclose()
@@ -227,8 +377,14 @@ def build_embedder(provider: str, base_url: str, api_key: str, model: str, dim: 
 
 
 def build_metadata_extractor(
-    provider: str, base_url: str, api_key: str, model: str
+    provider: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    max_output_tokens: int = 500,
 ) -> MetadataExtractor:
     if provider == "fake":
         return FakeMetadataExtractor()
-    return OpenAIMetadataExtractor(base_url, api_key, model)
+    return OpenAIMetadataExtractor(
+        base_url, api_key, model, max_output_tokens=max_output_tokens
+    )

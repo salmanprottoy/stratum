@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from .spend import usd_to_micros
+
 
 class ConfigError(RuntimeError):
     """Raised when the environment is not usable."""
@@ -40,6 +42,16 @@ def _float(name: str, default: float) -> float:
         raise ConfigError(f"{name} must be a number") from exc
 
 
+def _usd_micros(name: str, default: str) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        raw = default
+    try:
+        return usd_to_micros(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a non-negative USD amount") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -62,6 +74,11 @@ class Settings:
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
+    ai_monthly_budget_micros: int = 10_000_000
+    embedding_price_micros_per_million: int = 20_000
+    llm_input_price_micros_per_million: int = 150_000
+    llm_output_price_micros_per_million: int = 600_000
+    llm_max_output_tokens: int = 500
     max_attempts: int = 3
     retry_base_seconds: float = 1.0
     claim_lease_seconds: int = 600
@@ -101,6 +118,17 @@ class Settings:
             llm_base_url=_env("LLM_BASE_URL", "https://api.openai.com/v1"),
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
             llm_model=_env("LLM_MODEL", "gpt-4o-mini"),
+            ai_monthly_budget_micros=_usd_micros("AI_MONTHLY_BUDGET_USD", "10"),
+            embedding_price_micros_per_million=_usd_micros(
+                "EMBEDDING_PRICE_PER_MILLION_TOKENS", "0.02"
+            ),
+            llm_input_price_micros_per_million=_usd_micros(
+                "LLM_INPUT_PRICE_PER_MILLION_TOKENS", "0.15"
+            ),
+            llm_output_price_micros_per_million=_usd_micros(
+                "LLM_OUTPUT_PRICE_PER_MILLION_TOKENS", "0.60"
+            ),
+            llm_max_output_tokens=_int("LLM_MAX_OUTPUT_TOKENS", 500),
             max_attempts=_int("MAX_ATTEMPTS", 3),
             retry_base_seconds=_float("RETRY_BASE_SECONDS", 1.0),
             claim_lease_seconds=_int("CLAIM_LEASE_SECONDS", 600),
@@ -134,6 +162,16 @@ class Settings:
             raise ConfigError("LLM_PROVIDER must be fake or openai")
         if self.embedding_dim != 1536:
             raise ConfigError("EMBEDDING_DIM must be 1536 to match the schema")
+        for name in (
+            "ai_monthly_budget_micros",
+            "embedding_price_micros_per_million",
+            "llm_input_price_micros_per_million",
+            "llm_output_price_micros_per_million",
+        ):
+            if getattr(self, name) < 0:
+                raise ConfigError(f"{name.upper()} must be non-negative")
+        if self.llm_max_output_tokens < 1:
+            raise ConfigError("LLM_MAX_OUTPUT_TOKENS must be at least 1")
         if self.max_attempts < 1:
             raise ConfigError("MAX_ATTEMPTS must be at least 1")
         if self.claim_lease_seconds < 1:

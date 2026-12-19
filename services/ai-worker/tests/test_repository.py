@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+from datetime import date, datetime, timezone
 from uuid import uuid4
 
 import asyncpg
@@ -13,7 +15,15 @@ from stratum_worker.events import parse_document_uploaded
 from stratum_worker.pipeline import Pipeline
 from stratum_worker.providers import Metadata
 from stratum_worker.repository import Repository
-from tests.fakes import FakeBlobs, FakeDelivery, FakeEmbedder, FakeExtractor, make_event
+from stratum_worker.spend import Pricing
+from tests.fakes import (
+    FakeBlobs,
+    FakeDelivery,
+    FakeEmbedder,
+    FakeExtractor,
+    FakeMetadata,
+    make_event,
+)
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("TEST_DATABASE_URL"),
@@ -322,6 +332,199 @@ async def test_requeue_stale_respects_the_batch_limit() -> None:
     finally:
         await repo.close()
         await delete_tenants(dsn, tenant_ids)
+
+
+async def test_ai_spend_reservations_respect_the_cap_under_concurrency() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, _ = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    period = date(2026, 12, 1)
+    try:
+        results = await asyncio.gather(
+            *(repo.reserve_ai_spend(tenant_id, period, 30, 100) for _ in range(10))
+        )
+        assert sum(results) == 3
+
+        await repo.settle_ai_spend(tenant_id, period, 30, 10)
+        assert await repo.reserve_ai_spend(tenant_id, period, 30, 100) is True
+        assert await repo.reserve_ai_spend(tenant_id, period, 1, 100) is False
+        assert await repo.reserve_ai_spend(tenant_id, date(2027, 1, 1), 100, 100) is True
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            spent = await connection.fetchval(
+                "SELECT spent_microdollars FROM tenant_ai_spend "
+                "WHERE tenant_id = $1 AND period_start = $2",
+                tenant_id,
+                period,
+            )
+        finally:
+            await connection.close()
+        assert spent == 100
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_ai_spend_first_reservation_enforces_the_monthly_cap() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, _ = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        assert await repo.reserve_ai_spend(tenant_id, date(2027, 1, 1), 1, 0) is False
+        assert (
+            await repo.reserve_ai_spend(tenant_id, date(2027, 2, 1), 101, 100)
+            is False
+        )
+        assert (
+            await repo.reserve_ai_spend(tenant_id, date(2027, 3, 1), 100, 100)
+            is True
+        )
+        assert (
+            await repo.reserve_ai_spend(tenant_id, date(2027, 3, 1), 1, 100)
+            is False
+        )
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            rows = await connection.fetch(
+                """
+                SELECT period_start, spent_microdollars
+                  FROM tenant_ai_spend
+                 WHERE tenant_id = $1
+                 ORDER BY period_start
+                """,
+                tenant_id,
+            )
+        finally:
+            await connection.close()
+        assert [(row["period_start"], row["spent_microdollars"]) for row in rows] == [
+            (date(2027, 3, 1), 100)
+        ]
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_pipeline_ai_spend_cap_uses_the_real_ledger_with_zero_budget() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+
+    class CountingEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            return [[0.01] * 1536 for _ in texts]
+
+    embedder = CountingEmbedder()
+    try:
+        pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor("hello"),
+            embedder=embedder,
+            metadata=FakeMetadata(),
+            chunk_size=100,
+            chunk_overlap=10,
+            pricing=Pricing(
+                embedding_micros_per_million=1_000_000,
+                monthly_budget_micros=0,
+            ),
+            clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+        )
+        event = make_event(
+            b"hello", tenant_id=tenant_id, document_id=str(document_id)
+        )
+        outcome = await pipeline.handle(event)
+
+        assert outcome.action == "dead_letter"
+        assert outcome.error_code == "ai_spend_cap_exceeded"
+        assert embedder.calls == 0
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code FROM documents WHERE id = $1",
+                document_id,
+            )
+            spend_rows = await connection.fetchval(
+                "SELECT count(*) FROM tenant_ai_spend WHERE tenant_id = $1",
+                tenant_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "FAILED"
+        assert row["error_code"] == "ai_spend_cap_exceeded"
+        assert spend_rows == 0
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_claim_reclaims_a_cap_failed_document_after_budget_is_restored() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    other_tenant_id, other_document_id = await seed_document(dsn)
+    await mark_failed(dsn, other_document_id, "pdf_parse_failed")
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    event = make_event(
+        b"hello", tenant_id=tenant_id, document_id=str(document_id)
+    )
+    try:
+        failed_pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor("hello"),
+            embedder=FakeEmbedder(),
+            metadata=FakeMetadata(),
+            chunk_size=100,
+            chunk_overlap=10,
+            pricing=Pricing(
+                embedding_micros_per_million=1_000_000,
+                monthly_budget_micros=0,
+            ),
+            clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+        )
+        failed = await failed_pipeline.handle(event)
+        assert failed.action == "dead_letter"
+        assert failed.error_code == "ai_spend_cap_exceeded"
+        skipped = await repo.claim(other_document_id, other_tenant_id)
+        assert skipped.kind == "skip"
+        assert skipped.status == "FAILED"
+
+        restored_pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor("hello"),
+            embedder=FakeEmbedder(vectors=[[0.01] * 1536]),
+            metadata=FakeMetadata(),
+            chunk_size=100,
+            chunk_overlap=10,
+            pricing=Pricing(
+                embedding_micros_per_million=1_000_000,
+                monthly_budget_micros=1_000,
+            ),
+            clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+        )
+        recovered = await restored_pipeline.handle(event)
+        assert recovered.action == "ack"
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code FROM documents WHERE id = $1",
+                document_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "INDEXED"
+        assert row["error_code"] is None
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id, other_tenant_id])
 
 
 async def test_claim_complete_and_duplicate_delivery() -> None:

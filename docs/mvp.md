@@ -140,13 +140,14 @@ Some of these assets already exist on `main`; the parked item is the rollout or
 the verification, not a rebuild.
 
 - **Product:** list documents with pagination; key rotation and revocation;
-  rate limits and upload quotas; `document.indexed.v1` event and webhooks.
+  per-tenant limit overrides; `document.indexed.v1` event and webhooks.
 - **Reliability:** backup and restore drill. Outbox and DLQ retention, the
   `stratum-dlq` replay command and stale-lease recovery are done (tickets 32
   and 33).
 - **Quality:** 50-client k6 spike with p95, error rate and queue drain; search
-  relevance set and RRF tuning; live OpenAI embeddings and extraction with a
-  cost cap; OCR, malware scanning and PII redaction.
+  relevance set and RRF tuning; live OpenAI embeddings and extraction check
+  (the monthly AI spend cap is implemented in ticket 40); OCR, malware scanning
+  and PII redaction.
 - **Deployment:** Helm install, kind and KEDA scale run, Terraform plan and
   apply, live Service Bus, HA and multi-region. The AKS and Service Bus plan
   is in [`deploy/aks-servicebus-runbook.md`](deploy/aks-servicebus-runbook.md);

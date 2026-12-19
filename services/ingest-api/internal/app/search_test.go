@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -180,6 +181,235 @@ func TestSearchHybridUsesBothArms(t *testing.T) {
 	}
 	if hits[0].ChunkID != 10 && hits[0].ChunkID != 11 {
 		t.Fatalf("unexpected top hit %d", hits[0].ChunkID)
+	}
+}
+
+type panicEmbedder struct{}
+
+func (panicEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	panic("embedder must not be called")
+}
+
+type usageEmbedder struct {
+	vectors [][]float32
+	tokens  int
+}
+
+func (usageEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	panic("EmbedWithUsage must be used")
+}
+
+func (u usageEmbedder) EmbedWithUsage(context.Context, []string) ([][]float32, int, error) {
+	return u.vectors, u.tokens, nil
+}
+
+type failingEmbedder struct{ err error }
+
+func (f failingEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	return nil, f.err
+}
+
+type retryingPanicEmbedder struct{}
+
+func (retryingPanicEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	panic("embedder must not be called")
+}
+
+func (retryingPanicEmbedder) Attempts() int {
+	return 3
+}
+
+type retryingUsageEmbedder struct {
+	usageEmbedder
+}
+
+func (retryingUsageEmbedder) Attempts() int {
+	return 3
+}
+
+func TestSearchReservesForProviderRetryBudget(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              retryingPanicEmbedder{},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 20,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	_, err := s.Query(context.Background(), uuid.New(), app.SearchRequest{Query: "invoice"})
+	if !errors.Is(err, domain.ErrAISpendCap) {
+		t.Fatalf("err = %v, want ErrAISpendCap for a 21-micro retry reservation", err)
+	}
+}
+
+func TestSearchSettlesRetryingEmbedderToReportedUsage(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              retryingUsageEmbedder{usageEmbedder{vectors: [][]float32{{0.1, 0.2}}, tokens: 2}},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 21,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 2 {
+		t.Fatalf("spent microdollars = %d, want 2", got)
+	}
+}
+
+func TestSearchRejectsWhenTheMonthlyAISpendCapIsReached(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              panicEmbedder{},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 0,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	_, err := s.Query(context.Background(), uuid.New(), app.SearchRequest{Query: "invoice"})
+	if !errors.Is(err, domain.ErrAISpendCap) {
+		t.Fatalf("err = %v, want ErrAISpendCap", err)
+	}
+}
+
+func TestSearchSettlesEmbeddingSpendToTokenUsage(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              usageEmbedder{vectors: [][]float32{{0.1, 0.2}}, tokens: 2},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 2 {
+		t.Fatalf("spent microdollars = %d, want 2", got)
+	}
+}
+
+func TestSearchReleasesEmbeddingSpendWhenTheProviderFails(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              failingEmbedder{err: errors.New("provider down")},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err == nil {
+		t.Fatal("Query succeeded while the embedder failed")
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 0 {
+		t.Fatalf("spent microdollars = %d, want 0 after provider failure", got)
+	}
+}
+
+func TestSearchKeepsEmbeddingSpendOnPermanentProviderError(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              failingEmbedder{err: &embed.PermanentError{Err: errors.New("provider rejected the request")}},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err == nil {
+		t.Fatal("Query succeeded while the embedder failed")
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 7 {
+		t.Fatalf("spent microdollars = %d, want the 7 reserved for the provider failure", got)
+	}
+}
+
+func TestSearchKeepsEmbeddingSpendOnUnknownUsageError(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              failingEmbedder{err: &embed.UnknownUsageError{Err: errors.New("provider response body was interrupted")}},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err == nil {
+		t.Fatal("Query succeeded while the embedder failed")
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 7 {
+		t.Fatalf("spent microdollars = %d, want the 7 reserved for unknown usage", got)
+	}
+}
+
+type cancelingEmbedder struct {
+	cancel context.CancelFunc
+}
+
+func (cancelingEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	panic("EmbedWithUsage must be used")
+}
+
+func (c cancelingEmbedder) EmbedWithUsage(context.Context, []string) ([][]float32, int, error) {
+	c.cancel()
+	return [][]float32{{0.1, 0.2}}, 2, nil
+}
+
+type ctxCheckingSpend struct {
+	repo      *testutil.FakeRepo
+	settleErr error
+}
+
+func (c *ctxCheckingSpend) ReserveAISpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, amountMicros, capMicros int64) (bool, error) {
+	return c.repo.ReserveAISpend(ctx, tenantID, periodStart, amountMicros, capMicros)
+}
+
+func (c *ctxCheckingSpend) SettleAISpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, reservedMicros, actualMicros int64) error {
+	c.settleErr = ctx.Err()
+	return c.repo.SettleAISpend(ctx, tenantID, periodStart, reservedMicros, actualMicros)
+}
+
+func TestSearchSettlesEmbeddingSpendAfterTheRequestContextIsCanceled(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	spend := &ctxCheckingSpend{repo: repo}
+	tenantID := uuid.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              cancelingEmbedder{cancel: cancel},
+		Spend:                 spend,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(ctx, tenantID, app.SearchRequest{Query: "invoice"}); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if spend.settleErr != nil {
+		t.Fatalf("settle context error = %v, want a detached context", spend.settleErr)
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 2 {
+		t.Fatalf("spent microdollars = %d, want 2", got)
 	}
 }
 

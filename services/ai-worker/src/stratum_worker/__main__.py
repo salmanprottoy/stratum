@@ -12,6 +12,7 @@ from .extract import TextExtractor
 from .pipeline import Pipeline
 from .providers import build_embedder, build_metadata_extractor
 from .repository import Repository
+from .spend import Pricing
 from .telemetry import WorkerMetrics, setup_tracing, start_metrics
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,26 @@ async def amain() -> None:
         settings.llm_base_url,
         settings.llm_api_key,
         settings.llm_model,
+        settings.llm_max_output_tokens,
+    )
+    pricing = Pricing(
+        embedding_micros_per_million=(
+            settings.embedding_price_micros_per_million
+            if settings.embedding_provider == "openai"
+            else 0
+        ),
+        llm_input_micros_per_million=(
+            settings.llm_input_price_micros_per_million
+            if settings.llm_provider == "openai"
+            else 0
+        ),
+        llm_output_micros_per_million=(
+            settings.llm_output_price_micros_per_million
+            if settings.llm_provider == "openai"
+            else 0
+        ),
+        monthly_budget_micros=settings.ai_monthly_budget_micros,
+        llm_max_output_tokens=settings.llm_max_output_tokens,
     )
     pipeline = Pipeline(
         repo=repo,
@@ -54,6 +75,7 @@ async def amain() -> None:
         chunk_overlap=settings.chunk_overlap,
         max_bytes=settings.max_document_bytes,
         metrics=metrics,
+        pricing=pricing,
     )
     worker = WorkerLoop(
         pipeline=pipeline,

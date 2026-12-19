@@ -4,6 +4,7 @@ package testutil
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -26,12 +27,22 @@ type FakeRepo struct {
 	VectorHits []domain.SearchHit
 	TextHits   []domain.SearchHit
 	PingErr    error
+
+	RateLimitWindows map[uuid.UUID]rateLimitWindow
+	AISpent          map[string]int64
+}
+
+type rateLimitWindow struct {
+	start time.Time
+	count int
 }
 
 func NewFakeRepo() *FakeRepo {
 	return &FakeRepo{
-		Documents: make(map[uuid.UUID]domain.Document),
-		Keys:      make(map[string]uuid.UUID),
+		Documents:        make(map[uuid.UUID]domain.Document),
+		Keys:             make(map[string]uuid.UUID),
+		RateLimitWindows: make(map[uuid.UUID]rateLimitWindow),
+		AISpent:          make(map[string]int64),
 	}
 }
 
@@ -52,7 +63,7 @@ func (f *FakeRepo) FindByIdempotencyKey(_ context.Context, tenantID uuid.UUID, i
 	return domain.Document{}, domain.ErrNotFound
 }
 
-func (f *FakeRepo) InsertDocumentWithOutbox(_ context.Context, doc domain.Document, ev domain.OutboxEvent) error {
+func (f *FakeRepo) InsertDocumentWithOutbox(_ context.Context, doc domain.Document, ev domain.OutboxEvent, quota domain.UploadQuota) error {
 	if f.InsertErr != nil {
 		if f.InsertWinner != nil {
 			f.Documents[f.InsertWinner.ID] = *f.InsertWinner
@@ -62,10 +73,19 @@ func (f *FakeRepo) InsertDocumentWithOutbox(_ context.Context, doc domain.Docume
 	if _, exists := f.Documents[doc.ID]; exists {
 		return domain.ErrDuplicateKey
 	}
+	var count, used int64
 	for _, existing := range f.Documents {
 		if existing.TenantID == doc.TenantID && existing.IdempotencyKey == doc.IdempotencyKey {
 			return domain.ErrDuplicateKey
 		}
+		if existing.TenantID == doc.TenantID {
+			count++
+			used += existing.ByteSize
+		}
+	}
+	if (quota.MaxDocuments > 0 && count+1 > quota.MaxDocuments) ||
+		(quota.MaxBytes > 0 && used+doc.ByteSize > quota.MaxBytes) {
+		return domain.ErrUploadQuota
 	}
 	f.Documents[doc.ID] = doc
 	f.Outbox = append(f.Outbox, ev)
@@ -110,6 +130,70 @@ func (f *FakeRepo) SearchText(_ context.Context, _ uuid.UUID, _ string, limit in
 }
 
 func (f *FakeRepo) Ping(_ context.Context) error { return f.PingErr }
+
+func (f *FakeRepo) HitRateLimit(_ context.Context, tenantID uuid.UUID, windowStart time.Time, limit int) (int, bool, error) {
+	if limit <= 0 {
+		return 0, true, nil
+	}
+	if f.RateLimitWindows == nil {
+		f.RateLimitWindows = make(map[uuid.UUID]rateLimitWindow)
+	}
+	state := f.RateLimitWindows[tenantID]
+	if windowStart.After(state.start) {
+		state = rateLimitWindow{start: windowStart}
+	} else if windowStart.Before(state.start) {
+		return limit, false, nil
+	}
+	if state.count >= limit {
+		return state.count, false, nil
+	}
+	state.count++
+	f.RateLimitWindows[tenantID] = state
+	return state.count, true, nil
+}
+
+func (f *FakeRepo) aiSpendKey(tenantID uuid.UUID, periodStart time.Time) string {
+	return tenantID.String() + ":" + periodStart.UTC().Format("2006-01-02")
+}
+
+func (f *FakeRepo) ReserveAISpend(_ context.Context, tenantID uuid.UUID, periodStart time.Time, amountMicros, capMicros int64) (bool, error) {
+	if amountMicros < 0 || capMicros < 0 {
+		return false, fmt.Errorf("ai spend amounts must be non-negative")
+	}
+	if amountMicros == 0 {
+		return true, nil
+	}
+	if f.AISpent == nil {
+		f.AISpent = make(map[string]int64)
+	}
+	key := f.aiSpendKey(tenantID, periodStart)
+	if f.AISpent[key]+amountMicros > capMicros {
+		return false, nil
+	}
+	f.AISpent[key] += amountMicros
+	return true, nil
+}
+
+func (f *FakeRepo) SettleAISpend(_ context.Context, tenantID uuid.UUID, periodStart time.Time, reservedMicros, actualMicros int64) error {
+	if reservedMicros < 0 || actualMicros < 0 {
+		return fmt.Errorf("ai spend amounts must be non-negative")
+	}
+	if f.AISpent == nil {
+		f.AISpent = make(map[string]int64)
+	}
+	key := f.aiSpendKey(tenantID, periodStart)
+	next := f.AISpent[key] - reservedMicros + actualMicros
+	if next < 0 {
+		next = 0
+	}
+	f.AISpent[key] = next
+	return nil
+}
+
+// AISpentFor returns the recorded spend for a tenant and month in microdollars.
+func (f *FakeRepo) AISpentFor(tenantID uuid.UUID, periodStart time.Time) int64 {
+	return f.AISpent[f.aiSpendKey(tenantID, periodStart)]
+}
 
 // Seed adds a document to the fake store. Tests use it to stage data.
 func (f *FakeRepo) Seed(doc domain.Document) {
