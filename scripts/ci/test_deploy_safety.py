@@ -765,6 +765,66 @@ class SmokeSafetyTest(unittest.TestCase):
         )
         self.assertTrue(any("--max-time" in error for error in errors), errors)
 
+    def test_wrapper_prefixed_curl_without_timeout_is_rejected(self) -> None:
+        for prefix in ("command", "env", "exec"):
+            with self.subTest(prefix=prefix):
+                errors = check_deploy_safety.check_smoke_text(
+                    f"{prefix} curl -fsS http://example.test/readyz\n"
+                )
+                self.assertTrue(any("--max-time" in error for error in errors), errors)
+                self.assertEqual(
+                    [],
+                    check_deploy_safety.check_smoke_text(
+                        f"{prefix} curl -fsS --max-time 5 http://example.test/readyz\n"
+                    ),
+                )
+        self.assertEqual(
+            [],
+            check_deploy_safety.check_smoke_text(
+                "env -u NO_PROXY FOO=bar curl -fsS --max-time 5 http://example.test\n"
+            ),
+        )
+        self.assertEqual(
+            [],
+            check_deploy_safety.check_smoke_text("command -v curl >/dev/null\n"),
+        )
+
+    def test_curl_short_timeout_option_is_enforced(self) -> None:
+        cases = (
+            "curl --max-time 5 -m 0 https://example.test/readyz\n",
+            "curl -m 0 --max-time 5 https://example.test/readyz\n",
+            "curl -m0 https://example.test/readyz\n",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                errors = check_deploy_safety.check_smoke_text(text)
+                self.assertTrue(any("--max-time" in error for error in errors), errors)
+        self.assertEqual(
+            [], check_deploy_safety.check_smoke_text("curl -m 5 https://example.test\n")
+        )
+        self.assertEqual(
+            [], check_deploy_safety.check_smoke_text("curl -m5 https://example.test\n")
+        )
+
+    def test_quoted_heredoc_markers_are_literal_text(self) -> None:
+        for prefix in ("echo 'expected <<EOF'", 'echo "expected <<EOF"'):
+            with self.subTest(prefix=prefix):
+                text = f"{prefix}\ncurl -fsS http://example.test/readyz\n"
+                errors = check_deploy_safety.check_smoke_text(text)
+                self.assertTrue(any("--max-time" in error for error in errors), errors)
+        self.assertEqual(
+            [],
+            check_deploy_safety.check_smoke_text(
+                "cat <<'EOF'\ncurl -fsS http://example.test/readyz\nEOF\n"
+            ),
+        )
+        self.assertEqual(
+            [],
+            check_deploy_safety.check_smoke_text(
+                'cat <<"EOF"\ncurl -fsS http://example.test/readyz\nEOF\n'
+            ),
+        )
+
     def test_curl_url_fragment_is_not_a_comment(self) -> None:
         self.assertEqual(
             [],
@@ -893,6 +953,26 @@ class WorkflowSafetyTest(unittest.TestCase):
                 "      - name: Deploy chart\n        if: false\n",
                 "Deploy chart",
             ),
+            (
+                "      - name: Terraform plan\n",
+                "      - name: Terraform plan\n        if: false\n",
+                "Terraform plan",
+            ),
+            (
+                "      - name: Terraform apply\n",
+                "      - name: Terraform apply\n        if: false\n",
+                "Terraform apply",
+            ),
+            (
+                "      - name: Build and push images\n",
+                "      - name: Build and push images\n        if: false\n",
+                "Build and push images",
+            ),
+            (
+                "      - name: Connect to AKS\n",
+                "      - name: Connect to AKS\n        if: false\n",
+                "Connect to AKS",
+            ),
         )
         for old, new, step_name in mutations:
             with self.subTest(step=step_name):
@@ -971,6 +1051,8 @@ class WorkflowSafetyTest(unittest.TestCase):
         text = read(WORKFLOW)
         self.assertIn("APP_DEPLOYED_REVISION", text)
         self.assertIn("APP_MIGRATIONS_APPLIED", text)
+        self.assertIn("DEPLOY_RELEASE_MARKER", text)
+        self.assertIn('--description "$DEPLOY_RELEASE_MARKER"', text)
         self.assertIn("--app-was-live \"$APP_RELEASE_LIVE_BEFORE_DEPLOY\"", text)
         self.assertIn('UPGRADE_OUTPUT="$(helm upgrade --install', text)
         self.assertIn("python3 scripts/ci/helm_state.py upgrade-revision", text)
@@ -978,10 +1060,71 @@ class WorkflowSafetyTest(unittest.TestCase):
             'python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS"',
             text,
         )
-        self.assertIn("python3 scripts/ci/helm_state.py latest-revision", text)
+        self.assertIn(
+            'python3 scripts/ci/helm_state.py owned-revision --revision "$APP_DEPLOYED_REVISION" --marker "$DEPLOY_RELEASE_MARKER"',
+            text,
+        )
         self.assertIn(
             'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then',
             text,
+        )
+
+    def test_workflow_pins_tested_helm_version(self) -> None:
+        text = read(WORKFLOW)
+        old = "        with:\n          version: v3.18.4\n"
+        self.assertIn(old, text)
+        for replacement in ("", "        with:\n          version: v4.3.3\n"):
+            with self.subTest(replacement=replacement):
+                errors = check_deploy_safety.check_workflow_text(
+                    text.replace(old, replacement, 1)
+                )
+                self.assertTrue(
+                    any("setup-helm" in error and "Helm" in error for error in errors),
+                    errors,
+                )
+
+    def test_workflow_binds_recovery_to_release_marker_and_revision(self) -> None:
+        base = read(WORKFLOW)
+        cases = (
+            (
+                '          echo "DEPLOY_RELEASE_MARKER=deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"',
+                '          echo "DEPLOY_RELEASE_MARKER=static" >> "$GITHUB_ENV"',
+                "DEPLOY_RELEASE_MARKER",
+            ),
+            (
+                '            --description "$DEPLOY_RELEASE_MARKER" \\\n',
+                "",
+                "deployment marker",
+            ),
+            (
+                'python3 scripts/ci/helm_state.py owned-revision --revision "$APP_DEPLOYED_REVISION" --marker "$DEPLOY_RELEASE_MARKER"',
+                'python3 scripts/ci/helm_state.py latest-revision',
+                "marker",
+            ),
+        )
+        for old, new, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(old, base)
+                errors = check_deploy_safety.check_workflow_text(
+                    base.replace(old, new, 1)
+                )
+                self.assertTrue(
+                    any(expected.lower() in error.lower() for error in errors), errors
+                )
+
+    def test_workflow_bounds_migrate_log_lookup(self) -> None:
+        base = read(WORKFLOW)
+        old = 'logs --request-timeout=10s "$pod"'
+        self.assertIn(old, base)
+        errors = check_deploy_safety.check_workflow_text(
+            base.replace(old, 'logs "$pod"', 1)
+        )
+        self.assertTrue(
+            any(
+                "request-timeout" in error or "bound" in error.lower()
+                for error in errors
+            ),
+            errors,
         )
 
     def test_workflow_rejects_deployed_revision_not_following_baseline(self) -> None:
@@ -1005,6 +1148,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             ('{"msg":"migrations applied","versions":[]}', "0", "false"),
             ('{"msg":"migrations applied","versions":null}', "0", "false"),
             ('{"msg":"migrations applied","versions":["0001_init"]}', "0", "true"),
+            ('{"msg":"migrations applied"}', "0", "unknown"),
             ("not json", "0", "unknown"),
             ('{"msg":"migrations applied","versions":["0001_init"]}', "1", "unknown"),
         )
@@ -1015,7 +1159,18 @@ class WorkflowSafetyTest(unittest.TestCase):
                 bin_dir.mkdir()
                 fake_kubectl = bin_dir / "kubectl"
                 fake_kubectl.write_text(
-                    "#!/bin/sh\nprintf '%s\\n' \"$FAKE_MIGRATE_LOGS\"\nexit \"$FAKE_KUBECTL_STATUS\"\n"
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if 'get' in args:\n"
+                    "    sys.stdout.write(os.environ.get('FAKE_MIGRATE_PODS', 'pod/stratum-stratum-migrate-abc') + '\\n')\n"
+                    "    raise SystemExit(0)\n"
+                    "if 'logs' in args:\n"
+                    "    if os.environ.get('FAKE_KUBECTL_STATUS', '0') != '0':\n"
+                    "        raise SystemExit(int(os.environ['FAKE_KUBECTL_STATUS']))\n"
+                    "    sys.stdout.write(os.environ.get('FAKE_MIGRATE_LOGS', '') + '\\n')\n"
+                    "    raise SystemExit(0)\n"
+                    "raise SystemExit(2)\n"
                 )
                 fake_kubectl.chmod(0o755)
                 env_file = tmp_path / "github_env"
@@ -1027,6 +1182,7 @@ class WorkflowSafetyTest(unittest.TestCase):
                         "NAMESPACE": "stratum",
                         "RELEASE_NAME": "stratum",
                         "GITHUB_ENV": str(env_file),
+                        "RUNNER_TEMP": str(tmp_path),
                         "FAKE_MIGRATE_LOGS": logs,
                         "FAKE_KUBECTL_STATUS": status,
                     }
@@ -1063,6 +1219,35 @@ class WorkflowSafetyTest(unittest.TestCase):
                 errors = check_deploy_safety.check_workflow_text(text)
                 self.assertTrue(
                     any(keyword in error.lower() for error in errors), errors
+                )
+
+    def test_rollback_refusal_branches_must_exit_nonzero(self) -> None:
+        base = read(WORKFLOW)
+        cases = (
+            (
+                '            if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then\n',
+                "ownership",
+            ),
+            (
+                '            if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then\n',
+                "migration",
+            ),
+        )
+        for condition, keyword in cases:
+            with self.subTest(keyword=keyword):
+                start = base.index(condition)
+                fixture_end = base.index("\n            fi\n", start)
+                exit_line = "\n              exit 1\n"
+                exit_at = base.index(exit_line, start)
+                self.assertLess(exit_at, fixture_end)
+                mutated = base[:exit_at] + base[exit_at + len(exit_line):]
+                errors = check_deploy_safety.check_workflow_text(mutated)
+                self.assertTrue(
+                    any(
+                        keyword in error.lower() and "exit" in error.lower()
+                        for error in errors
+                    ),
+                    errors,
                 )
 
     def test_rollback_rechecks_ownership_immediately_before_helm_mutation(self) -> None:
@@ -1113,7 +1298,7 @@ class WorkflowSafetyTest(unittest.TestCase):
         for setting in (
             "job_limit=120",
             "deploy_limit=35",
-            "smoke_limit=12",
+            "smoke_limit=20",
             "rollback_limit=25",
             "cleanup_margin=3",
             "reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))",
@@ -1126,7 +1311,7 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 35", text[deploy_start:deploy_end])
         smoke_start = text.index("      - name: Post-deploy smoke\n")
         smoke_end = text.index("      - name: ", smoke_start + 1)
-        self.assertIn("timeout-minutes: 12", text[smoke_start:smoke_end])
+        self.assertIn("timeout-minutes: 20", text[smoke_start:smoke_end])
         rollback_start = text.index("      - name: Roll back on smoke failure\n")
         rollback_end = text.index("      - name: ", rollback_start + 1)
         self.assertIn("timeout-minutes: 25", text[rollback_start:rollback_end])
@@ -1150,7 +1335,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             ),
             (
                 "          reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))",
-                "          reserve=75",
+                "          reserve=83",
                 "job budget",
             ),
             (
@@ -1194,7 +1379,7 @@ class WorkflowSafetyTest(unittest.TestCase):
             for line in text[run:end].splitlines()
         ) + "\n"
         now = int(time.time())
-        for elapsed, expected in ((0, 0), (45 * 60, 0), (45 * 60 + 1, 1)):
+        for elapsed, expected in ((0, 0), (37 * 60, 0), (37 * 60 + 1, 1)):
             with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 bin_dir = tmp_path / "bin"
@@ -1216,7 +1401,7 @@ class WorkflowSafetyTest(unittest.TestCase):
                 )
                 self.assertEqual(expected, result.returncode, result.stderr)
                 if expected:
-                    self.assertIn("fewer than 75 minutes", result.stderr)
+                    self.assertIn("fewer than 83 minutes", result.stderr)
 
     def test_workflow_curl_option_split_across_continuation_is_accepted(self) -> None:
         old = "          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null\n"

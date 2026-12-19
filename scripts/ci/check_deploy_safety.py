@@ -390,12 +390,76 @@ def _strip_shell_line_comment(line: str) -> str:
     return line
 
 
+def _heredoc_marker(line: str) -> Optional[Tuple[bool, str]]:
+    """Return (strip_tabs, delimiter) for a heredoc operator outside quotes."""
+    single = False
+    double = False
+    escaped = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\" and not single:
+            escaped = True
+            index += 1
+            continue
+        if char == "'" and not double:
+            single = not single
+            index += 1
+            continue
+        if char == '"' and not single:
+            double = not double
+            index += 1
+            continue
+        if (
+            not single
+            and not double
+            and char == "<"
+            and index + 1 < len(line)
+            and line[index + 1] == "<"
+        ):
+            if index + 2 < len(line) and line[index + 2] == "<":
+                index += 3
+                continue
+            cursor = index + 2
+            heredoc_tabs = False
+            if cursor < len(line) and line[cursor] == "-":
+                heredoc_tabs = True
+                cursor += 1
+            while cursor < len(line) and line[cursor] in " \t":
+                cursor += 1
+            quote = ""
+            if cursor < len(line) and line[cursor] in "'\"":
+                quote = line[cursor]
+                cursor += 1
+            elif cursor < len(line) and line[cursor] == "\\":
+                cursor += 1
+            start = cursor
+            while cursor < len(line) and (
+                line[cursor].isalnum() or line[cursor] in "_-"
+            ):
+                cursor += 1
+            if cursor > start:
+                delimiter = line[start:cursor]
+                if quote:
+                    if cursor >= len(line) or line[cursor] != quote:
+                        index += 2
+                        continue
+                return heredoc_tabs, delimiter
+            index += 2
+            continue
+        index += 1
+    return None
+
+
 def _shell_code(text: str) -> str:
     """Return executable shell lines with comments and heredoc bodies removed."""
     result: List[str] = []
     heredoc: Optional[str] = None
     heredoc_tabs = False
-    heredoc_re = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
     for raw_line in text.splitlines():
         if heredoc is not None:
             candidate = raw_line.lstrip("\t") if heredoc_tabs else raw_line
@@ -406,10 +470,9 @@ def _shell_code(text: str) -> str:
             continue
         line = _strip_shell_line_comment(raw_line)
         result.append(line)
-        match = heredoc_re.search(line)
-        if match is not None:
-            heredoc_tabs = match.group(1) == "-"
-            heredoc = match.group(3)
+        marker = _heredoc_marker(line)
+        if marker is not None:
+            heredoc_tabs, heredoc = marker
     return "\n".join(result) + ("\n" if text.endswith("\n") else "")
 
 
@@ -445,10 +508,53 @@ def _strip_shell_keywords(tokens: List[str]) -> List[str]:
 
 def _strip_env_assignments(tokens: List[str]) -> List[str]:
     index = 0
-    while index < len(tokens) and re.match(
-        r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]
-    ):
-        index += 1
+    assignment = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+    while index < len(tokens):
+        token = tokens[index]
+        if assignment.match(token):
+            index += 1
+            continue
+        if token == "env":
+            index += 1
+            while index < len(tokens):
+                arg = tokens[index]
+                if arg in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    index += 2
+                    continue
+                if (
+                    arg.startswith("-")
+                    or arg.startswith("--unset=")
+                    or arg.startswith("--chdir=")
+                    or arg.startswith("--split-string=")
+                    or assignment.match(arg)
+                ):
+                    index += 1
+                    continue
+                break
+            continue
+        if token == "command":
+            index += 1
+            while index < len(tokens) and tokens[index] == "-p":
+                index += 1
+            if index < len(tokens) and tokens[index] in ("-v", "-V"):
+                return []
+            continue
+        if token == "exec":
+            index += 1
+            while index < len(tokens):
+                arg = tokens[index]
+                if arg == "-a":
+                    index += 2
+                    continue
+                if arg == "--":
+                    index += 1
+                    break
+                if arg.startswith("-"):
+                    index += 1
+                    continue
+                break
+            continue
+        break
     return tokens[index:]
 
 
@@ -619,6 +725,16 @@ def _has_valid_nonzero_exit(text: str) -> bool:
                 if 1 <= status <= 255:
                     return True
     return False
+
+
+def _branch_has_exit(code: str, condition: str) -> bool:
+    match = re.search(
+        re.escape(condition) + r"(?P<body>.*?)\bfi\b", code, re.S
+    )
+    return bool(
+        match is not None
+        and _has_valid_nonzero_exit(match.group("body"))
+    )
 
 
 def _option_values(tokens: List[str], option: str) -> List[Optional[str]]:
@@ -795,7 +911,7 @@ def _curl_timeout_errors(label: str, text: str) -> List[str]:
         while index < len(args):
             arg = args[index]
             raw: Optional[str] = None
-            if arg == "--max-time":
+            if arg in ("--max-time", "-m"):
                 if index + 1 < len(args):
                     raw = args[index + 1]
                     index += 2
@@ -804,6 +920,9 @@ def _curl_timeout_errors(label: str, text: str) -> List[str]:
                     index += 1
             elif arg.startswith("--max-time="):
                 raw = arg.split("=", 1)[1]
+                index += 1
+            elif arg.startswith("-m") and not arg.startswith("--"):
+                raw = arg[2:]
                 index += 1
             else:
                 index += 1
@@ -821,7 +940,7 @@ def _curl_timeout_errors(label: str, text: str) -> List[str]:
                 invalid = True
         if invalid or values == 0:
             errors.append(
-                f"{label}: curl request must set a positive --max-time: {' '.join(tokens)}"
+                f"{label}: curl request must set a positive --max-time/-m: {' '.join(tokens)}"
             )
     return errors
 
@@ -881,7 +1000,11 @@ def _unquote_yaml_key(raw: str) -> str:
     return raw
 
 
-def _step_condition_errors(step_name: str, step: str) -> List[str]:
+def _step_condition_errors(
+    step_name: str,
+    step: str,
+    allowed_conditions: Tuple[str, ...] = (),
+) -> List[str]:
     errors: List[str] = []
     key_re = re.compile(
         r'^(?P<key>"(?:[^"\\]|\\.)+"|\'(?:[^\']|\'\')+\'|[A-Za-z0-9_-]+)\s*:\s*(?P<value>.*)$'
@@ -901,6 +1024,13 @@ def _step_condition_errors(step_name: str, step: str) -> List[str]:
         key = _unquote_yaml_key(match.group("key"))
         value = match.group("value").strip()
         if key == "if":
+            normalized = re.sub(r"\s+", " ", value.strip())
+            allowed = {
+                re.sub(r"\s+", " ", condition.strip())
+                for condition in allowed_conditions
+            }
+            if normalized in allowed:
+                continue
             errors.append(
                 f"workflow: {step_name} must not have a step condition that can disable it"
             )
@@ -956,9 +1086,26 @@ def _require_commands(
 def check_workflow_text(text: str) -> List[str]:
     errors: List[str] = []
     for step_match in re.finditer(r"(?ms)^      - .*?(?=^      - |\Z)", text):
+        step = step_match.group(0)
         script = _step_code(step_match)
         if script:
             errors.extend(_curl_timeout_errors("workflow", script))
+        name_match = re.search(r"(?m)^      - name:\s*(.+?)\s*$", step)
+        if name_match is not None:
+            step_name = _unquote_yaml_key(name_match.group(1).strip())
+        else:
+            uses_match = re.search(r"(?m)^      - uses:\s*(\S+)", step)
+            step_name = uses_match.group(1) if uses_match else "workflow step"
+        allowed_conditions: Tuple[str, ...] = ()
+        if step_name == "Roll back on smoke failure":
+            allowed_conditions = (
+                "failure() && steps.smoke.outcome == 'failure'",
+            )
+        elif step_name == "Clean up runner secret files":
+            allowed_conditions = ("always()",)
+        errors.extend(
+            _step_condition_errors(step_name, step, allowed_conditions)
+        )
 
     def step_timeout(step_match: Optional[re.Match[str]]) -> Optional[int]:
         if step_match is None:
@@ -991,6 +1138,18 @@ def check_workflow_text(text: str) -> List[str]:
             "workflow: TF_VAR_monthly_budget_amount must come from vars.MONTHLY_BUDGET_AMOUNT with default 100"
         )
 
+    setup_helm = re.search(
+        r"(?ms)^      - uses: azure/setup-helm@.*?(?=^      - |\Z)", text
+    )
+    if setup_helm is None:
+        errors.append("workflow: azure/setup-helm action is required")
+    elif not re.search(
+        r"(?m)^          version:\s*v?3\.18\.4\s*$", setup_helm.group(0)
+    ):
+        errors.append(
+            "workflow: azure/setup-helm must pin Helm v3.18.4 for helm list --all support"
+        )
+
     preflight = _find_step(text, "Check required configuration")
     if preflight is None:
         errors.append("workflow: Check required configuration preflight step is required")
@@ -1006,12 +1165,6 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: preflight must reject OTEL_ENDPOINT values other than the bundled collector URL"
             )
-        errors.extend(
-            _step_condition_errors(
-                "Check required configuration", preflight.group(0)
-            )
-        )
-
     deploy_step = _find_step(text, "Deploy chart")
     deploy_code = _step_code(deploy_step)
     if deploy_step is None:
@@ -1045,9 +1198,21 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: Deploy chart must parse migration record state with the tested helm_state helper"
         )
-    if 'if ! MIGRATE_LOGS="$(kubectl -n "$NAMESPACE" logs "job/${RELEASE_NAME}-stratum-migrate"' not in deploy_code:
+    if '--description "$DEPLOY_RELEASE_MARKER"' not in deploy_code:
         errors.append(
-            "workflow: Deploy chart must guard the kubectl migrate log lookup under strict mode"
+            "workflow: Deploy chart must tag the Helm release with this run's deployment marker"
+        )
+    if 'kubectl -n "$NAMESPACE" logs --request-timeout=10s "$pod"' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must bound each kubectl migrate log request"
+        )
+    if "---stratum-migrate-pod---" not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must separate migration logs from each Job pod"
+        )
+    if 'if ! APP_MIGRATIONS_APPLIED="$(python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS" < "$MIGRATE_LOGS_FILE")"; then' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must guard migration record parsing under strict mode"
         )
     if 'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then' not in deploy_code:
         errors.append(
@@ -1074,10 +1239,26 @@ def check_workflow_text(text: str) -> List[str]:
                     "--status",
                     "$MIGRATE_STATUS",
                 ),
+                (
+                    "kubectl",
+                    "-n",
+                    "$NAMESPACE",
+                    "get",
+                    "pods",
+                    "-l",
+                    "job-name=${RELEASE_NAME}-stratum-migrate",
+                    "-o",
+                    "name",
+                ),
+                (
+                    "kubectl",
+                    "-n",
+                    "$NAMESPACE",
+                    "logs",
+                    "--request-timeout=10s",
+                    "$pod",
+                ),
             ),
-        )
-        errors.extend(
-            _step_condition_errors("Deploy chart", deploy_step.group(0))
         )
 
     start_time_step = _find_step(text, "Record job start time")
@@ -1089,16 +1270,15 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Record job start time must store the current epoch in DEPLOY_JOB_STARTED_AT"
             )
+        if 'echo "DEPLOY_RELEASE_MARKER=deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"' not in start_code:
+            errors.append(
+                "workflow: Record job start time must record a unique DEPLOY_RELEASE_MARKER"
+            )
         checkout = re.search(r"(?m)^      - uses: actions/checkout@", text)
         if checkout is not None and start_time_step.start() > checkout.start():
             errors.append(
                 "workflow: Record job start time must run before checkout"
             )
-        errors.extend(
-            _step_condition_errors(
-                "Record job start time", start_time_step.group(0)
-            )
-        )
     if "github.run_started_at" in text:
         errors.append(
             "workflow: github.run_started_at is not a valid job timer property; use DEPLOY_JOB_STARTED_AT"
@@ -1112,12 +1292,6 @@ def check_workflow_text(text: str) -> List[str]:
         )
     else:
         reserve_code = _step_code(reserve_step)
-        errors.extend(
-            _step_condition_errors(
-                "Reserve job time for smoke and recovery",
-                reserve_step.group(0),
-            )
-        )
 
         def reserve_setting(name: str) -> Optional[int]:
             match = re.search(rf"(?m)^{re.escape(name)}=(\d+)$", reserve_code)
@@ -1258,11 +1432,6 @@ def check_workflow_text(text: str) -> List[str]:
                 ),
             ),
         )
-        errors.extend(
-            _step_condition_errors(
-                "Record application release state", baseline_step.group(0)
-            )
-        )
         if deploy_start != -1 and baseline_step.start() > deploy_start:
             errors.append(
                 "workflow: Record application release state must run before the app chart deploy"
@@ -1330,7 +1499,6 @@ def check_workflow_text(text: str) -> List[str]:
                 ),
             ),
         )
-        errors.extend(_step_condition_errors("Check rollback path", step))
         if deploy_start != -1 and rollback_step.start() < deploy_start:
             errors.append(
                 "workflow: Check rollback path must run after the app chart deploy"
@@ -1387,7 +1555,6 @@ def check_workflow_text(text: str) -> List[str]:
                 ("bash", "scripts/smoke.sh"),
             ),
         )
-        errors.extend(_step_condition_errors("Post-deploy smoke", step))
         if deploy_start != -1 and smoke_step.start() < deploy_start:
             errors.append(
                 "workflow: Post-deploy smoke must run after the app chart deploy"
@@ -1414,6 +1581,36 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Roll back on smoke failure must verify Helm revision ownership before rollback"
             )
+        elif not _branch_has_exit(
+            code, 'if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then'
+        ):
+            errors.append(
+                "workflow: Roll back on smoke failure ownership refusal branch must exit nonzero before rollback"
+            )
+        if 'python3 scripts/ci/helm_state.py owned-revision --revision "$APP_DEPLOYED_REVISION" --marker "$DEPLOY_RELEASE_MARKER"' not in code:
+            errors.append(
+                "workflow: Roll back on smoke failure must verify Helm revision and deployment marker ownership before rollback"
+            )
+        lookup_match = re.search(
+            r'if ! CURRENT_APP_REVISION="\$\(helm history[^\n]*owned-revision[^\n]*\)"; then(?P<body>.*?)\bfi\b',
+            code,
+            re.S,
+        )
+        if lookup_match is None or not _has_valid_nonzero_exit(
+            lookup_match.group("body")
+        ):
+            errors.append(
+                "workflow: Roll back on smoke failure ownership lookup branch must exit nonzero before rollback"
+            )
+        marker_condition = 'if [ -z "${DEPLOY_RELEASE_MARKER:-}" ]; then'
+        if marker_condition not in code:
+            errors.append(
+                "workflow: Roll back on smoke failure must reject a missing deployment marker before recovery"
+            )
+        elif not _branch_has_exit(code, marker_condition):
+            errors.append(
+                "workflow: Roll back on smoke failure marker refusal branch must exit nonzero before rollback"
+            )
         if "check_owned_revision() {" not in code:
             errors.append(
                 "workflow: Roll back on smoke failure must define the Helm revision ownership check"
@@ -1431,9 +1628,14 @@ def check_workflow_text(text: str) -> List[str]:
                     "workflow: Roll back on smoke failure must re-check Helm revision ownership immediately before "
                     f"helm {label}"
                 )
-        if 'if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then' not in code:
+        migration_condition = 'if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then'
+        if migration_condition not in code:
             errors.append(
                 "workflow: Roll back on smoke failure must verify migration compatibility before rollback"
+            )
+        elif not _branch_has_exit(code, migration_condition):
+            errors.append(
+                "workflow: Roll back on smoke failure migration refusal branch must exit nonzero before rollback"
             )
         for fragment in (
             'if [ -z "${APP_ROLLBACK_REVISION:-}" ]',
@@ -1489,6 +1691,15 @@ def check_workflow_text(text: str) -> List[str]:
                     "--timeout=5m",
                 ),
                 ("exit", "1"),
+                (
+                    "python3",
+                    "scripts/ci/helm_state.py",
+                    "owned-revision",
+                    "--revision",
+                    "$APP_DEPLOYED_REVISION",
+                    "--marker",
+                    "$DEPLOY_RELEASE_MARKER",
+                ),
             ),
         )
         if smoke_start != -1 and failure_step.start() < smoke_start:
@@ -1510,6 +1721,7 @@ def check_workflow_text(text: str) -> List[str]:
             "stratum-aks-values.json",
             "stratum.tfplan",
             "stratum-tf-outputs.json",
+            "stratum-migrate-logs.txt",
         )
         _require_commands(
             errors,

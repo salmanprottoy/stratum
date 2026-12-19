@@ -31,48 +31,54 @@ The job:
 4. Reads the Terraform outputs.
 5. Logs in to Azure with GitHub OIDC, pushes both `linux/amd64` images to ACR
    with the commit SHA as the tag, and connects to AKS with non-interactive
-   `kubelogin` Azure CLI authentication.
+   `kubelogin` Azure CLI authentication. The `azure/setup-helm` action pins
+   Helm v3.18.4 so the `helm list --all` release-state lookup stays supported.
 6. Installs the observability stack from `infra/observability` in the
    `observability` namespace: OpenTelemetry collector, Jaeger, Prometheus with
    the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 8. Renders a private values overlay from the Terraform outputs and environment
-   secrets. A first step records the job start epoch for the time budget. After
-   recording whether the application release was live and deployed before this
-   deploy and verifying the baseline rollback target manifest (the current
-   deployed revision, or `uninstall` when no release was live), it reserves the
-   computed time for the chart upgrade, smoke and recovery from the same stage
-   limits as the step timeouts (currently 75 of 120 minutes) immediately before
-   the deploy.
-9. Runs `helm upgrade --install` with `--atomic` while capturing its output,
-   parses the deployed Helm revision from that output with the tested helper,
-   checks it follows the pre-deploy baseline when the release was live, and
-   records whether the migrate hook applied migrations (or `unknown` when the
-   hook log lookup fails or cannot be parsed).
+   secrets. A first step records the job start epoch for the time budget and a
+   unique deployment marker for this run. After recording whether the
+   application release was live and deployed before this deploy and verifying
+   the baseline rollback target manifest (the current deployed revision, or
+   `uninstall` when no release was live), it reserves the computed time for the
+   chart upgrade, smoke and recovery from the same stage limits as the step
+   timeouts (currently 83 of 120 minutes) immediately before the deploy.
+9. Runs `helm upgrade --install` with `--atomic` and the unique deployment
+   marker as the release description while capturing its output. It parses the
+   deployed Helm revision from that output with the tested helper and checks it
+   follows the pre-deploy baseline when the release was live. It reads the logs
+   of every migrate Job pod with `--request-timeout=10s`, rejects a missing,
+   unreadable, ambiguous or disagreeing pod result, and records whether the
+   migrate hook applied migrations (or `unknown`).
 10. Runs the post-deploy smoke test immediately through port-forwards to the
     API and Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one
     trace. It uses `SEED_API_KEY`, removes the port-forwards when the step
-    exits, and gives every readiness and smoke request a `curl --max-time`
-    limit. A poll timeout consumes one attempt; the document `FAILED` state
-    still fails at once.
-11. If the smoke test fails, verifies that the current Helm revision is still
-    the revision this run deployed, and re-checks ownership immediately before
-    each Helm mutation. For an upgrade, it also refuses automatic rollback when
-    the deploy applied migrations or could not confirm migration state; the
-    operator must check schema compatibility and roll back manually. Otherwise
-    it rolls the application back to the baseline revision and checks the API
-    and relay rollouts, or uninstalls a first install or a release that was not
-    live before the deploy. The job still fails so an operator reviews the
-    result. Helm has no compare-and-set operation, so the re-check narrows but
-    cannot eliminate the race with another operator. Freeze concurrent deploys,
-    rollbacks and uninstalls of the release during recovery and share the
-    `deploy-aks` concurrency group coordination with all operators.
+    exits, and gives every readiness and smoke request a positive `curl
+    --max-time` or `-m` limit. A poll timeout consumes one attempt; the
+    document `FAILED` state still fails at once. The 20-minute smoke step cap
+    covers the retry windows and bounded requests.
+11. If the smoke test fails, verifies that the current Helm revision and
+    deployment marker still belong to this run, and re-checks ownership
+    immediately before each Helm mutation. For an upgrade, it also refuses
+    automatic Helm rollback when the deploy applied migrations or could not
+    confirm migration state; the operator must check schema compatibility and
+    roll back manually. Otherwise it rolls the application back to the baseline
+    revision and checks the API and relay rollouts, or uninstalls a first
+    install or a release that was not live before the deploy after confirming
+    ownership. The job still fails so an operator reviews the result. Helm has
+    no compare-and-set operation, so the re-check narrows but cannot eliminate
+    the race with another operator. Freeze concurrent deploys, rollbacks and
+    uninstalls of the release during recovery and share the `deploy-aks`
+    concurrency group coordination with all operators.
 12. After smoke passes, verifies observability and deployment, checks the
     rollback path for both releases with the recorded live-before state,
     compares the history target to the pre-deploy baseline, reads the previous
     manifests, and writes the summary to the job summary.
-13. Always removes the runner temporary secret files, including the values
-    overlay, Terraform plan and Terraform outputs.
+13. Always removes the runner temporary files, including the values overlay,
+    Terraform plan, Terraform outputs, Helm history captures and migrate log
+    capture.
 
 The workflow has `contents: read` and `id-token: write` only. It has a
 non-cancelling concurrency group. It never uses a client secret, a storage key
@@ -383,11 +389,14 @@ kubectl -n "$NAMESPACE" port-forward \
   release Secret access and delete the seed Job after every deployment,
   including upgrades. The rollback path check validates Helm history and
   previous revision manifests. If smoke fails, the workflow verifies that the
-  current release revision is still the one it deployed, refuses automatic
-  rollback when migrations changed or are unknown, and otherwise runs the
-  baseline rollback target or uninstalls a first install or non-live release,
-  checks the application rollouts, and fails the job. An operator removes the
-  guardrails only in a reviewed teardown.
+  current release deployment marker and revision belong to this run. It
+  refuses automatic Helm rollback of an existing release when migrations
+  changed or are unknown, and otherwise runs the baseline rollback target or
+  uninstalls a first install or non-live release after confirming ownership,
+  checks the application rollouts, and fails the job. Migration logs come from
+  every Job pod with bounded requests and any missing, ambiguous or disagreeing
+  attempt yields `unknown`. An operator removes the guardrails only in a
+  reviewed teardown.
 - **Non-interactive AKS auth.** The workflow installs `kubelogin` v0.2.22 into
   `$HOME/.local/bin`, adds that directory to `$GITHUB_PATH`, and converts the
   kubeconfig to `azurecli` login mode so `kubectl` uses the OIDC Azure CLI
@@ -425,7 +434,7 @@ The workflow does not destroy resources. Choose the smallest rollback:
 
 | Trigger | Action |
 |---|---|
-| Post-deploy smoke fails | The workflow verifies release ownership, refuses automatic rollback when migrations changed or are unknown, then rolls back to the pre-deploy baseline (or uninstalls a first install or non-live release) and fails. Inspect the failed run, check the release and use the manual command if the automatic rollback failed |
+| Post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, refuses automatic Helm rollback of an existing release when migrations changed or are unknown, then rolls back to the pre-deploy baseline (or uninstalls a first install or non-live release after confirming ownership) and fails. Inspect the failed run, check the release and use the manual command if the automatic recovery failed |
 | Bad application revision | `helm rollback <release> <revision> -n <namespace>` |
 | Bad observability revision | `helm rollback stratum-observability <revision> -n observability` |
 | Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
@@ -437,9 +446,11 @@ The workflow does not destroy resources. Choose the smallest rollback:
 A Helm rollback does not run the migration hook. Roll back the application only
 when the old code works with the current schema. The migration hook is
 `pre-install,pre-upgrade` only. The workflow records whether the migrate hook
-applied versions during the deploy; if it did, or the logs cannot be read, the
-workflow does not roll the application back automatically. Check schema
-compatibility and use the manual command.
+applied versions during the deploy; if it did, or any pod log is missing,
+ambiguous or cannot be read, the workflow does not roll an existing release
+back automatically. Check schema compatibility and use the manual command. An
+uninstall of a first install or non-live release still requires the deployment
+marker and revision ownership check.
 
 ### Emergency access revocation while keeping the deployment
 
@@ -467,24 +478,55 @@ For an emergency revocation while the deployment stays running:
    ```
 2. Remove only the needed lock with
    `az lock delete --name "$LOCK_NAME" --resource-group "$RESOURCE_GROUP"`.
-3. Remove or replace the role assignment with `az role assignment delete` or a
-   reviewed Terraform apply. Do not leave the old grant in place.
-4. Recreate the same lock immediately with `az lock create` using the saved
-   name, level `CanNotDelete` and notes, or restore the application lock with
-   Terraform. Run `terraform plan` for the application scope and confirm there
-   is no drift, then verify `az lock list` shows `CanNotDelete` again.
-5. Disable the compromised GitHub OIDC credential immediately in Entra, for
+3. Disable the compromised GitHub OIDC credential immediately in Entra, for
    example delete its federated credential or disable the app registration, so
    no new workflow token can use the old identity.
-6. Make a durable Terraform configuration or input change so the next apply
-   cannot recreate the revoked grant. In particular, if `deploy_principal_id`
-   still names the revoked principal, Terraform recreates
-   `azurerm_role_assignment.deploy_acr_push` in
-   `infra/terraform/azure/main.tf` (and the other deploy role assignments). Set
-   `deploy_principal_id = ""` or update it to the replacement principal in a
-   reviewed change, run `terraform plan`, and confirm the plan has no create or
-   replace action for the revoked deploy role assignments before deployments
-   resume.
+4. Remove or replace the live role assignment with `az role assignment delete`
+   or a reviewed Terraform change. Do not leave the old grant in place.
+5. Make the durable Terraform configuration or input change **before restoring
+   the lock**. If `deploy_principal_id` still names the revoked principal,
+   the next ordinary Terraform apply recreates
+   `azurerm_role_assignment.deploy_acr_push` and
+   `azurerm_role_assignment.deploy_aks_cluster_admin` in
+   `infra/terraform/azure/main.tf`. Set `deploy_principal_id = ""` or update it
+   to the replacement principal in a reviewed change. Set the revoked principal
+   ID, save a plan, `terraform plan -out="$RUNNER_TEMP/revocation.tfplan"`,
+   and inspect it before any apply:
+   ```bash
+   export REVOKED_PRINCIPAL_ID="<revoked-principal-object-id>"
+   terraform show -json "$RUNNER_TEMP/revocation.tfplan" | python3 -c '
+   import json, os, sys
+   plan = json.load(sys.stdin)
+   revoked = (
+       "azurerm_role_assignment.deploy_acr_push",
+       "azurerm_role_assignment.deploy_aks_cluster_admin",
+   )
+   bad = []
+   for change in plan.get("resource_changes", []):
+       after = change.get("change", {}).get("after") or {}
+       if (
+           change["address"].startswith(revoked)
+           and after.get("principal_id") == os.environ["REVOKED_PRINCIPAL_ID"]
+           and any(
+               action in ("create", "replace")
+               for action in change["change"]["actions"]
+           )
+       ):
+           bad.append(change["address"])
+   assert not bad, bad
+   '
+   ```
+   Confirm the plan has no create or replace action that grants either deploy
+   role to the revoked principal before you apply it. Apply only that reviewed saved plan
+   while the lock remains removed; the same reviewed plan may recreate the
+   `CanNotDelete` lock, which is safe only because the plan already removes the
+   revoked grants. If the selected lock is not managed by that Terraform plan,
+   recreate it with `az lock create` using the saved name, level
+   `CanNotDelete` and notes only after the durable change is applied.
+6. Verify `az lock list` shows `CanNotDelete`, `terraform plan` shows no drift,
+   and the revoked principal no longer has the deploy role assignments. Do not
+   restore the lock earlier: doing so lets a later ordinary apply recreate the
+   revoked grants before the durable change exists.
 7. Record the revocation and lock timeline in the incident log. Rotate any
    affected credentials, and keep the teardown procedure below separate from
    this emergency path.
