@@ -481,8 +481,9 @@ For an emergency revocation while the deployment stays running:
 3. Disable the compromised GitHub OIDC credential immediately in Entra, for
    example delete its federated credential or disable the app registration, so
    no new workflow token can use the old identity.
-4. Remove or replace the live role assignment with `az role assignment delete`
-   or a reviewed Terraform change. Do not leave the old grant in place.
+4. Remove the live role assignment with `az role assignment delete`. Do not run
+   an ordinary `terraform apply` yet: it would recreate any deploy grant still
+   named by the compromised `deploy_principal_id` while the lock is absent.
 5. Make the durable Terraform configuration or input change **before restoring
    the lock**. If `deploy_principal_id` still names the revoked principal,
    the next ordinary Terraform apply recreates
@@ -606,9 +607,9 @@ approval.
   the malformed-PDF dead-letter path. The rollback path check validates Helm
   history and the previous manifest and runs only after smoke passes; automatic
   recovery runs only when smoke fails. It refuses to overwrite a release
-  revision changed by another operator and refuses automatic upgrade rollback
-  when migrations were applied or are unknown. A Helm rollback does not revert
-  the database schema.
+  revision or deployment marker changed by another operator and refuses
+  automatic rollback of an existing release when migrations were applied or
+  are unknown. A Helm rollback does not revert the database schema.
 - The deploy principal has broad subscription roles. Split plan/apply
   identities and narrow the scope for production.
 - The seed key is stored in the Helm release Secret and the seed Job. Delete

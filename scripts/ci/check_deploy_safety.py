@@ -1202,6 +1202,10 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: Deploy chart must tag the Helm release with this run's deployment marker"
         )
+    if 'kubectl -n "$NAMESPACE" get pods --request-timeout=10s -l "job-name=${RELEASE_NAME}-stratum-migrate" -o name' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must bound the kubectl migrate pod lookup request"
+        )
     if 'kubectl -n "$NAMESPACE" logs --request-timeout=10s "$pod"' not in deploy_code:
         errors.append(
             "workflow: Deploy chart must bound each kubectl migrate log request"
@@ -1245,6 +1249,7 @@ def check_workflow_text(text: str) -> List[str]:
                     "$NAMESPACE",
                     "get",
                     "pods",
+                    "--request-timeout=10s",
                     "-l",
                     "job-name=${RELEASE_NAME}-stratum-migrate",
                     "-o",

@@ -1114,18 +1114,29 @@ class WorkflowSafetyTest(unittest.TestCase):
 
     def test_workflow_bounds_migrate_log_lookup(self) -> None:
         base = read(WORKFLOW)
-        old = 'logs --request-timeout=10s "$pod"'
-        self.assertIn(old, base)
-        errors = check_deploy_safety.check_workflow_text(
-            base.replace(old, 'logs "$pod"', 1)
-        )
-        self.assertTrue(
-            any(
-                "request-timeout" in error or "bound" in error.lower()
-                for error in errors
+        cases = (
+            (
+                'get pods --request-timeout=10s -l "job-name=${RELEASE_NAME}-stratum-migrate" -o name',
+                'get pods -l "job-name=${RELEASE_NAME}-stratum-migrate" -o name',
             ),
-            errors,
+            (
+                'logs --request-timeout=10s "$pod"',
+                'logs "$pod"',
+            ),
         )
+        for old, new in cases:
+            with self.subTest(old=old):
+                self.assertIn(old, base)
+                errors = check_deploy_safety.check_workflow_text(
+                    base.replace(old, new, 1)
+                )
+                self.assertTrue(
+                    any(
+                        "request-timeout" in error or "bound" in error.lower()
+                        for error in errors
+                    ),
+                    errors,
+                )
 
     def test_workflow_rejects_deployed_revision_not_following_baseline(self) -> None:
         old = '            if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then\n'
