@@ -43,19 +43,28 @@ The job:
    application release was live and deployed until smoke and recovery finish,
    freeze concurrent deploys, rollbacks, uninstalls and manual release changes,
    and share the `deploy-aks` concurrency group coordination with all operators.
-   After verifying the baseline rollback target manifest (the current deployed
+   It classifies the release from `helm list --all` as live, present or absent,
+   and records the highest retained Helm revision separately from the live
+   rollback target. The expected deployed revision is the live baseline plus
+   one, or the highest retained revision plus one for a present non-live
+   release; only a verified absent release uses highest retained revision 0 and
+   expected revision 1. An unreadable retained history for a present non-live
+   release fails the baseline. After
+   verifying the baseline rollback target manifest (the current deployed
    revision, or `uninstall` when no release was live), it reserves the computed
    time for the chart deploy, smoke and recovery from the same stage limits as
-   the step timeouts (currently 93 of 120 minutes) immediately before the
+   the step timeouts (currently 113 of 180 minutes) immediately before the
    deploy.
 9. Runs `helm upgrade --install` with `--atomic`, `--timeout 10m` and the unique
    deployment marker as the release description while capturing its output.
-   The 45-minute deploy step covers four Helm `--timeout` phases (pre-upgrade
-   migrate hook, resource readiness, post-upgrade seed hook and atomic
-   recovery) plus one minute for migration capture. It parses the deployed Helm
-   revision from that output with the tested helper and checks it equals the
-   live baseline plus one, or revision 1 for a non-live release; a mismatch is
-   recorded as `unknown` so recovery does not mutate the release. It reads the
+   The 65-minute deploy step covers six Helm `--timeout` waits (deletion of a
+   previous migrate Job, pre-upgrade migrate hook, resource readiness, deletion
+   of a previous seed Job, post-upgrade seed hook and atomic recovery) plus one
+   minute for migration capture. It parses the deployed Helm revision from that
+   output with the tested helper and checks it equals the recorded expected
+   deployed revision (live baseline plus one, or highest retained revision plus
+   one; revision 1 for a verified absent release); a mismatch is recorded as `unknown`
+   so recovery does not mutate the release. It reads the
    logs of every migrate Job pod with `--request-timeout=10s`, rejects a
    missing, unreadable, ambiguous or disagreeing pod result, and records
    whether the migrate hook applied migrations (or `unknown`) as operator
@@ -75,8 +84,10 @@ The job:
     existing release: a failed earlier Helm upgrade can have committed
     migrations, so a later no-op migrate hook does not prove the baseline schema
     is compatible. It uninstalls only a first install or non-live release after
-    confirming ownership and the deployed revision is 1, then fails the job so
-    an operator reviews the result and chooses a manual schema-checked rollback.
+    confirming ownership and the deployed revision matches the expected
+    baseline (highest retained revision plus one, or revision 1 for a verified
+    absent release), then fails the job so an operator reviews the result and chooses a
+    manual schema-checked rollback.
     Helm has no compare-and-set operation, so the re-check narrows but cannot
     eliminate the race with another operator. Keep the release freeze from
     before baseline capture through recovery and share the `deploy-aks`
@@ -413,8 +424,12 @@ kubectl -n "$NAMESPACE" port-forward \
   runs automatic Helm rollback of an existing release because schema
   compatibility with the baseline cannot be confirmed after an earlier failed
   upgrade; the operator checks schema compatibility and rolls back manually.
-  It uninstalls only a first install or non-live release that deployed revision
-  1 after confirming ownership, and fails the job. Migration logs come from
+  It uninstalls only a first install or non-live release that deployed the
+  expected baseline revision (highest retained revision plus one, or revision 1
+  for a verified absent release) after confirming ownership, and fails the job.
+  The deploy step itself uses `--atomic`, which can roll back a failed upgrade
+  before smoke runs; committed migrations remain after that atomic recovery, so
+  operators check schema compatibility before retrying. Migration logs come from
   every Job pod with bounded requests and any missing, ambiguous or disagreeing
   attempt yields `unknown`. An operator removes the guardrails only in a
   reviewed teardown.
@@ -458,7 +473,7 @@ The workflow does not destroy resources. Choose the smallest rollback:
 
 | Trigger | Action |
 |---|---|
-| Post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, and uninstalls only a first install or non-live revision-1 release after confirming ownership; it fails the job. Inspect schema compatibility and the release, then use the manual command |
+| Post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, and uninstalls only a first install or non-live release that deployed the expected baseline revision after confirming ownership; it fails the job. Inspect schema compatibility and the release, then use the manual command |
 | Bad application revision | `helm rollback <release> <revision> -n <namespace>` |
 | Bad observability revision | `helm rollback stratum-observability <revision> -n observability` |
 | Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
@@ -470,12 +485,16 @@ The workflow does not destroy resources. Choose the smallest rollback:
 A Helm rollback does not run the migration hook. Roll back the application only
 when the old code works with the current schema. The migration hook is
 `pre-install,pre-upgrade` only. The workflow records whether the migrate hook
-applied versions as evidence, but never automatically rolls back an existing
-release: a failed earlier Helm upgrade can commit migrations before atomic
-rollback, and the next run's no-op migrate hook reports no versions without
-proving the baseline schema is compatible. Check schema compatibility and use
-the manual command. An uninstall of a first install or non-live release
-requires the deployment marker, revision ownership and deployed revision 1.
+applied versions as evidence, but the smoke-failure recovery step never
+automatically rolls back an existing release: a failed earlier Helm upgrade can
+commit migrations before atomic rollback, and the next run's no-op migrate hook
+reports no versions without proving the baseline schema is compatible. Check
+schema compatibility and use the manual command. The deploy command uses
+`--atomic`, which can still roll back a failed upgrade before smoke runs; the
+committed migrations remain, so inspect schema compatibility before retrying.
+An uninstall of a first install or non-live release requires the deployment
+marker, revision ownership and the expected deployed revision (highest retained
+revision plus one, or revision 1 for a verified absent release).
 
 ### Emergency access revocation while keeping the deployment
 
@@ -484,14 +503,29 @@ can block deletion of RBAC role assignments at the locked scope. Changing a
 principal ID or removing a Terraform role assignment does not revoke the old
 grant while the lock exists. This differs from the teardown procedure below.
 
-For an emergency revocation while the deployment stays running:
+For an emergency revocation while the deployment stays running, run the
+commands from `infra/terraform/azure` with the approved backend initialized.
 
-1. Get incident approval and identify the affected scope and lock. Set the
+1. Load the approved Terraform inputs before removing the lock so neither save
+   plan can stop for missing variables after the lock is off. Use the approved
+   `deploy.local.tfvars` from runbook section 2.1 (or equivalent `TF_VAR_`
+   values), read the PostgreSQL password from the secret store without writing
+   it to the file, and set the reviewed empty or replacement
+   `deploy_principal_id` explicitly:
+   ```bash
+   export TFVARS_FILE="<absolute path to approved deploy.local.tfvars>"
+   test -r "$TFVARS_FILE"
+   read -r -s -p "PostgreSQL admin password: " TF_VAR_postgres_admin_password
+   export TF_VAR_postgres_admin_password
+   export TF_VAR_deploy_principal_id="<reviewed empty or replacement principal object ID>"
+   terraform validate
+   ```
+   Get incident approval and identify the affected scope and lock. Set the
    lock name and resource group explicitly for the selected lock before any
    backup or delete. For the application lock, use
    `terraform output -raw resource_group` and
    `terraform output -raw resource_group_lock`. For the state lock, use the
-   bootstrap values:
+   bootstrap values. Do not overwrite these selected-lock values later:
    ```bash
    export RESOURCE_GROUP="$(terraform output -raw resource_group)"
    export LOCK_NAME="$(terraform output -raw resource_group_lock)"
@@ -516,11 +550,11 @@ For an emergency revocation while the deployment stays running:
    compromised `deploy_principal_id` while the lock is absent.
    ```bash
    export REVOKED_PRINCIPAL_ID="<revoked-principal-object-id>"
-   export RESOURCE_GROUP="$(terraform output -raw resource_group)"
+   APP_RESOURCE_GROUP="$(terraform output -raw resource_group)"
    ACR_ID="$(az acr show --name "$(terraform output -raw acr_name)" \
-     --resource-group "$RESOURCE_GROUP" --query id -o tsv)"
+     --resource-group "$APP_RESOURCE_GROUP" --query id -o tsv)"
    AKS_ID="$(az aks show --name "$(terraform output -raw cluster_name)" \
-     --resource-group "$RESOURCE_GROUP" --query id -o tsv)"
+     --resource-group "$APP_RESOURCE_GROUP" --query id -o tsv)"
    az role assignment delete --assignee "$REVOKED_PRINCIPAL_ID" \
      --role "AcrPush" --scope "$ACR_ID"
    az role assignment delete --assignee "$REVOKED_PRINCIPAL_ID" \
@@ -570,7 +604,7 @@ For an emergency revocation while the deployment stays running:
    PLAN_DIR="$(mktemp -d)"
    chmod 700 "$PLAN_DIR"
    PLAN_FILE="$PLAN_DIR/revocation.tfplan"
-   terraform plan \
+   terraform plan -var-file="$TFVARS_FILE" \
      -target=azurerm_role_assignment.deploy_acr_push \
      -target=azurerm_role_assignment.deploy_aks_cluster_admin \
      -out="$PLAN_FILE"
@@ -604,10 +638,15 @@ For an emergency revocation while the deployment stays running:
    ```
    Use the same `$PLAN_FILE` path for plan, show and apply.
 6. Confirm **both** deploy role assignments and every bootstrap grant for the
-   revoked principal are gone before restoring the lock:
+   revoked principal are gone before restoring the lock. Stop if the lookup
+   itself fails, because an empty failed lookup must not look safe:
    ```bash
-   if [ -n "$(az role assignment list --assignee "$REVOKED_PRINCIPAL_ID" --all \
-     --query '[].id' -o tsv)" ]; then
+   if ! REVOKED_ASSIGNMENTS="$(az role assignment list \
+     --assignee "$REVOKED_PRINCIPAL_ID" --all --query '[].id' -o tsv)"; then
+     echo "error: failed to verify revoked principal role assignments; not restoring lock" >&2
+     exit 1
+   fi
+   if [ -n "$REVOKED_ASSIGNMENTS" ]; then
      echo "error: revoked principal still has role assignments; not restoring lock" >&2
      exit 1
    fi
@@ -620,13 +659,18 @@ For an emergency revocation while the deployment stays running:
    For the application lock managed by Terraform:
    ```bash
    LOCK_PLAN="$PLAN_DIR/restore-lock.tfplan"
-   terraform plan -target=azurerm_management_lock.resource_group \
-     -out="$LOCK_PLAN"
+   terraform plan -var-file="$TFVARS_FILE" \
+     -target=azurerm_management_lock.resource_group -out="$LOCK_PLAN"
    terraform apply "$LOCK_PLAN"
    ```
-   For the state lock managed by bootstrap, recreate it with `az lock create`
-   using the saved name, level `CanNotDelete` and notes only after the same
-   verification. Then verify `az lock list` shows `CanNotDelete`, `terraform
+   For the state lock managed by bootstrap, recreate it in the originally
+   selected state resource group using the saved `LOCK_NAME` and
+   `RESOURCE_GROUP` values only after the same verification:
+   ```bash
+   az lock create --name "$LOCK_NAME" --resource-group "$RESOURCE_GROUP" \
+     --lock-type CanNotDelete --notes "Restore after emergency revocation."
+   ```
+   Then verify `az lock list` shows `CanNotDelete`, `terraform
    plan` shows no drift, and the revoked principal no longer has any role
    assignment. Remove the private plan directory with `rm -rf "$PLAN_DIR"`.
 8. Record the revocation and lock timeline in the incident log. Rotate any
@@ -677,7 +721,7 @@ approval.
 | Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` (at least 1) as repository variables and run the workflow. Check `terraform output -raw budget_name`, the subscription scope and that the deploy identity has subscription budget permission; alert delivery is email only |
 | Delete is denied | The application resource group or state resource group has a `CanNotDelete` lock; use the reviewed teardown path in section 6 |
 | Rollback check fails | Read the `helm history` error. The latest revision must be `deployed`; an upgrade needs a previous `superseded` revision and a readable manifest |
-| Post-deploy smoke fails | The workflow verifies ownership, never auto-rolls back an existing release, and uninstalls only a first install or non-live revision-1 release. Read the rollback step and port-forward logs, check schema compatibility and use the manual rollback command. Check the seed key and the providers; do not rerun blindly |
+| Post-deploy smoke fails | The workflow verifies ownership, never auto-rolls back an existing release, and uninstalls only a first install or non-live release that deployed the expected baseline revision. Read the rollback step and port-forward logs, check schema compatibility and use the manual rollback command. Check the seed key and the providers; do not rerun blindly |
 | Preflight fails | A repository variable or environment secret is missing; the error names it without printing the value |
 
 ## 8. Known limits
@@ -709,8 +753,10 @@ approval.
      history and the previous manifest and runs only after smoke passes; recovery
   runs only when smoke fails. It refuses to overwrite a release revision or
   deployment marker changed by another operator and never automatically rolls
-  back an existing release; it uninstalls only a first install or non-live
-  release deployed at revision 1. A Helm rollback does not revert the database
+  back an existing release in smoke-failure recovery; it uninstalls only a
+  first install or non-live release that deployed the expected baseline
+  revision. The deploy command's `--atomic` flag can still roll back a failed
+  upgrade before smoke runs, and that rollback does not revert the database
   schema.
 
 - The deploy principal has broad subscription roles. Split plan/apply

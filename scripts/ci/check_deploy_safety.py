@@ -736,13 +736,40 @@ def _has_valid_nonzero_exit(text: str) -> bool:
 
 
 def _branch_has_exit(code: str, condition: str) -> bool:
-    match = re.search(
-        re.escape(condition) + r"(?P<body>.*?)\bfi\b", code, re.S
-    )
-    return bool(
-        match is not None
-        and _has_valid_nonzero_exit(match.group("body"))
-    )
+    lines = code.splitlines()
+    try:
+        start = next(
+            index
+            for index, line in enumerate(lines)
+            if line.strip() == condition.strip()
+        )
+    except StopIteration:
+        return False
+    nested = 0
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if nested == 0:
+            if re.match(r"^(?:elif\b|else\b)", stripped):
+                return False
+            match = re.fullmatch(r"exit\s+(\d+)\s*;?", stripped)
+            if match:
+                status = int(match.group(1))
+                return 1 <= status <= 255
+        if re.match(
+            r"^(?:if|for|while|until|case|select)\b", stripped
+        ) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(\)\s*\{", stripped):
+            nested += 1
+            continue
+        if re.match(r"^(?:fi|done|esac)\b", stripped) or stripped == "}":
+            if nested == 0:
+                return False
+            nested -= 1
+    return False
+
+
+_YAML_KEY_RE = re.compile(
+    r'^(?P<indent>\s*)(?P<key>"(?:[^"\\]|\\.)+"|\'(?:[^\']|\'\')+\'|[A-Za-z0-9_-]+)\s*:\s*(?P<value>.*?)\s*$'
+)
 
 
 def _option_values(tokens: List[str], option: str) -> List[Optional[str]]:
@@ -991,11 +1018,11 @@ def _fold_yaml_block(text: str) -> str:
 def _step_run_script(step: str) -> str:
     lines = step.splitlines()
     for index, line in enumerate(lines):
-        match = re.match(r"^(\s*)run:\s*(.*?)\s*$", line)
-        if match is None:
+        match = _YAML_KEY_RE.match(line)
+        if match is None or _unquote_yaml_key(match.group("key")) != "run":
             continue
-        base = len(match.group(1))
-        value = match.group(2)
+        base = len(match.group("indent"))
+        value = match.group("value")
         if value and not re.fullmatch(r"[|>][0-9+-]*", value):
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
@@ -1028,9 +1055,6 @@ def _step_condition_errors(
     allowed_conditions: Tuple[str, ...] = (),
 ) -> List[str]:
     errors: List[str] = []
-    key_re = re.compile(
-        r'^(?P<key>"(?:[^"\\]|\\.)+"|\'(?:[^\']|\'\')+\'|[A-Za-z0-9_-]+)\s*:\s*(?P<value>.*)$'
-    )
     for raw in step.splitlines():
         if raw.startswith("      - "):
             content = raw[8:]
@@ -1040,7 +1064,7 @@ def _step_condition_errors(
             continue
         if not content or content[0].isspace():
             continue
-        match = key_re.match(content)
+        match = _YAML_KEY_RE.match(content)
         if match is None:
             continue
         key = _unquote_yaml_key(match.group("key"))
@@ -1247,17 +1271,13 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: Deploy chart must guard migration record parsing under strict mode"
         )
-    for fragment in (
-        'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then',
-        'EXPECTED_APP_REVISION="$((APP_ROLLBACK_REVISION + 1))"',
-        'EXPECTED_APP_REVISION=1',
-        'if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then',
-    ):
-        if fragment not in deploy_code:
-            errors.append(
-                "workflow: Deploy chart must verify the deployed revision follows the pre-deploy baseline (revision 1 for a non-live release)"
-            )
-            break
+    expected_fragment = (
+        'if [ "$APP_DEPLOYED_REVISION" != "${APP_EXPECTED_DEPLOYED_REVISION:-}" ]; then'
+    )
+    if expected_fragment not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must verify the deployed revision follows the expected baseline revision"
+        )
     helm_timeout_match = re.search(r"--timeout\s+(\d+)m\s*\)", deploy_code)
     helm_timeout = (
         int(helm_timeout_match.group(1)) if helm_timeout_match else None
@@ -1383,10 +1403,10 @@ def check_workflow_text(text: str) -> List[str]:
         if (
             deploy_limit is not None
             and helm_timeout is not None
-            and deploy_limit < helm_timeout * 4 + 1
+            and deploy_limit < helm_timeout * 6 + 1
         ):
             errors.append(
-                "workflow: Deploy chart timeout-minutes must cover four Helm --timeout phases plus migration capture"
+                "workflow: Deploy chart timeout-minutes must cover six Helm --timeout waits (including hook deletion) plus migration capture"
             )
         if smoke_limit is not None and smoke_timeout != smoke_limit:
             errors.append(
@@ -1421,7 +1441,9 @@ def check_workflow_text(text: str) -> List[str]:
         budget_guard = (
             'if [ "$elapsed" -gt $(( (job_limit - reserve) * 60 )) ]; then'
         )
-        if budget_guard not in reserve_code or "exit 1" not in reserve_code:
+        if budget_guard not in reserve_code or not _branch_has_exit(
+            reserve_code, budget_guard
+        ):
             errors.append(
                 "workflow: Reserve job time for smoke and recovery must fail before deploy when the job budget is low"
             )
@@ -1457,10 +1479,17 @@ def check_workflow_text(text: str) -> List[str]:
             "workflow: Record application release state",
             baseline_code,
             (
+                "APP_RELEASE_STATE",
                 "APP_RELEASE_LIVE_BEFORE_DEPLOY",
+                "APP_RELEASE_PRESENT_BEFORE_DEPLOY",
                 'echo "APP_RELEASE_LIVE_BEFORE_DEPLOY=$APP_RELEASE_LIVE_BEFORE_DEPLOY" >> "$GITHUB_ENV"',
                 'echo "APP_ROLLBACK_REVISION=$APP_ROLLBACK_REVISION" >> "$GITHUB_ENV"',
                 'echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"',
+                'if [ "$APP_RELEASE_PRESENT_BEFORE_DEPLOY" = "true" ]; then',
+                "APP_HIGHEST_RETAINED_REVISION=0",
+                'if ! APP_RETAINED_HISTORY="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json)"; then',
+                'echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_ROLLBACK_REVISION + 1))" >> "$GITHUB_ENV"',
+                'echo "APP_EXPECTED_DEPLOYED_REVISION=$((APP_HIGHEST_RETAINED_REVISION + 1))" >> "$GITHUB_ENV"',
             ),
         )
         _require_commands(
@@ -1472,11 +1501,13 @@ def check_workflow_text(text: str) -> List[str]:
                 (
                     "python3",
                     "scripts/ci/helm_state.py",
-                    "release-live",
+                    "release-state",
                     "--release",
                     "$RELEASE_NAME",
                 ),
+                ("helm", "history", "$RELEASE_NAME", "-n", "$NAMESPACE", "-o", "json"),
                 ("python3", "scripts/ci/helm_state.py", "deployed-revision"),
+                ("python3", "scripts/ci/helm_state.py", "latest-revision"),
                 (
                     "helm",
                     "get",
@@ -1489,6 +1520,10 @@ def check_workflow_text(text: str) -> List[str]:
                 ),
             ),
         )
+        if "could not resolve retained Helm history" not in baseline_code:
+            errors.append(
+                "workflow: Record application release state must fail closed when retained Helm history cannot be resolved"
+            )
         if deploy_start != -1 and baseline_step.start() > deploy_start:
             errors.append(
                 "workflow: Record application release state must run before the app chart deploy"

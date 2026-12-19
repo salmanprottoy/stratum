@@ -31,17 +31,20 @@ def _validated_history(history: Any) -> List[tuple[int, dict[str, Any]]]:
     return entries
 
 
-def release_live(releases: Any, release: str) -> bool:
+def release_state(releases: Any, release: str) -> str:
     if not isinstance(releases, list):
         raise ValueError("release list is not a JSON array")
+    present = False
     for entry in releases:
-        if (
-            isinstance(entry, dict)
-            and entry.get("name") == release
-            and entry.get("status") == "deployed"
-        ):
-            return True
-    return False
+        if isinstance(entry, dict) and entry.get("name") == release:
+            if entry.get("status") == "deployed":
+                return "live"
+            present = True
+    return "present" if present else "absent"
+
+
+def release_live(releases: Any, release: str) -> bool:
+    return release_state(releases, release) == "live"
 
 
 def deployed_revision(history: Any) -> int:
@@ -187,6 +190,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     release = sub.add_parser("release-live")
     release.add_argument("--release", required=True)
+    state = sub.add_parser("release-state")
+    state.add_argument("--release", required=True)
     sub.add_parser("deployed-revision")
     sub.add_parser("latest-revision")
     owned = sub.add_parser("owned-revision")
@@ -201,6 +206,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.command == "release-live":
             print("true" if release_live(_load(sys.stdin), args.release) else "false")
+        elif args.command == "release-state":
+            print(release_state(_load(sys.stdin), args.release))
         elif args.command == "deployed-revision":
             print(deployed_revision(_load(sys.stdin)))
         elif args.command == "latest-revision":

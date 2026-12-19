@@ -94,7 +94,9 @@ port-forwards, then checks the Helm rollback path. If smoke fails, it verifies
 the release marker and revision, never automatically rolls back an existing
 release because schema compatibility with the baseline cannot be confirmed
 after an earlier failed upgrade, and uninstalls only a first install or
-non-live revision-1 release after re-checking ownership. The workflow has not run against Azure yet. The manual break-glass path is
+non-live release that deployed the expected baseline revision after re-checking
+ownership. The deploy step uses `--atomic`, which can still roll back a failed
+upgrade before smoke. The workflow has not run against Azure yet. The manual break-glass path is
 [`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
 
 The observability chart in `infra/observability` deploys the OpenTelemetry

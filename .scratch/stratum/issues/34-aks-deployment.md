@@ -31,9 +31,11 @@ whether the application release was live and its baseline rollback target (or
 `uninstall` for a non-live release), and verifies the target manifest. It runs
 the post-deploy smoke test immediately after the chart deploy. On smoke
 failure it verifies that the current Helm revision is still the revision it
-deployed, never automatically rolls back an existing release because schema
-compatibility cannot be confirmed after an earlier failed upgrade, and
-uninstalls only a first install or non-live revision-1 release. After smoke
+deployed, never automatically rolls back an existing release in smoke-failure
+recovery because schema compatibility cannot be confirmed after an earlier
+failed upgrade, and uninstalls only a first install or non-live release that
+deployed the expected baseline revision. The deploy step's `--atomic` flag can
+still roll back a failed upgrade before smoke. After smoke
 passes it checks both rollback histories and manifests. Poll timeouts consume
 a smoke attempt, and the emergency access revocation procedure documents the
 lock, role-assignment deletion, input update and separate lock restoration
@@ -57,7 +59,15 @@ state release freeze is documented, automatic rollback of existing releases is
 removed because a prior failed upgrade can commit migrations, emergency lock
 restoration is separate and ordered after both deploy grants are gone, and
 docs cover replacement bootstrap identity, subscription budget authority and
-the deployment CLI fixture exception.
+the deployment CLI fixture exception. Third pass fixed fresh review findings:
+the 180-minute job and 65-minute deploy step cover six Helm 10-minute waits
+including hook deletion, non-live baseline classifies the release from
+`helm list --all` and fails closed when a present release history is unreadable
+while verified absent releases expect revision 1, checker scans quoted YAML
+`run` keys and requires the low-time branch's own top-level exit, and budget
+tests pin the sixth Helm wait boundary,runbook and docs cover Terraform-input preflight, prevent_destroy correction,
+selected-lock group preservation, fail-closed role lookup, atomic rollback
+wording and operator-owned release freeze.
 
 - [ ] The release owner approves the workflow, subscription, values and cost.
 - [ ] Bootstrap remote state and the OIDC identity, create the `aks`

@@ -33,6 +33,34 @@ class HelmStateTest(unittest.TestCase):
     def test_release_live_rejects_invalid_shape(self) -> None:
         with self.assertRaises(ValueError):
             helm_state.release_live({"name": "stratum"}, "stratum")
+        with self.assertRaises(ValueError):
+            helm_state.release_state({"name": "stratum"}, "stratum")
+
+    def test_release_state_classifies_live_present_and_absent(self) -> None:
+        self.assertEqual(
+            "live",
+            helm_state.release_state(
+                [{"name": "stratum", "status": "deployed"}], "stratum"
+            ),
+        )
+        self.assertEqual(
+            "present",
+            helm_state.release_state(
+                [{"name": "stratum", "status": "uninstalled"}], "stratum"
+            ),
+        )
+        self.assertEqual(
+            "present",
+            helm_state.release_state(
+                [{"name": "stratum", "status": "failed"}], "stratum"
+            ),
+        )
+        self.assertEqual(
+            "absent",
+            helm_state.release_state(
+                [{"name": "other", "status": "deployed"}], "stratum"
+            ),
+        )
 
     def test_deployed_revision_requires_exactly_one_deployed_entry(self) -> None:
         history = [
@@ -188,6 +216,14 @@ class HelmStateTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertEqual("", out)
         self.assertIn("invalid JSON", err)
+
+    def test_cli_release_state(self) -> None:
+        code, out, err = run_cli(
+            ["release-state", "--release", "stratum"],
+            json.dumps([{"name": "stratum", "status": "uninstalled"}]),
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("present", out)
 
     def test_cli_latest_revision(self) -> None:
         code, out, err = run_cli(
