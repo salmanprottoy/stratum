@@ -1080,6 +1080,12 @@ def check_workflow_text(text: str) -> List[str]:
         )
     else:
         reserve_code = _step_code(reserve_step)
+        errors.extend(
+            _step_condition_errors(
+                "Reserve job time for smoke and recovery",
+                reserve_step.group(0),
+            )
+        )
 
         def reserve_setting(name: str) -> Optional[int]:
             match = re.search(rf"(?m)^{re.escape(name)}=(\d+)$", reserve_code)

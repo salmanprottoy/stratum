@@ -832,6 +832,11 @@ class WorkflowSafetyTest(unittest.TestCase):
                 "Check required configuration",
             ),
             (
+                "      - name: Reserve job time for smoke and recovery\n",
+                "      - name: Reserve job time for smoke and recovery\n        if: false\n",
+                "Reserve job time for smoke and recovery",
+            ),
+            (
                 "      - name: Record job start time\n",
                 "      - name: Record job start time\n        if: false\n",
                 "Record job start time",
