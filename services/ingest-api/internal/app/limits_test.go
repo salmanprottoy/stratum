@@ -77,6 +77,27 @@ func TestRateLimiterKeepsTenantsSeparate(t *testing.T) {
 	}
 }
 
+func TestHitRateLimitDoesNotResetANewerWindow(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	ctx := context.Background()
+	newer := time.Date(2026, 12, 19, 12, 1, 0, 0, time.UTC)
+	older := newer.Add(-time.Minute)
+
+	for want := 1; want <= 2; want++ {
+		count, allowed, err := repo.HitRateLimit(ctx, tenantID, newer, 2)
+		if err != nil || !allowed || count != want {
+			t.Fatalf("newer hit %d = %d, %v, %v", want, count, allowed, err)
+		}
+	}
+	if _, allowed, err := repo.HitRateLimit(ctx, tenantID, older, 2); err != nil || allowed {
+		t.Fatalf("older window = allowed %v, err %v, want denied", allowed, err)
+	}
+	if _, allowed, err := repo.HitRateLimit(ctx, tenantID, newer, 2); err != nil || allowed {
+		t.Fatalf("newer window after stale hit = allowed %v, err %v, want still denied", allowed, err)
+	}
+}
+
 func TestRateLimiterIsDisabledWhenRequestsIsZero(t *testing.T) {
 	limiter := &app.RateLimiter{Requests: 0, Window: time.Minute}
 	result, err := limiter.Allow(context.Background(), uuid.New())

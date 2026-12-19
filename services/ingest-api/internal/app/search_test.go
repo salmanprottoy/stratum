@@ -266,6 +266,78 @@ func TestSearchReleasesEmbeddingSpendWhenTheProviderFails(t *testing.T) {
 	}
 }
 
+func TestSearchKeepsEmbeddingSpendOnPermanentProviderError(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              failingEmbedder{err: &embed.PermanentError{Err: errors.New("provider rejected the request")}},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err == nil {
+		t.Fatal("Query succeeded while the embedder failed")
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 7 {
+		t.Fatalf("spent microdollars = %d, want the 7 reserved for the provider failure", got)
+	}
+}
+
+type cancelingEmbedder struct {
+	cancel context.CancelFunc
+}
+
+func (cancelingEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	panic("EmbedWithUsage must be used")
+}
+
+func (c cancelingEmbedder) EmbedWithUsage(context.Context, []string) ([][]float32, int, error) {
+	c.cancel()
+	return [][]float32{{0.1, 0.2}}, 2, nil
+}
+
+type ctxCheckingSpend struct {
+	repo      *testutil.FakeRepo
+	settleErr error
+}
+
+func (c *ctxCheckingSpend) ReserveAISpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, amountMicros, capMicros int64) (bool, error) {
+	return c.repo.ReserveAISpend(ctx, tenantID, periodStart, amountMicros, capMicros)
+}
+
+func (c *ctxCheckingSpend) SettleAISpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, reservedMicros, actualMicros int64) error {
+	c.settleErr = ctx.Err()
+	return c.repo.SettleAISpend(ctx, tenantID, periodStart, reservedMicros, actualMicros)
+}
+
+func TestSearchSettlesEmbeddingSpendAfterTheRequestContextIsCanceled(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	spend := &ctxCheckingSpend{repo: repo}
+	tenantID := uuid.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              cancelingEmbedder{cancel: cancel},
+		Spend:                 spend,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(ctx, tenantID, app.SearchRequest{Query: "invoice"}); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if spend.settleErr != nil {
+		t.Fatalf("settle context error = %v, want a detached context", spend.settleErr)
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 2 {
+		t.Fatalf("spent microdollars = %d, want 2", got)
+	}
+}
+
 func TestSearchTextModeSkipsTheEmbedder(t *testing.T) {
 	repo := testutil.NewFakeRepo()
 	repo.TextHits = []domain.SearchHit{{ChunkID: 5}}

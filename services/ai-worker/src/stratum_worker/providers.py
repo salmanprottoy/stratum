@@ -11,7 +11,7 @@ from typing import Protocol
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from .errors import PermanentError, TransientError
+from .errors import PermanentError, PipelineError, TransientError
 from .spend import TokenUsage
 
 EXTRACT_SYSTEM_PROMPT = (
@@ -19,6 +19,43 @@ EXTRACT_SYSTEM_PROMPT = (
     "document_type, entities (array of strings)."
 )
 MAX_EXTRACT_CHARS = 12000
+
+
+def _embedding_tokens(payload: object) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    tokens = usage.get("total_tokens") or usage.get("prompt_tokens")
+    if not isinstance(tokens, (int, float)):
+        return None
+    return int(tokens)
+
+
+def _completion_usage(payload: object) -> TokenUsage | None:
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens", 0)
+    if not isinstance(prompt, (int, float)) or not isinstance(completion, (int, float)):
+        return None
+    return TokenUsage(input_tokens=int(prompt), output_tokens=int(completion or 0))
+
+
+def _attach_usage(
+    error: PipelineError,
+    paid_unknown: bool,
+    saw_usage: bool,
+    usage: object,
+) -> None:
+    if paid_unknown:
+        error.conservative_charge = True
+    elif saw_usage:
+        error.usage = usage
 
 
 class Metadata(BaseModel):
@@ -90,6 +127,9 @@ class OpenAIEmbedder:
             return [], None
         client = self._client or httpx.AsyncClient(timeout=30.0)
         last: Exception | None = None
+        billed_tokens = 0
+        saw_usage = False
+        paid_unknown = False
         try:
             for attempt in range(self.max_retries):
                 if attempt:
@@ -101,29 +141,42 @@ class OpenAIEmbedder:
                         json={"model": self.model, "input": texts},
                     )
                     response.raise_for_status()
+                except httpx.HTTPError as exc:
+                    last = exc
+                    continue
+                try:
                     payload = response.json()
+                except ValueError as exc:
+                    paid_unknown = True
+                    last = exc
+                    continue
+                tokens = _embedding_tokens(payload)
+                if tokens is None:
+                    paid_unknown = True
+                else:
+                    billed_tokens += tokens
+                    saw_usage = True
+                try:
                     data = payload["data"]
                     vectors = [
                         item["embedding"]
                         for item in sorted(data, key=lambda d: d["index"])
                     ]
                     if len(vectors) != len(texts):
-                        raise TransientError("embedding_count_mismatch")
+                        error = TransientError("embedding_count_mismatch")
+                        _attach_usage(error, paid_unknown, saw_usage, billed_tokens)
+                        raise error
                     if any(len(v) != self.dim for v in vectors):
                         raise PermanentError("embedding_dimension_mismatch")
-                    usage = payload.get("usage") or {}
-                    tokens = (
-                        usage.get("total_tokens") or usage.get("prompt_tokens")
-                        if isinstance(usage, dict)
-                        else None
-                    )
-                    return vectors, (
-                        int(tokens) if isinstance(tokens, (int, float)) else None
-                    )
-                except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError) as exc:
                     last = exc
                     continue
-            raise TransientError("embedding_unavailable", str(last))
+                if paid_unknown:
+                    return vectors, None
+                return vectors, (billed_tokens if saw_usage else None)
+            error = TransientError("embedding_unavailable", str(last))
+            _attach_usage(error, paid_unknown, saw_usage, billed_tokens)
+            raise error
         finally:
             if self._client is None:
                 await client.aclose()
@@ -212,6 +265,10 @@ class OpenAIMetadataExtractor:
             raise TransientError("llm_circuit_open")
         client = self._client or httpx.AsyncClient(timeout=60.0)
         last_error: Exception | None = None
+        input_tokens = 0
+        output_tokens = 0
+        saw_usage = False
+        paid_unknown = False
         try:
             for attempt in range(self.max_retries):
                 if attempt:
@@ -232,30 +289,47 @@ class OpenAIMetadataExtractor:
                         },
                     )
                     response.raise_for_status()
-                    payload = response.json()
-                    content = payload["choices"][0]["message"]["content"]
-                    metadata = Metadata.model_validate_json(content)
-                    raw_usage = payload.get("usage") or {}
-                    usage = None
-                    if isinstance(raw_usage, dict) and isinstance(
-                        raw_usage.get("prompt_tokens"), (int, float)
-                    ):
-                        usage = TokenUsage(
-                            input_tokens=int(raw_usage["prompt_tokens"]),
-                            output_tokens=int(raw_usage.get("completion_tokens", 0) or 0),
-                        )
-                    self.breaker.record_success()
-                    return metadata, usage
-                except ValidationError as exc:
-                    last_error = PermanentError("extraction_invalid", str(exc))
-                    continue
-                except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                except httpx.HTTPError as exc:
                     last_error = exc
                     continue
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    paid_unknown = True
+                    last_error = exc
+                    continue
+                usage = _completion_usage(payload)
+                if usage is None:
+                    paid_unknown = True
+                else:
+                    input_tokens += usage.input_tokens
+                    output_tokens += usage.output_tokens
+                    saw_usage = True
+                try:
+                    content = payload["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    last_error = exc
+                    continue
+                try:
+                    metadata = Metadata.model_validate_json(content)
+                except (ValidationError, TypeError, ValueError) as exc:
+                    last_error = PermanentError("extraction_invalid", str(exc))
+                    continue
+                self.breaker.record_success()
+                if paid_unknown:
+                    return metadata, None
+                if saw_usage:
+                    return metadata, TokenUsage(input_tokens, output_tokens)
+                return metadata, None
             self.breaker.record_failure()
             if isinstance(last_error, PermanentError):
                 raise last_error
-            raise TransientError("llm_unavailable", str(last_error))
+            error = TransientError("llm_unavailable", str(last_error))
+            if paid_unknown:
+                error.conservative_charge = True
+            elif saw_usage:
+                error.usage = TokenUsage(input_tokens, output_tokens)
+            raise error
         finally:
             if self._client is None:
                 await client.aclose()

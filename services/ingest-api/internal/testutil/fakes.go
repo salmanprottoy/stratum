@@ -139,8 +139,10 @@ func (f *FakeRepo) HitRateLimit(_ context.Context, tenantID uuid.UUID, windowSta
 		f.RateLimitWindows = make(map[uuid.UUID]rateLimitWindow)
 	}
 	state := f.RateLimitWindows[tenantID]
-	if !state.start.Equal(windowStart) {
+	if windowStart.After(state.start) {
 		state = rateLimitWindow{start: windowStart}
+	} else if windowStart.Before(state.start) {
+		return limit, false, nil
 	}
 	if state.count >= limit {
 		return state.count, false, nil

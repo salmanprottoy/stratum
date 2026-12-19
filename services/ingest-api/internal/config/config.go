@@ -4,8 +4,9 @@ package config
 import (
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -239,16 +240,28 @@ func (c Config) validateLimits() error {
 	return nil
 }
 
+var usdAmountPattern = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+
 func parseUSDMicros(raw string) (int64, error) {
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+	s := strings.TrimSpace(raw)
+	if !usdAmountPattern.MatchString(s) {
 		return 0, errors.New("invalid USD amount")
 	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || r.Sign() < 0 {
+		return 0, errors.New("invalid USD amount")
+	}
+	r.Mul(r, big.NewRat(1_000_000, 1))
+	q, rem := new(big.Int), new(big.Int)
+	q.QuoRem(r.Num(), r.Denom(), rem)
+	if new(big.Int).Lsh(rem, 1).Cmp(r.Denom()) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
 	const maxMicros = int64(1) << 62
-	if v > float64(maxMicros)/1_000_000 {
+	if !q.IsInt64() || q.Int64() > maxMicros {
 		return 0, errors.New("USD amount is too large")
 	}
-	return int64(math.Round(v * 1_000_000)), nil
+	return q.Int64(), nil
 }
 
 func (c Config) validateDatabaseAndBroker() error {

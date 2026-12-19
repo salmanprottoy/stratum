@@ -159,6 +159,167 @@ def test_llm_extractor_reports_transient_http_failure() -> None:
     assert err.value.code == "llm_unavailable"
 
 
+VALID_METADATA = json.dumps(
+    {
+        "title": "Invoice",
+        "summary": "Total due",
+        "language": "en",
+        "document_type": "invoice",
+        "entities": ["Acme"],
+    }
+)
+
+
+def test_embedder_accumulates_usage_across_retry_attempts() -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(200, json={"usage": {"total_tokens": 5}})
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}],
+                "usage": {"total_tokens": 7},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    embedder = OpenAIEmbedder(
+        "http://llm", "key", "model", dim=3, client=client, max_retries=2
+    )
+    vectors, tokens = asyncio.run(embedder.embed_with_usage(["hello"]))
+
+    assert len(vectors) == 1
+    assert tokens == 12
+    assert calls["count"] == 2
+
+
+def test_embedder_returns_no_usage_when_an_earlier_attempt_has_unknown_usage() -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(200, json={})
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}],
+                "usage": {"total_tokens": 7},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    embedder = OpenAIEmbedder(
+        "http://llm", "key", "model", dim=3, client=client, max_retries=2
+    )
+    vectors, tokens = asyncio.run(embedder.embed_with_usage(["hello"]))
+
+    assert len(vectors) == 1
+    assert tokens is None
+
+
+def test_embedder_reports_paid_usage_when_a_retry_fails() -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(200, json={"usage": {"total_tokens": 5}})
+        return httpx.Response(503, text="down")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    embedder = OpenAIEmbedder(
+        "http://llm", "key", "model", dim=3, client=client, max_retries=2
+    )
+    with pytest.raises(TransientError) as err:
+        asyncio.run(embedder.embed_with_usage(["hello"]))
+
+    assert err.value.code == "embedding_unavailable"
+    assert err.value.usage == 5
+    assert err.value.conservative_charge is False
+
+
+def test_llm_extractor_accumulates_usage_across_invalid_attempts() -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        content = "not json" if calls["count"] == 1 else VALID_METADATA
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    extractor = OpenAIMetadataExtractor(
+        "http://llm", "key", "model", client=client, max_retries=2
+    )
+    metadata, usage = asyncio.run(extractor.extract_with_usage("text"))
+
+    assert metadata.title == "Invoice"
+    assert usage == TokenUsage(input_tokens=22, output_tokens=6)
+
+
+def test_llm_extractor_returns_no_usage_when_an_earlier_attempt_has_unknown_usage() -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "not json"}}]}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": VALID_METADATA}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    extractor = OpenAIMetadataExtractor(
+        "http://llm", "key", "model", client=client, max_retries=2
+    )
+    metadata, usage = asyncio.run(extractor.extract_with_usage("text"))
+
+    assert metadata.title == "Invoice"
+    assert usage is None
+
+
+def test_llm_extractor_reports_paid_usage_when_a_retry_fails() -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "not json"}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+                },
+            )
+        return httpx.Response(503, text="down")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    extractor = OpenAIMetadataExtractor(
+        "http://llm", "key", "model", client=client, max_retries=2
+    )
+    with pytest.raises(TransientError) as err:
+        asyncio.run(extractor.extract_with_usage("text"))
+
+    assert err.value.code == "llm_unavailable"
+    assert err.value.usage == TokenUsage(input_tokens=11, output_tokens=3)
+    assert err.value.conservative_charge is False
+
+
 def test_llm_extractor_respects_an_open_circuit() -> None:
     breaker = CircuitBreaker(threshold=1, cooldown_seconds=60, clock=lambda: 0.0)
     breaker.record_failure()

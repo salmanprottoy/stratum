@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -62,6 +63,37 @@ func New(cfg Config) (Embedder, error) {
 // Embedder is the port.
 type Embedder interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
+}
+
+// PermanentError marks a provider failure that a retry cannot fix. The
+// provider may already have billed the response, so callers keep the spend
+// reservation charged.
+type PermanentError struct {
+	Err error
+}
+
+func (e *PermanentError) Error() string {
+	if e == nil || e.Err == nil {
+		return "permanent embedding error"
+	}
+	return e.Err.Error()
+}
+
+func (e *PermanentError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsPermanent reports whether err is a permanent provider failure.
+func IsPermanent(err error) bool {
+	var permanent *PermanentError
+	return errors.As(err, &permanent)
+}
+
+func permanentf(format string, args ...any) error {
+	return &PermanentError{Err: fmt.Errorf(format, args...)}
 }
 
 // Fake produces stable vectors from SHA-256 so tests and €0 local runs work.
@@ -124,21 +156,26 @@ func (o *OpenAI) EmbedWithUsage(ctx context.Context, texts []string) ([][]float3
 		return nil, 0, err
 	}
 	var lastErr error
+	var billedTokens int
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, 0, ctx.Err()
+				return nil, billedTokens, ctx.Err()
 			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
 			}
 		}
 		vectors, tokens, err := o.once(ctx, body)
+		billedTokens += tokens
 		if err == nil {
-			return vectors, tokens, nil
+			return vectors, billedTokens, nil
 		}
 		lastErr = err
+		if IsPermanent(err) {
+			break
+		}
 	}
-	return nil, 0, lastErr
+	return nil, billedTokens, lastErr
 }
 
 func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, int, error) {
@@ -160,7 +197,13 @@ func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, int, error
 		return nil, 0, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, 0, fmt.Errorf("embedding provider status %d: %s", resp.StatusCode, string(payload))
+		err := fmt.Errorf("embedding provider status %d: %s", resp.StatusCode, string(payload))
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusRequestTimeout &&
+			resp.StatusCode != http.StatusTooManyRequests {
+			return nil, 0, &PermanentError{Err: err}
+		}
+		return nil, 0, err
 	}
 	var parsed struct {
 		Data []struct {
@@ -173,21 +216,24 @@ func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, int, error
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return nil, 0, err
-	}
-	if len(parsed.Data) == 0 {
-		return nil, 0, fmt.Errorf("embedding provider returned no vectors")
-	}
-	out := make([][]float32, len(parsed.Data))
-	for _, item := range parsed.Data {
-		if len(item.Embedding) != o.Dim {
-			return nil, 0, fmt.Errorf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
-		}
-		out[item.Index] = item.Embedding
+		return nil, 0, &PermanentError{Err: err}
 	}
 	tokens := parsed.Usage.TotalTokens
 	if tokens == 0 {
 		tokens = parsed.Usage.PromptTokens
+	}
+	if len(parsed.Data) == 0 {
+		return nil, tokens, permanentf("embedding provider returned no vectors")
+	}
+	out := make([][]float32, len(parsed.Data))
+	for _, item := range parsed.Data {
+		if item.Index < 0 || item.Index >= len(out) {
+			return nil, tokens, permanentf("embedding provider returned index %d for %d vectors", item.Index, len(out))
+		}
+		if len(item.Embedding) != o.Dim {
+			return nil, tokens, permanentf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
+		}
+		out[item.Index] = item.Embedding
 	}
 	return out, tokens, nil
 }

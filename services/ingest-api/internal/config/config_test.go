@@ -121,6 +121,35 @@ func TestLoadReadsTenantLimitsAndSpendSettings(t *testing.T) {
 	}
 }
 
+func TestLoadRoundsUSDMicrosHalfUpLikeTheWorker(t *testing.T) {
+	setValid(t)
+	t.Setenv("AI_MONTHLY_BUDGET_USD", "0.0001245")
+	t.Setenv("EMBEDDING_PRICE_PER_MILLION_TOKENS", "1.2345675")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AIMonthlyBudgetMicros != 125 {
+		t.Fatalf("ai budget = %d micros, want 125", cfg.AIMonthlyBudgetMicros)
+	}
+	if cfg.EmbeddingPriceMicros != 1_234_568 {
+		t.Fatalf("embedding price = %d micros, want 1234568", cfg.EmbeddingPriceMicros)
+	}
+}
+
+func TestLoadRejectsMalformedOrOversizedUSDAmounts(t *testing.T) {
+	for _, raw := range []string{"1/2", "5000000000000"} {
+		t.Run(raw, func(t *testing.T) {
+			setValid(t)
+			t.Setenv("AI_MONTHLY_BUDGET_USD", raw)
+			if _, err := config.Load(); err == nil || !strings.Contains(err.Error(), "AI_MONTHLY_BUDGET_USD") {
+				t.Fatalf("err = %v, want error naming AI_MONTHLY_BUDGET_USD", err)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsInvalidTenantLimits(t *testing.T) {
 	cases := []struct {
 		name string

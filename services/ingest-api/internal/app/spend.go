@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"math"
+	"math/bits"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,5 +31,20 @@ func tokenCostMicros(tokens int, priceMicrosPerMillion int64) int64 {
 	if tokens <= 0 || priceMicrosPerMillion <= 0 {
 		return 0
 	}
-	return (int64(tokens)*priceMicrosPerMillion + 999_999) / 1_000_000
+	const scale = uint64(1_000_000)
+	hi, lo := bits.Mul64(uint64(tokens), uint64(priceMicrosPerMillion))
+	if hi >= scale {
+		return math.MaxInt64
+	}
+	q, r := bits.Div64(hi, lo, scale)
+	if r > 0 {
+		if q == math.MaxUint64 {
+			return math.MaxInt64
+		}
+		q++
+	}
+	if q > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(q)
 }

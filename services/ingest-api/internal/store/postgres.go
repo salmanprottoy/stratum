@@ -194,8 +194,9 @@ func (s *Store) HitRateLimit(ctx context.Context, tenantID uuid.UUID, windowStar
 		           ELSE 1
 		       END,
 		       updated_at = NOW()
-		 WHERE tenant_rate_limit_state.window_start <> EXCLUDED.window_start
-		    OR tenant_rate_limit_state.request_count < $3
+		 WHERE tenant_rate_limit_state.window_start < EXCLUDED.window_start
+		    OR (tenant_rate_limit_state.window_start = EXCLUDED.window_start
+		        AND tenant_rate_limit_state.request_count < $3)
 		RETURNING request_count`, tenantID, windowStart, limit).Scan(&count)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return limit, false, nil
@@ -215,10 +216,14 @@ func (s *Store) ReserveAISpend(ctx context.Context, tenantID uuid.UUID, periodSt
 	if amountMicros == 0 {
 		return true, nil
 	}
+	if amountMicros > capMicros {
+		return false, nil
+	}
 	var spent int64
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO tenant_ai_spend (tenant_id, period_start, spent_microdollars)
-		VALUES ($1, $2::date, $3)
+		SELECT $1::uuid, $2::date, $3::bigint
+		 WHERE $3::bigint <= $4::bigint
 		ON CONFLICT (tenant_id, period_start) DO UPDATE
 		   SET spent_microdollars = tenant_ai_spend.spent_microdollars + EXCLUDED.spent_microdollars,
 		       updated_at = NOW()

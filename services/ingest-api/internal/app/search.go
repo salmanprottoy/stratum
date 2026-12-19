@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/embed"
 )
 
 // SearchMode selects which retrieval arms run.
@@ -130,7 +131,16 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 		}
 		if embedErr != nil {
 			if reserved > 0 {
-				_ = s.Spend.SettleAISpend(context.WithoutCancel(ctx), tenantID, periodStart, reserved, 0)
+				actual := int64(0)
+				if embed.IsPermanent(embedErr) {
+					actual = reserved
+				} else if usedTokens > 0 {
+					actual = tokenCostMicros(usedTokens, price)
+					if actual > reserved {
+						actual = reserved
+					}
+				}
+				_ = s.settleSpend(ctx, tenantID, periodStart, reserved, actual)
 			}
 			return nil, fmt.Errorf("embed query: %w", embedErr)
 		}
@@ -142,7 +152,7 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 					actual = reserved
 				}
 			}
-			if settleErr := s.Spend.SettleAISpend(ctx, tenantID, periodStart, reserved, actual); settleErr != nil {
+			if settleErr := s.settleSpend(ctx, tenantID, periodStart, reserved, actual); settleErr != nil {
 				return nil, fmt.Errorf("settle ai spend: %w", settleErr)
 			}
 		}
@@ -162,6 +172,15 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 	}
 
 	return Fuse(vectorHits, textHits, req.Limit), nil
+}
+
+func (s *Search) settleSpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, reserved, actual int64) error {
+	if reserved <= 0 || actual == reserved {
+		return nil
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.Spend.SettleAISpend(settleCtx, tenantID, periodStart, reserved, actual)
 }
 
 // Fuse merges ranked lists with Reciprocal Rank Fusion: each arm contributes

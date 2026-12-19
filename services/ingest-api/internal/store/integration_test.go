@@ -518,6 +518,32 @@ func TestHitRateLimitIsAtomicPerTenantAndWindow(t *testing.T) {
 	}
 }
 
+func TestHitRateLimitDoesNotResetANewerWindow(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	newer := time.Date(2026, 12, 19, 12, 1, 0, 0, time.UTC)
+	older := newer.Add(-time.Minute)
+	for want := 1; want <= 2; want++ {
+		count, allowed, err := db.HitRateLimit(ctx, tenantID, newer, 2)
+		if err != nil || !allowed || count != want {
+			t.Fatalf("newer hit %d = %d, %v, %v", want, count, allowed, err)
+		}
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, tenantID, older, 2); err != nil || allowed {
+		t.Fatalf("older window = allowed %v, err %v, want denied", allowed, err)
+	}
+	if _, allowed, err := db.HitRateLimit(ctx, tenantID, newer, 2); err != nil || allowed {
+		t.Fatalf("newer window after stale hit = allowed %v, err %v, want still denied", allowed, err)
+	}
+	var windowStart time.Time
+	var count int
+	if err := admin.QueryRow(ctx, `SELECT window_start, request_count FROM tenant_rate_limit_state WHERE tenant_id = $1`, tenantID).Scan(&windowStart, &count); err != nil {
+		t.Fatalf("read rate state: %v", err)
+	}
+	if !windowStart.Equal(newer) || count != 2 {
+		t.Fatalf("stored state = %v/%d, want %v/2", windowStart, count, newer)
+	}
+}
+
 func TestHitRateLimitAllowsOnlyTheLimitUnderConcurrency(t *testing.T) {
 	ctx, db, tenantID, _ := setup(t)
 	window := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -628,6 +654,32 @@ func TestInsertDocumentReplaysAnExistingKeyWhenTheQuotaIsFull(t *testing.T) {
 	}
 	if documents != 1 {
 		t.Fatalf("documents = %d, want 1", documents)
+	}
+}
+
+func TestAISpendFirstReservationEnforcesTheMonthlyCap(t *testing.T) {
+	ctx, db, tenantID, admin := setup(t)
+	period := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, period, 1, 0); err != nil || allowed {
+		t.Fatalf("zero-cap first reservation = %v, %v, want false", allowed, err)
+	}
+	over := period.AddDate(0, 1, 0)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, over, 101, 100); err != nil || allowed {
+		t.Fatalf("oversized first reservation = %v, %v, want false", allowed, err)
+	}
+	var rejected int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM tenant_ai_spend WHERE tenant_id = $1 AND period_start = ANY($2::date[])`, tenantID, []string{"2027-01-01", "2027-02-01"}).Scan(&rejected); err != nil {
+		t.Fatalf("count rejected spend rows: %v", err)
+	}
+	if rejected != 0 {
+		t.Fatalf("rejected reservations inserted %d rows, want 0", rejected)
+	}
+	exact := over.AddDate(0, 1, 0)
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, exact, 100, 100); err != nil || !allowed {
+		t.Fatalf("exact-cap first reservation = %v, %v, want true", allowed, err)
+	}
+	if allowed, err := db.ReserveAISpend(ctx, tenantID, exact, 1, 100); err != nil || allowed {
+		t.Fatalf("reservation over exact cap = %v, %v, want false", allowed, err)
 	}
 }
 

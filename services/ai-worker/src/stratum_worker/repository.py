@@ -288,12 +288,15 @@ class Repository:
             raise ValueError("spend amounts must be non-negative")
         if amount_micros == 0:
             return True
+        if amount_micros > cap_micros:
+            return False
         async with self.pool.acquire() as connection:
             spent = await connection.fetchval(
                 """
                 INSERT INTO tenant_ai_spend
                     (tenant_id, period_start, spent_microdollars)
-                VALUES ($1, $2, $3)
+                SELECT $1::uuid, $2::date, $3::bigint
+                 WHERE $3::bigint <= $4::bigint
                 ON CONFLICT (tenant_id, period_start) DO UPDATE
                    SET spent_microdollars = tenant_ai_spend.spent_microdollars
                                             + EXCLUDED.spent_microdollars,

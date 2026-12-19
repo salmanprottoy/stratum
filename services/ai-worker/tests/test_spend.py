@@ -11,9 +11,13 @@ def test_usd_to_micros_parses_decimal_amounts() -> None:
     assert usd_to_micros("10") == 10_000_000
     assert usd_to_micros("0.02") == 20_000
     assert usd_to_micros("1.234567") == 1_234_567
+    assert usd_to_micros("0.0001245") == 125
+    assert usd_to_micros("0.0000005") == 1
 
 
-@pytest.mark.parametrize("raw", ["-0.01", "NaN", "Infinity", "not-a-number"])
+@pytest.mark.parametrize(
+    "raw", ["-0.01", "NaN", "Infinity", "not-a-number", "5000000000000"]
+)
 def test_usd_to_micros_rejects_invalid_amounts(raw: str) -> None:
     with pytest.raises(ValueError):
         usd_to_micros(raw)
