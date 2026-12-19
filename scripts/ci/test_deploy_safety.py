@@ -250,6 +250,27 @@ class TerraformSafetyTest(unittest.TestCase):
             [], check_deploy_safety.check_terraform_text(mutated, read(VARIABLES))
         )
 
+    def test_quoted_delimiter_heredoc_cannot_hide_removed_lifecycle(self) -> None:
+        text = remove_lifecycle(read(MAIN), "azurerm_management_lock", "resource_group")
+        old = '  notes      = "Stratum deployment guardrail (ticket 34): remove only through a reviewed teardown."'
+        new = (
+            '  notes      = <<"EOT"\n'
+            "    lifecycle {\n"
+            "      prevent_destroy = true\n"
+            "    }\n"
+            "EOT"
+        )
+        self.assertIn(old, text)
+        mutated = text.replace(old, new, 1)
+        errors = check_deploy_safety.check_terraform_text(mutated, read(VARIABLES))
+        self.assertTrue(
+            any(
+                "lock" in error.lower() and "prevent_destroy" in error
+                for error in errors
+            ),
+            errors,
+        )
+
     def test_block_comment_marker_inside_heredoc_does_not_hide_lifecycle(self) -> None:
         text = read(MAIN)
         start = text.index('resource "azurerm_management_lock" "resource_group"')
@@ -1154,8 +1175,16 @@ class WorkflowSafetyTest(unittest.TestCase):
         now = int(time.time())
         for elapsed, expected in ((0, 0), (45 * 60, 0), (45 * 60 + 1, 1)):
             with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                fake_date = bin_dir / "date"
+                fake_date.write_text("#!/bin/sh\nprintf '%s\\n' \"$FAKE_NOW\"\n")
+                fake_date.chmod(0o755)
                 env = os.environ.copy()
-                env["GITHUB_STEP_SUMMARY"] = str(Path(tmp) / "summary")
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                env["FAKE_NOW"] = str(now)
+                env["GITHUB_STEP_SUMMARY"] = str(tmp_path / "summary")
                 env["DEPLOY_JOB_STARTED_AT"] = str(now - elapsed)
                 result = subprocess.run(
                     ["bash", "-c", script],
