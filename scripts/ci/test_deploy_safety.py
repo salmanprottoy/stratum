@@ -620,6 +620,22 @@ class WorkflowSafetyTest(unittest.TestCase):
             errors,
         )
 
+    def test_workflow_preflight_rejects_external_otel_endpoint(self) -> None:
+        guard = (
+            '          if [ -n "${OTEL_ENDPOINT:-}" ] && '
+            '[ "$OTEL_ENDPOINT" != "http://otel-collector.observability.svc.cluster.local:4317" ]; then\n'
+        )
+        self.assertIn(guard, read(WORKFLOW))
+        text = read(WORKFLOW).replace(guard, "", 1)
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "OTEL_ENDPOINT" in error and "preflight" in error.lower()
+                for error in errors
+            ),
+            errors,
+        )
+
     def test_required_checks_cannot_be_disabled_by_condition(self) -> None:
         mutations = (
             (

@@ -76,6 +76,10 @@ jobs:
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
+          if [ -n "${OTEL_ENDPOINT:-}" ] && [ "$OTEL_ENDPOINT" != "http://otel-collector.observability.svc.cluster.local:4317" ]; then
+            echo "::error::OTEL_ENDPOINT must be empty or the bundled collector URL; post-deploy smoke verifies traces in the bundled Jaeger" >&2
+            exit 1
+          fi
           embedding_provider="$(printf '%s' "${EMBEDDING_PROVIDER:-fake}" | tr '[:upper:]' '[:lower:]')"
           llm_provider="$(printf '%s' "${LLM_PROVIDER:-fake}" | tr '[:upper:]' '[:lower:]')"
           if [ "$embedding_provider" = "openai" ] || [ "$llm_provider" = "openai" ]; then

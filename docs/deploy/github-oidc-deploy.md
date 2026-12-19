@@ -185,7 +185,7 @@ The workflow reads these repository variables:
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | LLM endpoint |
 | `LLM_MODEL` | `gpt-4o-mini` | LLM model |
-| `OTEL_ENDPOINT` | `values-aks.yaml` collector URL | Optional OTLP endpoint override; empty keeps `http://otel-collector.observability.svc.cluster.local:4317` |
+| `OTEL_ENDPOINT` | `values-aks.yaml` collector URL | Optional OTLP endpoint override; empty keeps `http://otel-collector.observability.svc.cluster.local:4317`. The workflow rejects other values before deploy because post-deploy smoke verifies traces in the bundled Jaeger |
 | `MONTHLY_BUDGET_AMOUNT` | `100` | Monthly subscription budget amount in the subscription billing currency |
 
 `BUDGET_ALERT_EMAIL` is required and has no default. The bootstrap sets it;
@@ -446,7 +446,7 @@ approval.
 | Helm hook fails | Read the migrate and seed Job logs; `--atomic` removes a failed first install and rolls back a failed upgrade |
 | Prometheus target is down | Check the headless `*-metrics` Service names, port 9090 and NetworkPolicy ingress from `observability`; the worker target is down while KEDA keeps it at zero |
 | Grafana login fails | Read the `grafana-admin` Secret; after changing `grafana.adminPassword`, run `kubectl -n observability rollout restart deployment/grafana` |
-| No traces in Jaeger | Check that `otel.endpoint` is not empty; the workflow keeps the `values-aks.yaml` collector URL when `OTEL_ENDPOINT` is unset |
+| No traces in Jaeger | Check that `otel.endpoint` is not empty; the workflow keeps the `values-aks.yaml` collector URL when `OTEL_ENDPOINT` is unset and rejects external overrides before deploying |
 | Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` as repository variables and run the workflow. Check `terraform output -raw budget_name` and the subscription scope; alert delivery is email only |
 | Delete is denied | The application resource group or state resource group has a `CanNotDelete` lock; use the reviewed teardown path in section 6 |
 | Rollback check fails | Read the `helm history` error. The latest revision must be `deployed`; an upgrade needs a previous `superseded` revision and a readable manifest |
