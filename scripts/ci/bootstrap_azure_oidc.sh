@@ -28,13 +28,14 @@ Optional environment:
   STATE_CONTAINER          State container (default: tfstate)
   STATE_KEY                Terraform state key (default: stratum/azure.tfstate)
   STATE_LOCK_NAME          State resource group lock name (default: stratum-state-protect)
-  MONTHLY_BUDGET_AMOUNT    Monthly Azure budget amount (default: 100)
+  MONTHLY_BUDGET_AMOUNT    Monthly Azure budget amount, at least 1 (default: 100)
   APP_NAME                 Entra app display name (default: stratum-github-deploy)
   DEPLOY_SCOPE             Role scope (default: /subscriptions/$SUBSCRIPTION_ID)
 
 The script needs an operator with Contributor and User Access Administrator
-on DEPLOY_SCOPE, and permission to create Entra app registrations. It uses the
-Azure CLI and, when available, the GitHub CLI to set repository variables.
+on DEPLOY_SCOPE, permission to create subscription budgets, and permission to
+create Entra app registrations. It uses the Azure CLI and, when available, the
+GitHub CLI to set repository variables.
 EOF
 }
 
@@ -102,8 +103,9 @@ if [[ ! "$BUDGET_ALERT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$
   echo "error: BUDGET_ALERT_EMAIL must be an email address" >&2
   exit 1
 fi
-if [[ ! "$MONTHLY_BUDGET_AMOUNT" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$MONTHLY_BUDGET_AMOUNT" =~ ^0+([.]0+)?$ ]]; then
-  echo "error: MONTHLY_BUDGET_AMOUNT must be a positive number" >&2
+BUDGET_INTEGER="${MONTHLY_BUDGET_AMOUNT%%.*}"
+if [[ ! "$MONTHLY_BUDGET_AMOUNT" =~ ^[0-9]+([.][0-9]+)?$ ]] || [ "$((10#$BUDGET_INTEGER))" -lt 1 ]; then
+  echo "error: MONTHLY_BUDGET_AMOUNT must be at least 1" >&2
   exit 1
 fi
 

@@ -52,13 +52,13 @@ variable "deploy_principal_id" {
 }
 
 variable "monthly_budget_amount" {
-  description = "Monthly Azure subscription budget amount in the subscription billing currency. The deployment creates alerts at 80% actual, 100% forecasted and 100% actual."
+  description = "Monthly Azure subscription budget amount in the subscription billing currency, at least 1. The deployment creates alerts at 80% actual, 100% forecasted and 100% actual."
   type        = number
   default     = 100
 
   validation {
-    condition     = var.monthly_budget_amount > 0
-    error_message = "monthly_budget_amount must be greater than zero."
+    condition     = var.monthly_budget_amount >= 1
+    error_message = "monthly_budget_amount must be at least 1."
   }
 }
 

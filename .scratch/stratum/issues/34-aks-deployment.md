@@ -31,23 +31,33 @@ whether the application release was live and its baseline rollback target (or
 `uninstall` for a non-live release), and verifies the target manifest. It runs
 the post-deploy smoke test immediately after the chart deploy. On smoke
 failure it verifies that the current Helm revision is still the revision it
-deployed, refuses automatic upgrade rollback when migrations were applied or
-unknown, and otherwise restores the baseline or uninstalls the first or
-non-live release. After smoke passes it checks both rollback histories and
-manifests. Poll timeouts consume a smoke attempt, and the emergency access
-revocation procedure documents the lock step needed while keeping the
-deployment running. See
+deployed, never automatically rolls back an existing release because schema
+compatibility cannot be confirmed after an earlier failed upgrade, and
+uninstalls only a first install or non-live revision-1 release. After smoke
+passes it checks both rollback histories and manifests. Poll timeouts consume
+a smoke attempt, and the emergency access revocation procedure documents the
+lock, role-assignment deletion, input update and separate lock restoration
+steps needed while keeping the deployment running. See
 [`docs/deploy/github-oidc-deploy.md`](../../../docs/deploy/github-oidc-deploy.md)
 and [`docs/deploy/aks-servicebus-runbook.md`](../../../docs/deploy/aks-servicebus-runbook.md).
 
 Review pass (2026-12-19): fixed fresh CodeRabbit findings on PR #24: recorded
-pre-deploy release state, added revision-ownership and migration-compatibility
-guards around automatic rollback, moved smoke before post-deploy verification
-so a failed rollback-evidence gate cannot leave an unverified app active,
-added job-time reservation and step limits, made safety checks parse executable
-shell and HCL heredocs, enforced exact bootstrap and curl options, parsed
-quoted workflow step keys, handled curl timeout 28 in smoke polls, loaded Helm
-history as UTF-8, and updated seed Job and emergency lock-revocation guidance.
+pre-deploy release state, added revision-ownership guards, moved smoke before
+post-deploy verification so a failed rollback-evidence gate cannot leave an
+unverified app active, added job-time reservation and step limits, made safety
+checks parse executable shell and HCL heredocs, enforced exact bootstrap and
+curl options, parsed quoted workflow step keys, handled curl timeout 28 in
+smoke polls, loaded Helm history as UTF-8, and updated seed Job emergency
+guidance. Second pass fixed fresh review findings: non-live baselines require
+deployed revision 1, the 45-minute deploy budget covers four Helm 10-minute
+phases plus migration capture, the workflow repo variable is part of
+revocation, plans use a private `mktemp -d`, budgets require at least 1, curl
+checks timeouts per transfer, live revision-1 releases refuse uninstall, the
+state release freeze is documented, automatic rollback of existing releases is
+removed because a prior failed upgrade can commit migrations, emergency lock
+restoration is separate and ordered after both deploy grants are gone, and
+docs cover replacement bootstrap identity, subscription budget authority and
+the deployment CLI fixture exception.
 
 - [ ] The release owner approves the workflow, subscription, values and cost.
 - [ ] Bootstrap remote state and the OIDC identity, create the `aks`

@@ -1012,8 +1012,8 @@ to fix an application error.
 | Trigger | Action | Data effect |
 |---|---|---|
 | Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
-| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
-| The post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, then rolls back the baseline revision or uninstalls a first install or non-live release and fails. It refuses automatic Helm rollback of an existing release if migrations changed or are unknown; check the result and use 11.1 | Smoke documents remain |
+| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Inspect committed migrations and schema compatibility before retrying | Database rows from the failed hook may remain |
+| The post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, uninstalls only a first install or non-live revision-1 release, and fails. Check schema compatibility and use 11.1 | Smoke documents remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
@@ -1025,22 +1025,22 @@ to fix an application error.
 
 Before deploying, the workflow records whether the application release was
 live and its rollback baseline, or `uninstall` when no release was live. It
-also gives the Helm release a unique deployment marker for that run. If
-post-deploy smoke fails, it verifies that the current Helm revision and
-deployment marker still belong to this run and re-checks ownership immediately
-before each Helm mutation. Helm has no compare-and-set operation, so operators
-must freeze concurrent deploys, rollbacks and uninstalls of the release during
-recovery and coordinate through the shared `deploy-aks` workflow concurrency
-group; the re-check narrows the race but cannot eliminate it. For an upgrade,
-it refuses automatic Helm rollback when the migrate hook applied migrations or
-the migration state is unknown. It otherwise runs the baseline rollback or
-uninstalls a first install or non-live release after confirming ownership, then
-fails the job. Smoke failure does not guarantee the previous release was
-restored; inspect the recovery step and history. After smoke passes, `Check rollback path`
-validates both histories with the recorded live-before state, compares the
-application target to the pre-deploy baseline, verifies the previous
-manifests, and writes the summary. For the manual path, inspect the history
-first:
+also gives the Helm release a unique deployment marker for that run. Freeze
+concurrent deploys, rollbacks, uninstalls and manual release changes from
+before baseline capture until smoke and recovery finish, and coordinate through
+the shared `deploy-aks` workflow concurrency group. If post-deploy smoke fails,
+it verifies that the current Helm revision and deployment marker still belong
+to this run and re-checks ownership immediately before uninstall. It never
+runs automatic Helm rollback of an existing release: a failed earlier Helm
+upgrade can commit migrations before atomic rollback, so a later no-op migrate
+hook does not prove the baseline schema is compatible. It uninstalls only a
+first install or non-live release that deployed revision 1 after confirming
+ownership, then fails the job. Smoke failure does not guarantee the previous
+release was restored; inspect the recovery step and history. After smoke
+passes, `Check rollback path` validates both histories with the recorded
+live-before state, compares the application target to the pre-deploy baseline,
+verifies the previous manifests, and writes the summary. For the manual path,
+inspect the history first:
 
 ```bash
 helm history stratum -n stratum
@@ -1063,10 +1063,10 @@ A Helm rollback does not run the migration job. The migration hook is
 annotated `pre-install,pre-upgrade` only. The schema stays at the newer
 version. Roll back the application only when the old code works with that
 schema. The workflow narrows the ownership race by re-checking the Helm
-revision immediately before rollback or uninstall, but Helm has no
-compare-and-set operation. Freeze concurrent deploys, rollbacks and uninstalls
-of the release during recovery, and coordinate with other operators through
-the shared `deploy-aks` workflow concurrency group. For emergency access
+revision immediately before uninstall, but Helm has no compare-and-set
+operation. Keep the release freeze from before baseline capture through
+recovery, and coordinate with other operators through the shared `deploy-aks`
+workflow concurrency group. For emergency access
 revocation while keeping the deployment, use the lock and durable Terraform
 procedure in
 [`github-oidc-deploy.md`](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).

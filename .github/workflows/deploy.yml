@@ -273,7 +273,7 @@ jobs:
         run: |
           set -euo pipefail
           job_limit=120
-          deploy_limit=35
+          deploy_limit=45
           smoke_limit=20
           rollback_limit=25
           cleanup_margin=3
@@ -288,7 +288,7 @@ jobs:
 
       - name: Deploy chart
         id: deploy_chart
-        timeout-minutes: 35
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           UPGRADE_OUTPUT="$(helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
@@ -298,11 +298,16 @@ jobs:
             -f "$RUNNER_TEMP/stratum-aks-values.json" \
             --description "$DEPLOY_RELEASE_MARKER" \
             --atomic \
-            --timeout 15m)"
+            --timeout 10m)"
           printf '%s\n' "$UPGRADE_OUTPUT"
           APP_DEPLOYED_REVISION=unknown
           if APP_DEPLOYED_REVISION="$(printf '%s\n' "$UPGRADE_OUTPUT" | python3 scripts/ci/helm_state.py upgrade-revision)" && [[ "$APP_DEPLOYED_REVISION" =~ ^[0-9]+$ ]]; then
-            if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then
+            if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then
+              EXPECTED_APP_REVISION="$((APP_ROLLBACK_REVISION + 1))"
+            else
+              EXPECTED_APP_REVISION=1
+            fi
+            if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then
               APP_DEPLOYED_REVISION=unknown
               echo "::warning::deployed Helm revision does not follow the pre-deploy baseline; automatic rollback will be skipped"
             fi
@@ -400,15 +405,8 @@ jobs:
           }
           check_owned_revision
           if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
-            if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then
-              echo "error: migrations were applied or could not be confirmed; verify schema compatibility and roll back manually" >&2
-              exit 1
-            fi
-            check_owned_revision
-            helm rollback "$RELEASE_NAME" "$APP_ROLLBACK_REVISION" -n "$NAMESPACE" --wait --timeout 10m
-            helm status "$RELEASE_NAME" -n "$NAMESPACE" >/dev/null
-            kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-api" --timeout=5m
-            kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-relay" --timeout=5m
+            echo "error: automatic rollback of an existing release is disabled because schema compatibility with baseline revision $APP_ROLLBACK_REVISION cannot be confirmed after an earlier failed upgrade; verify schema compatibility and roll back manually" >&2
+            exit 1
           elif [ "$APP_ROLLBACK_REVISION" = "uninstall" ]; then
             check_owned_revision
             helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" --wait --timeout 10m

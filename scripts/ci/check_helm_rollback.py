@@ -170,6 +170,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             app_history, args.release, "app", require_previous=app_live
         )
         errors.extend(app_history_errors)
+        if app_live and app_target is None and not app_history_errors:
+            errors.append(
+                f"app {args.release}: release was live before deploy but has only "
+                "deployed revision 1; refusing uninstall"
+            )
         if not app_live:
             app_target = None
     if obs_error is None:

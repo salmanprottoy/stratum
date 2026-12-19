@@ -329,10 +329,18 @@ def check_terraform_text(main_text: str, variables_text: str) -> List[str]:
         errors.append(
             'terraform: variable "monthly_budget_amount" is required for budget alerts'
         )
-    elif not _has_line(amount_variable, "type", r"number"):
-        errors.append(
-            'terraform: variable "monthly_budget_amount" must be a number'
-        )
+    else:
+        if not _has_line(amount_variable, "type", r"number"):
+            errors.append(
+                'terraform: variable "monthly_budget_amount" must be a number'
+            )
+        if not any(
+            _has_line(validation, "condition", r"var\.monthly_budget_amount\s*>=\s*1")
+            for validation in _child_blocks(amount_variable, "validation")
+        ):
+            errors.append(
+                'terraform: variable "monthly_budget_amount" validation must require a value of at least 1'
+            )
 
     lock = resources.get("azurerm_management_lock.resource_group")
     if lock is None:
@@ -776,6 +784,14 @@ def check_bootstrap_text(text: str) -> List[str]:
             errors.append(
                 f"bootstrap: {name} must be set with gh variable set"
             )
+    if (
+        "MONTHLY_BUDGET_AMOUNT must be at least 1" not in code
+        or 'BUDGET_INTEGER="${MONTHLY_BUDGET_AMOUNT%%.*}"' not in code
+        or '[ "$((10#$BUDGET_INTEGER))" -lt 1 ]' not in code
+    ):
+        errors.append(
+            "bootstrap: MONTHLY_BUDGET_AMOUNT must reject values below 1"
+        )
 
     blob_commands = list(_cmd_tokens(text, ("az", "storage", "account", "blob-service-properties", "update")))
     if not blob_commands:
@@ -904,44 +920,50 @@ def _curl_timeout_errors(label: str, text: str) -> List[str]:
     for tokens in _commands_in(text):
         if not tokens or tokens[0] != "curl":
             continue
-        args = tokens[1:]
-        invalid = False
-        values = 0
-        index = 0
-        while index < len(args):
-            arg = args[index]
-            raw: Optional[str] = None
-            if arg in ("--max-time", "-m"):
-                if index + 1 < len(args):
-                    raw = args[index + 1]
-                    index += 2
-                else:
-                    invalid = True
-                    index += 1
-            elif arg.startswith("--max-time="):
-                raw = arg.split("=", 1)[1]
-                index += 1
-            elif arg.startswith("-m") and not arg.startswith("--"):
-                raw = arg[2:]
-                index += 1
+        transfers: List[List[str]] = [[]]
+        for token in tokens[1:]:
+            if token in ("--next", "-:"):
+                transfers.append([])
             else:
-                index += 1
-                continue
-            if raw is None:
-                invalid = True
-                continue
-            values += 1
-            try:
-                seconds = float(raw)
-            except ValueError:
-                invalid = True
-                continue
-            if not math.isfinite(seconds) or seconds <= 0:
-                invalid = True
-        if invalid or values == 0:
-            errors.append(
-                f"{label}: curl request must set a positive --max-time/-m: {' '.join(tokens)}"
-            )
+                transfers[-1].append(token)
+        for args in transfers:
+            invalid = False
+            values = 0
+            index = 0
+            while index < len(args):
+                arg = args[index]
+                raw: Optional[str] = None
+                if arg in ("--max-time", "-m"):
+                    if index + 1 < len(args):
+                        raw = args[index + 1]
+                        index += 2
+                    else:
+                        invalid = True
+                        index += 1
+                elif arg.startswith("--max-time="):
+                    raw = arg.split("=", 1)[1]
+                    index += 1
+                elif arg.startswith("-m") and not arg.startswith("--"):
+                    raw = arg[2:]
+                    index += 1
+                else:
+                    index += 1
+                    continue
+                if raw is None:
+                    invalid = True
+                    continue
+                values += 1
+                try:
+                    seconds = float(raw)
+                except ValueError:
+                    invalid = True
+                    continue
+                if not math.isfinite(seconds) or seconds <= 0:
+                    invalid = True
+            if invalid or values == 0:
+                errors.append(
+                    f"{label}: curl request must set a positive --max-time/-m per transfer: {' '.join(tokens)}"
+                )
     return errors
 
 
@@ -1218,9 +1240,24 @@ def check_workflow_text(text: str) -> List[str]:
         errors.append(
             "workflow: Deploy chart must guard migration record parsing under strict mode"
         )
-    if 'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then' not in deploy_code:
+    for fragment in (
+        'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then',
+        'EXPECTED_APP_REVISION="$((APP_ROLLBACK_REVISION + 1))"',
+        'EXPECTED_APP_REVISION=1',
+        'if [ "$APP_DEPLOYED_REVISION" != "$EXPECTED_APP_REVISION" ]; then',
+    ):
+        if fragment not in deploy_code:
+            errors.append(
+                "workflow: Deploy chart must verify the deployed revision follows the pre-deploy baseline (revision 1 for a non-live release)"
+            )
+            break
+    helm_timeout_match = re.search(r"--timeout\s+(\d+)m\s*\)", deploy_code)
+    helm_timeout = (
+        int(helm_timeout_match.group(1)) if helm_timeout_match else None
+    )
+    if helm_timeout is None:
         errors.append(
-            "workflow: Deploy chart must verify the deployed revision follows the pre-deploy baseline"
+            "workflow: Deploy chart must set a Helm --timeout so the deploy budget covers Helm phases"
         )
     if deploy_step is not None:
         _require_commands(
@@ -1335,6 +1372,14 @@ def check_workflow_text(text: str) -> List[str]:
         if deploy_limit is not None and deploy_timeout != deploy_limit:
             errors.append(
                 "workflow: Deploy chart timeout-minutes must match deploy_limit in the job budget"
+            )
+        if (
+            deploy_limit is not None
+            and helm_timeout is not None
+            and deploy_limit < helm_timeout * 4 + 1
+        ):
+            errors.append(
+                "workflow: Deploy chart timeout-minutes must cover four Helm --timeout phases plus migration capture"
             )
         if smoke_limit is not None and smoke_timeout != smoke_limit:
             errors.append(
@@ -1620,27 +1665,38 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Roll back on smoke failure must define the Helm revision ownership check"
             )
-        for mutation, label in (
-            ('helm rollback "$RELEASE_NAME"', "rollback"),
-            ('helm uninstall "$RELEASE_NAME"', "uninstall"),
-        ):
-            mutation_index = code.find(mutation)
-            if mutation_index == -1:
-                continue
+        if 'helm rollback "$RELEASE_NAME"' in code:
+            errors.append(
+                "workflow: Roll back on smoke failure must not run automatic Helm rollback of an existing release; schema compatibility requires manual rollback"
+            )
+        mutation = 'helm uninstall "$RELEASE_NAME"'
+        mutation_index = code.find(mutation)
+        if mutation_index != -1:
             previous_lines = code[:mutation_index].rstrip().splitlines()
             if not previous_lines or previous_lines[-1].strip() != "check_owned_revision":
                 errors.append(
-                    "workflow: Roll back on smoke failure must re-check Helm revision ownership immediately before "
-                    f"helm {label}"
+                    "workflow: Roll back on smoke failure must re-check Helm revision ownership immediately before helm uninstall"
                 )
-        migration_condition = 'if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then'
-        if migration_condition not in code:
+        rollback_refusal = 'if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then'
+        if rollback_refusal not in code:
             errors.append(
-                "workflow: Roll back on smoke failure must verify migration compatibility before rollback"
+                "workflow: Roll back on smoke failure must refuse automatic rollback of an existing release"
             )
-        elif not _branch_has_exit(code, migration_condition):
+        else:
+            refusal_start = code.index(rollback_refusal)
+            refusal_end = code.find("elif", refusal_start)
+            if refusal_end == -1 or not _has_valid_nonzero_exit(
+                code[refusal_start:refusal_end]
+            ):
+                errors.append(
+                    "workflow: Roll back on smoke failure automatic rollback refusal branch must exit nonzero before Helm mutation"
+                )
+        if (
+            "automatic rollback of an existing release is disabled" not in code
+            or "schema compatibility" not in code
+        ):
             errors.append(
-                "workflow: Roll back on smoke failure migration refusal branch must exit nonzero before rollback"
+                "workflow: Roll back on smoke failure must explain that schema compatibility requires manual rollback"
             )
         for fragment in (
             'if [ -z "${APP_ROLLBACK_REVISION:-}" ]',
@@ -1657,18 +1713,6 @@ def check_workflow_text(text: str) -> List[str]:
             (
                 (
                     "helm",
-                    "rollback",
-                    "$RELEASE_NAME",
-                    "$APP_ROLLBACK_REVISION",
-                    "-n",
-                    "$NAMESPACE",
-                    "--wait",
-                    "--timeout",
-                    "10m",
-                ),
-                ("helm", "status", "$RELEASE_NAME", "-n", "$NAMESPACE"),
-                (
-                    "helm",
                     "uninstall",
                     "$RELEASE_NAME",
                     "-n",
@@ -1676,24 +1720,6 @@ def check_workflow_text(text: str) -> List[str]:
                     "--wait",
                     "--timeout",
                     "10m",
-                ),
-                (
-                    "kubectl",
-                    "-n",
-                    "$NAMESPACE",
-                    "rollout",
-                    "status",
-                    "deployment/${RELEASE_NAME}-stratum-api",
-                    "--timeout=5m",
-                ),
-                (
-                    "kubectl",
-                    "-n",
-                    "$NAMESPACE",
-                    "rollout",
-                    "status",
-                    "deployment/${RELEASE_NAME}-stratum-relay",
-                    "--timeout=5m",
                 ),
                 ("exit", "1"),
                 (

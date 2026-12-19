@@ -149,6 +149,7 @@ class CliTest(unittest.TestCase):
         code, stdout, stderr = self.run_main(
             [entry(1, "deployed")],
             [entry(1, "deployed")],
+            app_was_live="false",
         )
         self.assertEqual(0, code, stderr)
         self.assertIn("app_rollback_revision=uninstall", stdout)
@@ -157,6 +158,16 @@ class CliTest(unittest.TestCase):
         self.assertIn(
             "helm uninstall stratum-observability -n observability", stdout
         )
+
+    def test_live_release_with_only_revision_one_refuses_uninstall(self) -> None:
+        code, stdout, stderr = self.run_main(
+            [entry(1, "deployed")],
+            [entry(1, "deployed")],
+            app_was_live="true",
+        )
+        self.assertEqual(1, code)
+        self.assertIn("refusing uninstall", stderr)
+        self.assertNotIn("app_rollback_revision=uninstall", stdout)
 
     def test_upgrade_after_uninstalled_release_still_uninstalls(self) -> None:
         code, stdout, stderr = self.run_main(

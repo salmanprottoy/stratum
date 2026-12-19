@@ -90,11 +90,11 @@ subscription budget alert, a `CanNotDelete` lock on the application resource
 group, and `prevent_destroy` lifecycles for data services; the bootstrap locks
 the state resource group and enables state blob versioning and soft delete.
 After deploy, the workflow runs a bounded post-deploy smoke test through
-port-forwards, then checks the Helm rollback path. If smoke fails, it attempts
-a guarded recovery: it verifies the release marker and revision, refuses
-automatic Helm rollback when migrations were applied or are unknown, and
-otherwise rolls back to the baseline or uninstalls a first install or
-non-live release after re-checking ownership. The workflow has not run against Azure yet. The manual break-glass path is
+port-forwards, then checks the Helm rollback path. If smoke fails, it verifies
+the release marker and revision, never automatically rolls back an existing
+release because schema compatibility with the baseline cannot be confirmed
+after an earlier failed upgrade, and uninstalls only a first install or
+non-live revision-1 release after re-checking ownership. The workflow has not run against Azure yet. The manual break-glass path is
 [`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
 
 The observability chart in `infra/observability` deploys the OpenTelemetry

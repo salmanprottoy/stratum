@@ -39,19 +39,29 @@ The job:
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 8. Renders a private values overlay from the Terraform outputs and environment
    secrets. A first step records the job start epoch for the time budget and a
-   unique deployment marker for this run. After recording whether the
-   application release was live and deployed before this deploy and verifying
-   the baseline rollback target manifest (the current deployed revision, or
-   `uninstall` when no release was live), it reserves the computed time for the
-   chart upgrade, smoke and recovery from the same stage limits as the step
-   timeouts (currently 83 of 120 minutes) immediately before the deploy.
-9. Runs `helm upgrade --install` with `--atomic` and the unique deployment
-   marker as the release description while capturing its output. It parses the
-   deployed Helm revision from that output with the tested helper and checks it
-   follows the pre-deploy baseline when the release was live. It reads the logs
-   of every migrate Job pod with `--request-timeout=10s`, rejects a missing,
-   unreadable, ambiguous or disagreeing pod result, and records whether the
-   migrate hook applied migrations (or `unknown`).
+   unique deployment marker for this run. From before recording whether the
+   application release was live and deployed until smoke and recovery finish,
+   freeze concurrent deploys, rollbacks, uninstalls and manual release changes,
+   and share the `deploy-aks` concurrency group coordination with all operators.
+   After verifying the baseline rollback target manifest (the current deployed
+   revision, or `uninstall` when no release was live), it reserves the computed
+   time for the chart deploy, smoke and recovery from the same stage limits as
+   the step timeouts (currently 93 of 120 minutes) immediately before the
+   deploy.
+9. Runs `helm upgrade --install` with `--atomic`, `--timeout 10m` and the unique
+   deployment marker as the release description while capturing its output.
+   The 45-minute deploy step covers four Helm `--timeout` phases (pre-upgrade
+   migrate hook, resource readiness, post-upgrade seed hook and atomic
+   recovery) plus one minute for migration capture. It parses the deployed Helm
+   revision from that output with the tested helper and checks it equals the
+   live baseline plus one, or revision 1 for a non-live release; a mismatch is
+   recorded as `unknown` so recovery does not mutate the release. It reads the
+   logs of every migrate Job pod with `--request-timeout=10s`, rejects a
+   missing, unreadable, ambiguous or disagreeing pod result, and records
+   whether the migrate hook applied migrations (or `unknown`) as operator
+   evidence. A no-op migrate hook does not prove schema compatibility with the
+   rollback target, because an earlier failed upgrade can leave committed
+   migrations.
 10. Runs the post-deploy smoke test immediately through port-forwards to the
     API and Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one
     trace. It uses `SEED_API_KEY`, removes the port-forwards when the step
@@ -61,16 +71,15 @@ The job:
     covers the retry windows and bounded requests.
 11. If the smoke test fails, verifies that the current Helm revision and
     deployment marker still belong to this run, and re-checks ownership
-    immediately before each Helm mutation. For an upgrade, it also refuses
-    automatic Helm rollback when the deploy applied migrations or could not
-    confirm migration state; the operator must check schema compatibility and
-    roll back manually. Otherwise it rolls the application back to the baseline
-    revision and checks the API and relay rollouts, or uninstalls a first
-    install or a release that was not live before the deploy after confirming
-    ownership. The job still fails so an operator reviews the result. Helm has
-    no compare-and-set operation, so the re-check narrows but cannot eliminate
-    the race with another operator. Freeze concurrent deploys, rollbacks and
-    uninstalls of the release during recovery and share the `deploy-aks`
+    immediately before uninstall. It never runs automatic Helm rollback of an
+    existing release: a failed earlier Helm upgrade can have committed
+    migrations, so a later no-op migrate hook does not prove the baseline schema
+    is compatible. It uninstalls only a first install or non-live release after
+    confirming ownership and the deployed revision is 1, then fails the job so
+    an operator reviews the result and chooses a manual schema-checked rollback.
+    Helm has no compare-and-set operation, so the re-check narrows but cannot
+    eliminate the race with another operator. Keep the release freeze from
+    before baseline capture through recovery and share the `deploy-aks`
     concurrency group coordination with all operators.
 12. After smoke passes, verifies observability and deployment, checks the
     rollback path for both releases with the recorded live-before state,
@@ -92,6 +101,10 @@ or a Service Bus connection string.
 - Permission to create an Entra app registration and service principal.
 - `Contributor` and `User Access Administrator` on the target scope, or
   `Owner`.
+- Permission to create subscription budgets (`Microsoft.Consumption/budgets/write`,
+  for example `Cost Management Contributor`, or `Contributor`/`Owner` on the
+  subscription). The budget resource is subscription-scoped, so a narrower
+  `DEPLOY_SCOPE` does not reduce this requirement.
 - GitHub CLI (`gh`) authenticated to the repository, for the repository
   variables.
 - Terraform 1.15.8 for local checks. The workflow installs the same version
@@ -131,7 +144,7 @@ globally unique. The script also accepts:
 | `STATE_KEY` | `stratum/azure.tfstate` | Terraform state key |
 | `STATE_LOCK_NAME` | `stratum-state-protect` | State resource group lock name |
 | `BUDGET_ALERT_EMAIL` | required | Email recipient for Azure budget alerts |
-| `MONTHLY_BUDGET_AMOUNT` | `100` | Monthly subscription budget amount |
+| `MONTHLY_BUDGET_AMOUNT` | `100` | Monthly subscription budget amount, at least 1 |
 | `APP_NAME` | `stratum-github-deploy` | Entra app display name |
 | `DEPLOY_SCOPE` | subscription | Role scope for the deploy principal |
 
@@ -151,7 +164,11 @@ The script:
   state.
 - Reuses `AZURE_CLIENT_ID` from the environment or the repository variable when
   present. If neither is set, it creates a new Entra app and service principal
-  and prints the client ID. It never selects an app by display name.
+  and prints the client ID. It never selects an app by display name. After an
+  identity revocation, update both the environment and repository
+  `AZURE_CLIENT_ID` to the replacement app ID (or unset both) and verify it
+  before rerunning bootstrap; a rerun with the revoked app ID recreates its
+  federated credential and state `Storage Blob Data Contributor` grant.
 - Creates a federated credential with subject
   `repo:<owner>/<repo>:environment:aks`.
 - Grants the deploy principal `Contributor` and
@@ -214,7 +231,7 @@ The workflow reads these repository variables:
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | LLM endpoint |
 | `LLM_MODEL` | `gpt-4o-mini` | LLM model |
 | `OTEL_ENDPOINT` | `values-aks.yaml` collector URL | Optional OTLP endpoint override; empty keeps `http://otel-collector.observability.svc.cluster.local:4317`. The workflow rejects other values before deploy because post-deploy smoke verifies traces in the bundled Jaeger |
-| `MONTHLY_BUDGET_AMOUNT` | `100` | Monthly subscription budget amount in the subscription billing currency |
+| `MONTHLY_BUDGET_AMOUNT` | `100` | Monthly subscription budget amount in the subscription billing currency; values below 1 are rejected |
 
 `BUDGET_ALERT_EMAIL` is required and has no default. The bootstrap sets it;
 otherwise set it with `gh variable set BUDGET_ALERT_EMAIL`. The workflow
@@ -371,8 +388,11 @@ kubectl -n "$NAMESPACE" port-forward \
   account. The state contains the PostgreSQL admin password, so access is
   limited to the deploy principal and operators.
 - **Cost and destroy guardrails.** Terraform creates a monthly subscription
-  budget with alerts at 80% actual, 100% forecasted and 100% actual spend to
-  the required `BUDGET_ALERT_EMAIL`. A `CanNotDelete` Azure lock protects the
+  budget with an amount of at least 1 and alerts at 80% actual, 100%
+  forecasted and 100% actual spend to the required `BUDGET_ALERT_EMAIL`. The
+  deploy principal needs subscription budget permission even when
+  `DEPLOY_SCOPE` is narrower; grant it separately or keep budget ownership with
+  an operator. A `CanNotDelete` Azure lock protects the
   application resource group, and the bootstrap adds a separate
   `CanNotDelete` lock to the state resource group. Lifecycle
   `prevent_destroy = true` protects the PostgreSQL server and database, the
@@ -389,11 +409,12 @@ kubectl -n "$NAMESPACE" port-forward \
   release Secret access and delete the seed Job after every deployment,
   including upgrades. The rollback path check validates Helm history and
   previous revision manifests. If smoke fails, the workflow verifies that the
-  current release deployment marker and revision belong to this run. It
-  refuses automatic Helm rollback of an existing release when migrations
-  changed or are unknown, and otherwise runs the baseline rollback target or
-  uninstalls a first install or non-live release after confirming ownership,
-  checks the application rollouts, and fails the job. Migration logs come from
+  current release deployment marker and revision belong to this run. It never
+  runs automatic Helm rollback of an existing release because schema
+  compatibility with the baseline cannot be confirmed after an earlier failed
+  upgrade; the operator checks schema compatibility and rolls back manually.
+  It uninstalls only a first install or non-live release that deployed revision
+  1 after confirming ownership, and fails the job. Migration logs come from
   every Job pod with bounded requests and any missing, ambiguous or disagreeing
   attempt yields `unknown`. An operator removes the guardrails only in a
   reviewed teardown.
@@ -424,9 +445,12 @@ kubectl -n "$NAMESPACE" port-forward \
   not put a password hash in Pod annotations.
 
 The bootstrap roles are broad because Terraform creates the resource group and
-role assignments. For production, split plan and apply identities and review
-the role scope. The current module creates the resource group, so a narrower
-scope needs an import or a module change. That is future work.
+role assignments. The deploy principal must also have subscription budget
+permission (`Microsoft.Consumption/budgets/write`) because the budget is
+subscription-scoped; `DEPLOY_SCOPE` does not narrow that resource. For
+production, split plan and apply identities and review the role scope. The
+current module creates the resource group, so a narrower scope needs an import
+or a module change. That is future work.
 
 ## 6. Rollback
 
@@ -434,7 +458,7 @@ The workflow does not destroy resources. Choose the smallest rollback:
 
 | Trigger | Action |
 |---|---|
-| Post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, refuses automatic Helm rollback of an existing release when migrations changed or are unknown, then rolls back to the pre-deploy baseline (or uninstalls a first install or non-live release after confirming ownership) and fails. Inspect the failed run, check the release and use the manual command if the automatic recovery failed |
+| Post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, and uninstalls only a first install or non-live revision-1 release after confirming ownership; it fails the job. Inspect schema compatibility and the release, then use the manual command |
 | Bad application revision | `helm rollback <release> <revision> -n <namespace>` |
 | Bad observability revision | `helm rollback stratum-observability <revision> -n observability` |
 | Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
@@ -446,11 +470,12 @@ The workflow does not destroy resources. Choose the smallest rollback:
 A Helm rollback does not run the migration hook. Roll back the application only
 when the old code works with the current schema. The migration hook is
 `pre-install,pre-upgrade` only. The workflow records whether the migrate hook
-applied versions during the deploy; if it did, or any pod log is missing,
-ambiguous or cannot be read, the workflow does not roll an existing release
-back automatically. Check schema compatibility and use the manual command. An
-uninstall of a first install or non-live release still requires the deployment
-marker and revision ownership check.
+applied versions as evidence, but never automatically rolls back an existing
+release: a failed earlier Helm upgrade can commit migrations before atomic
+rollback, and the next run's no-op migrate hook reports no versions without
+proving the baseline schema is compatible. Check schema compatibility and use
+the manual command. An uninstall of a first install or non-live release
+requires the deployment marker, revision ownership and deployed revision 1.
 
 ### Emergency access revocation while keeping the deployment
 
@@ -481,21 +506,75 @@ For an emergency revocation while the deployment stays running:
 3. Disable the compromised GitHub OIDC credential immediately in Entra, for
    example delete its federated credential or disable the app registration, so
    no new workflow token can use the old identity.
-4. Remove the live role assignment with `az role assignment delete`. Do not run
-   an ordinary `terraform apply` yet: it would recreate any deploy grant still
-   named by the compromised `deploy_principal_id` while the lock is absent.
-5. Make the durable Terraform configuration or input change **before restoring
-   the lock**. If `deploy_principal_id` still names the revoked principal,
-   the next ordinary Terraform apply recreates
+4. Remove the live role assignments with `az role assignment delete` while the
+   lock is absent. Delete **both** Terraform deploy grants (`AcrPush` on ACR and
+   `Azure Kubernetes Service RBAC Cluster Admin` on AKS) and any bootstrap
+   grants for the compromised principal (`Contributor` and
+   `User Access Administrator` on `DEPLOY_SCOPE`, `Storage Blob Data
+   Contributor` on the state container). Do not run an ordinary `terraform
+   apply` yet: it would recreate any deploy grant still named by the
+   compromised `deploy_principal_id` while the lock is absent.
+   ```bash
+   export REVOKED_PRINCIPAL_ID="<revoked-principal-object-id>"
+   export RESOURCE_GROUP="$(terraform output -raw resource_group)"
+   ACR_ID="$(az acr show --name "$(terraform output -raw acr_name)" \
+     --resource-group "$RESOURCE_GROUP" --query id -o tsv)"
+   AKS_ID="$(az aks show --name "$(terraform output -raw cluster_name)" \
+     --resource-group "$RESOURCE_GROUP" --query id -o tsv)"
+   az role assignment delete --assignee "$REVOKED_PRINCIPAL_ID" \
+     --role "AcrPush" --scope "$ACR_ID"
+   az role assignment delete --assignee "$REVOKED_PRINCIPAL_ID" \
+     --role "Azure Kubernetes Service RBAC Cluster Admin" --scope "$AKS_ID"
+   az role assignment list --assignee "$REVOKED_PRINCIPAL_ID" --all \
+     --query '[].{role:roleDefinitionName,scope:scope}' -o table
+   ```
+   Delete any bootstrap role grants shown on `DEPLOY_SCOPE` and the state
+   container as well.
+5. Make the durable Terraform and workflow input changes **before restoring the
+   lock**. If `deploy_principal_id` still names the revoked principal, the next
+   ordinary Terraform apply recreates
    `azurerm_role_assignment.deploy_acr_push` and
    `azurerm_role_assignment.deploy_aks_cluster_admin` in
    `infra/terraform/azure/main.tf`. Set `deploy_principal_id = ""` or update it
-   to the replacement principal in a reviewed change. Set the revoked principal
-   ID, save a plan, `terraform plan -out="$RUNNER_TEMP/revocation.tfplan"`,
-   and inspect it before any apply:
+   to the replacement principal in a reviewed change. Also update the repository
+   variable `AZURE_DEPLOY_PRINCIPAL_OBJECT_ID`: the workflow maps it to
+   `TF_VAR_deploy_principal_id`, so a local input change alone does not change
+   the next workflow run. Set it to empty (workflow preflight then fails until a
+   replacement is ready) or to the replacement principal ID:
+   ```bash
+   gh variable set AZURE_DEPLOY_PRINCIPAL_OBJECT_ID \
+     --repo "$GITHUB_REPOSITORY" --body ""
+   # Or, when the replacement principal is ready:
+   # gh variable set AZURE_DEPLOY_PRINCIPAL_OBJECT_ID \
+   #   --repo "$GITHUB_REPOSITORY" --body "<replacement-principal-object-id>"
+   ```
+   If the compromised identity is the Entra app that bootstrap selects, update
+   `AZURE_CLIENT_ID` in both the environment and the repository variable to the
+   replacement app ID (or unset both) before any bootstrap rerun. Bootstrap
+   selects an existing app from `AZURE_CLIENT_ID`; a rerun that still sees the
+   revoked app ID recreates its federated credential and state `Storage Blob
+   Data Contributor` grant. Verify the replacement identity before rerunning
+   bootstrap:
+   ```bash
+   unset AZURE_CLIENT_ID
+   gh variable set AZURE_CLIENT_ID --repo "$GITHUB_REPOSITORY" \
+     --body "<replacement-app-client-id>"
+   # To create a new app instead: gh variable delete AZURE_CLIENT_ID --repo "$GITHUB_REPOSITORY"
+   ```
+
+   Set the revoked principal ID, create a private plan directory and a saved
+   plan limited to the two deploy role assignments so it cannot recreate the
+   lock, and inspect it before any apply:
    ```bash
    export REVOKED_PRINCIPAL_ID="<revoked-principal-object-id>"
-   terraform show -json "$RUNNER_TEMP/revocation.tfplan" | python3 -c '
+   PLAN_DIR="$(mktemp -d)"
+   chmod 700 "$PLAN_DIR"
+   PLAN_FILE="$PLAN_DIR/revocation.tfplan"
+   terraform plan \
+     -target=azurerm_role_assignment.deploy_acr_push \
+     -target=azurerm_role_assignment.deploy_aks_cluster_admin \
+     -out="$PLAN_FILE"
+   terraform show -json "$PLAN_FILE" | python3 -c '
    import json, os, sys
    plan = json.load(sys.stdin)
    revoked = (
@@ -518,17 +597,39 @@ For an emergency revocation while the deployment stays running:
    '
    ```
    Confirm the plan has no create or replace action that grants either deploy
-   role to the revoked principal before you apply it. Apply only that reviewed saved plan
-   while the lock remains removed; the same reviewed plan may recreate the
-   `CanNotDelete` lock, which is safe only because the plan already removes the
-   revoked grants. If the selected lock is not managed by that Terraform plan,
-   recreate it with `az lock create` using the saved name, level
-   `CanNotDelete` and notes only after the durable change is applied.
-6. Verify `az lock list` shows `CanNotDelete`, `terraform plan` shows no drift,
-   and the revoked principal no longer has the deploy role assignments. Do not
-   restore the lock earlier: doing so lets a later ordinary apply recreate the
-   revoked grants before the durable change exists.
-7. Record the revocation and lock timeline in the incident log. Rotate any
+   role to the revoked principal, then apply only that reviewed saved plan
+   while the lock remains removed:
+   ```bash
+   terraform apply "$PLAN_FILE"
+   ```
+   Use the same `$PLAN_FILE` path for plan, show and apply.
+6. Confirm **both** deploy role assignments and every bootstrap grant for the
+   revoked principal are gone before restoring the lock:
+   ```bash
+   if [ -n "$(az role assignment list --assignee "$REVOKED_PRINCIPAL_ID" --all \
+     --query '[].id' -o tsv)" ]; then
+     echo "error: revoked principal still has role assignments; not restoring lock" >&2
+     exit 1
+   fi
+   ```
+   Do not restore the lock earlier: doing so lets a later ordinary apply
+   recreate the revoked grants before the durable change exists.
+7. Restore the selected lock only after that verification, with a **separate**
+   plan and apply so Terraform's unordered graph cannot recreate it before
+   grant deletion is verified.
+   For the application lock managed by Terraform:
+   ```bash
+   LOCK_PLAN="$PLAN_DIR/restore-lock.tfplan"
+   terraform plan -target=azurerm_management_lock.resource_group \
+     -out="$LOCK_PLAN"
+   terraform apply "$LOCK_PLAN"
+   ```
+   For the state lock managed by bootstrap, recreate it with `az lock create`
+   using the saved name, level `CanNotDelete` and notes only after the same
+   verification. Then verify `az lock list` shows `CanNotDelete`, `terraform
+   plan` shows no drift, and the revoked principal no longer has any role
+   assignment. Remove the private plan directory with `rm -rf "$PLAN_DIR"`.
+8. Record the revocation and lock timeline in the incident log. Rotate any
    affected credentials, and keep the teardown procedure below separate from
    this emergency path.
 
@@ -573,10 +674,10 @@ approval.
 | Prometheus target is down | Check the headless `*-metrics` Service names, port 9090 and NetworkPolicy ingress from `observability`; the worker target is down while KEDA keeps it at zero |
 | Grafana login fails | Read the `grafana-admin` Secret; after changing `grafana.adminPassword`, run `kubectl -n observability rollout restart deployment/grafana` |
 | No traces in Jaeger | Check that `otel.endpoint` is not empty; the workflow keeps the `values-aks.yaml` collector URL when `OTEL_ENDPOINT` is unset and rejects external overrides before deploying |
-| Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` as repository variables and run the workflow. Check `terraform output -raw budget_name` and the subscription scope; alert delivery is email only |
+| Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` (at least 1) as repository variables and run the workflow. Check `terraform output -raw budget_name`, the subscription scope and that the deploy identity has subscription budget permission; alert delivery is email only |
 | Delete is denied | The application resource group or state resource group has a `CanNotDelete` lock; use the reviewed teardown path in section 6 |
 | Rollback check fails | Read the `helm history` error. The latest revision must be `deployed`; an upgrade needs a previous `superseded` revision and a readable manifest |
-| Post-deploy smoke fails | The workflow attempted the verified application rollback and failed the job. Read the rollback step and port-forward logs; use the manual command if rollback failed. Check the seed key and the providers; do not rerun blindly |
+| Post-deploy smoke fails | The workflow verifies ownership, never auto-rolls back an existing release, and uninstalls only a first install or non-live revision-1 release. Read the rollback step and port-forward logs, check schema compatibility and use the manual rollback command. Check the seed key and the providers; do not rerun blindly |
 | Preflight fails | A repository variable or environment secret is missing; the error names it without printing the value |
 
 ## 8. Known limits
@@ -605,11 +706,13 @@ approval.
   uses the subscription billing currency.
 - The post-deploy smoke creates one document and covers the success path, not
   the malformed-PDF dead-letter path. The rollback path check validates Helm
-  history and the previous manifest and runs only after smoke passes; automatic
-  recovery runs only when smoke fails. It refuses to overwrite a release
-  revision or deployment marker changed by another operator and refuses
-  automatic rollback of an existing release when migrations were applied or
-  are unknown. A Helm rollback does not revert the database schema.
+     history and the previous manifest and runs only after smoke passes; recovery
+  runs only when smoke fails. It refuses to overwrite a release revision or
+  deployment marker changed by another operator and never automatically rolls
+  back an existing release; it uninstalls only a first install or non-live
+  release deployed at revision 1. A Helm rollback does not revert the database
+  schema.
+
 - The deploy principal has broad subscription roles. Split plan/apply
   identities and narrow the scope for production.
 - The seed key is stored in the Helm release Secret and the seed Job. Delete

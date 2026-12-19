@@ -44,14 +44,18 @@ endpoint, a reproduction, and the impact.
   versioning and 30-day blob delete retention on the state account, and
   Terraform puts a `CanNotDelete` lock on the application resource group and
   `prevent_destroy` lifecycles on the data services and lock.
-- Terraform requires a `budget_alert_email` and creates a monthly subscription
-  budget alert at 80% actual, 100% forecasted and 100% actual spend. The budget
-  sends email only and does not stop spending. The deploy workflow checks the
-  Helm rollback path, runs a post-deploy smoke test through port-forwards with
-  bounded `curl` requests, and attempts a guarded recovery when smoke fails.
-  It verifies the release deployment marker and revision before each Helm
-  mutation. Automatic Helm rollback of an existing release is refused when
-  migrations were applied or unknown; a first install or non-live release is
+- Terraform requires a `budget_alert_email` and a `monthly_budget_amount` of at
+  least 1, and creates a monthly subscription budget alert at 80% actual, 100%
+  forecasted and 100% actual spend. The budget sends email only and does not
+  stop spending. The deploy principal needs subscription budget permission
+  (`Microsoft.Consumption/budgets/write`) even when `DEPLOY_SCOPE` is narrower.
+  The deploy workflow checks the Helm rollback path, runs a post-deploy smoke
+  test through port-forwards with bounded `curl` requests, and attempts a
+  guarded recovery when smoke fails. It verifies the release deployment marker
+  and revision before each Helm mutation and freezes release changes from
+  baseline capture through recovery. It never automatically rolls back an
+  existing release because schema compatibility cannot be confirmed after an
+  earlier failed upgrade; a first install or non-live revision-1 release is
   uninstalled only after ownership is confirmed. A smoke failure does not
   guarantee the previous release was restored. The seed key is passed through
   the smoke step environment and is not echoed, but `scripts/smoke.sh` puts it
@@ -69,7 +73,10 @@ endpoint, a reproduction, and the impact.
   and `Storage Blob Data Contributor` on the state container.
 - The bootstrap reuses an explicit `AZURE_CLIENT_ID` from the environment or
   repository variable, or creates a new Entra app. It does not select an app by
-  display name.
+  display name. After an identity revocation, update both `AZURE_CLIENT_ID`
+  inputs to the replacement app ID (or unset both) and verify before rerunning
+  bootstrap; a rerun with the revoked app recreates its federated credential
+  and state `Storage Blob Data Contributor` grant.
 - `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY` and `OPENAI_API_KEY` are GitHub
   environment secrets, not repository secrets. The workflow does not echo
   them.
@@ -105,6 +112,6 @@ endpoint, a reproduction, and the impact.
   roles; split plan and apply identities and review the role scope for
   production. Resource locks and `prevent_destroy` block accidental deletion,
   but an operator with the right roles can remove them through a reviewed
-  change. State blob versioning/soft delete and the automatic smoke-failure
-  rollback are also unverified against Azure.
+  change. State blob versioning/soft delete and the guarded smoke-failure
+  recovery are also unverified against Azure.
 - There is no image scan before the ACR push.
