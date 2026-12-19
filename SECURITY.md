@@ -39,14 +39,49 @@ endpoint, a reproduction, and the impact.
   (`use_azuread_auth = true`). The bootstrap disables shared-key access and
   blob public access on the state account, and sets any existing state
   container to private. The state contains the PostgreSQL admin password, so
-  access is limited to the deploy principal and operators.
+  access is limited to the deploy principal and operators. The bootstrap also
+  puts a `CanNotDelete` Azure lock on the state resource group, enables blob
+  versioning and 30-day blob delete retention on the state account, and
+  Terraform puts a `CanNotDelete` lock on the application resource group and
+  `prevent_destroy` lifecycles on the data services and lock.
+- Terraform requires a `budget_alert_email` and a `monthly_budget_amount` of at
+  least 1, and creates a monthly subscription budget alert at 80% actual, 100%
+  forecasted and 100% actual spend. The budget sends email only and does not
+  stop spending. The deploy principal needs subscription budget permission
+  (`Microsoft.Consumption/budgets/write`) even when `DEPLOY_SCOPE` is narrower.
+  The deploy workflow checks the Helm rollback path, runs a post-deploy smoke
+  test through port-forwards with bounded `curl` requests, and attempts a
+  guarded recovery when smoke fails. During smoke-failure recovery it verifies
+  the release deployment marker and revision before uninstall; the check is
+  not atomic with uninstall. It never automatically rolls back an existing
+  release because schema compatibility cannot be confirmed after an earlier
+  failed upgrade; a first install or non-live release that deployed the
+  expected baseline revision is uninstalled only after ownership is confirmed.
+  The deploy command's `--atomic` flag can still roll back a failed upgrade
+  before smoke runs, and that atomic rollback does not revert migrations. The
+  workflow concurrency group serializes workflow runs only, not manual Helm
+  commands; operators must freeze deploys, rollbacks, uninstalls and manual
+  release changes from before baseline capture until smoke and recovery finish.
+  A smoke failure does not guarantee the previous release was restored. The seed key is passed through
+  the smoke step environment and is not echoed, but `scripts/smoke.sh` puts it
+  in `curl -H` arguments, so it is visible in the runner process list during
+  that step. The workflow also writes it to the mode-0600 values overlay at
+  `$RUNNER_TEMP/stratum-aks-values.json` (removed by the final `Clean up runner
+  secret files` step), passes the overlay to Helm with `-f`, which stores the
+  values in the Helm release Secret, and puts the key in the seed Job command.
+  Restrict access to the namespace and Helm release Secret, and delete the seed
+  Job after every deployment, including upgrades; Helm deletes it only before
+  the next hook run.
 - The deploy principal gets `AcrPush` on the registry and
   `Azure Kubernetes Service RBAC Cluster Admin` on the cluster. The bootstrap
   gives it `Contributor` and `User Access Administrator` on the deploy scope
   and `Storage Blob Data Contributor` on the state container.
 - The bootstrap reuses an explicit `AZURE_CLIENT_ID` from the environment or
   repository variable, or creates a new Entra app. It does not select an app by
-  display name.
+  display name. After an identity revocation, update both `AZURE_CLIENT_ID`
+  inputs to the replacement app ID (or unset both) and verify before rerunning
+  bootstrap; a rerun with the revoked app recreates its federated credential
+  and state `Storage Blob Data Contributor` grant.
 - `POSTGRES_ADMIN_PASSWORD`, `SEED_API_KEY` and `OPENAI_API_KEY` are GitHub
   environment secrets, not repository secrets. The workflow does not echo
   them.
@@ -76,8 +111,12 @@ endpoint, a reproduction, and the impact.
 - The local Grafana is anonymous with the default password. The AKS Grafana
   disables anonymous access.
 - The v0.1.0 threat model does not include a malicious broker.
-- The GitHub OIDC deploy workflow, bootstrap and AKS observability stack have
-  not run against Azure. Alertmanager has no external notification receiver.
-  The deploy principal has broad subscription roles; split plan and apply
-  identities and review the role scope for production.
+- The GitHub OIDC deploy workflow, bootstrap, deployment safety guardrails
+  and AKS observability stack have not run against Azure. Alertmanager has no
+  external notification receiver. The deploy principal has broad subscription
+  roles; split plan and apply identities and review the role scope for
+  production. Resource locks and `prevent_destroy` block accidental deletion,
+  but an operator with the right roles can remove them through a reviewed
+  change. State blob versioning/soft delete and the guarded smoke-failure
+  recovery are also unverified against Azure.
 - There is no image scan before the ACR push.

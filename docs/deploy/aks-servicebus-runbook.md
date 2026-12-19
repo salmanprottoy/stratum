@@ -29,13 +29,29 @@ The repository has these assets:
   `terraform validate`, the Terraform secret policy check, `helm lint`, an
   AKS values render and the AKS render checks. `.terraform-version` pins
   Terraform 1.15.8 for CI and version managers that read it.
+- Terraform also creates a monthly Azure subscription budget alert, a
+  `CanNotDelete` lock on the application resource group, and
+  `prevent_destroy` lifecycles for the data services and the lock. The
+  bootstrap adds a `CanNotDelete` lock to the state resource group and
+  enables blob versioning and 30-day blob delete retention on the state
+  account.
 - The observability chart in `infra/observability` deploys the OpenTelemetry
   collector, Jaeger, Prometheus with the SLO alert rules, Alertmanager and
   Grafana with the Stratum pipeline dashboard.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
   pushes both images, applies Terraform with remote state, installs the
-  observability stack and KEDA, and deploys the chart. It has not run against
-  Azure.
+  observability stack and KEDA, and deploys the chart. It records the pre-deploy
+  release state, parses the deployed revision from the Helm upgrade output,
+  runs a post-deploy smoke test through port-forwards, and guards recovery by
+  deployment-marker and revision ownership (re-checked immediately before
+  uninstall, but not atomic with it) plus a compute-validated job time budget.
+  It never automatically rolls back an existing release in smoke-failure
+  recovery; it uninstalls only a first install or non-live release that
+  deployed the expected baseline revision. Helm has no compare-and-set
+  operation, so operators must freeze deploys, rollbacks, uninstalls and manual
+  release changes from before baseline capture through recovery. After smoke
+  passes it checks the Helm rollback path. It has
+  not run against Azure.
 
 These gaps block a first run:
 
@@ -97,6 +113,8 @@ resource.
 | `namespace` | No | `stratum` | `stratum` |
 | `release_name` | No | `stratum` | `stratum` |
 | `postgres_admin_login` | No | `stratumadmin` | `stratumadmin` |
+| `monthly_budget_amount` | No | `100` | Approved monthly subscription budget amount; minimum 1 |
+| `budget_alert_email` | Yes | none | Approved email mailbox for budget alerts |
 | `tags` | No | project and owner | Add cost and owner tags |
 
 `namespace` and `release_name` are not only labels. They form the federated
@@ -121,6 +139,12 @@ The PostgreSQL password must have 8 to 128 characters and 3 of these 4
 classes: uppercase, lowercase, digits and symbols. Do not use `admin`,
 `administrator`, `root` or `azure_superuser` as the login.
 
+`budget_alert_email` is required. Ask the release owner for the alert mailbox.
+The Terraform budget covers the whole subscription, so shared subscriptions
+aggregate spend. The budget sends email alerts only and does not stop spend.
+The application resource group lock and `prevent_destroy` lifecycles are
+intentional; section 11.4 covers the reviewed teardown path.
+
 Run these commands from the repository root. Put the values in a local file.
 The file name matches the ignored `*.local.tfvars` pattern:
 
@@ -133,6 +157,7 @@ location        = "westeurope"
 namespace       = "stratum"
 release_name    = "stratum"
 postgres_admin_login = "stratumadmin"
+budget_alert_email = "REPLACE_WITH_APPROVED_ALERT_EMAIL"
 EOF
 ```
 
@@ -246,15 +271,18 @@ az account show --query "{name:name,id:id,tenantId:tenantId}" -o table
 ```
 
 The operator needs `Contributor` and `User Access Administrator` on the
-subscription, or `Owner`. Terraform creates role assignments and federated
-credentials. Neither role grants AKS data-plane access or ACR push access by
-default. Section 5 and section 6 cover those two checks.
+subscription, or `Owner`, plus permission to create subscription budgets
+(`Microsoft.Consumption/budgets/write`, for example `Cost Management
+Contributor`). Terraform creates role assignments and federated credentials.
+Neither role grants AKS data-plane access or ACR push access by default.
+Section 5 and section 6 cover those two checks.
 
 Check the resource providers:
 
 ```bash
 for ns in Microsoft.ContainerService Microsoft.ContainerRegistry \
-  Microsoft.ServiceBus Microsoft.Storage Microsoft.DBforPostgreSQL; do
+  Microsoft.ServiceBus Microsoft.Storage Microsoft.DBforPostgreSQL \
+  Microsoft.Consumption Microsoft.Authorization; do
   printf '%s ' "$ns"
   az provider show --namespace "$ns" --query registrationState -o tsv
 done
@@ -287,7 +315,7 @@ Exit criteria:
 
 - All tools meet the minimum version.
 - The account and tenant are the intended ones.
-- All five providers are registered.
+- All seven providers are registered.
 - Both names are available.
 - The release owner approved the decision table.
 
@@ -346,8 +374,17 @@ variables.
 Check the plan:
 
 - The first apply adds the resource group, AKS, ACR, Service Bus, storage,
-  PostgreSQL, three identities, three federated credentials and the role
-  assignments. Check for unexpected destroys or replacements.
+  PostgreSQL, three identities, three federated credentials, the role
+  assignments, the subscription budget, the application resource group lock
+  and the `prevent_destroy` protections. Check for unexpected destroys or
+  replacements.
+- The plan includes one `azurerm_consumption_budget_subscription` with three
+  enabled notifications to the approved `budget_alert_email`, and one
+  `azurerm_management_lock` with `lock_level = "CanNotDelete"`. A plan that
+  destroys or replaces a data service fails because of `prevent_destroy`.
+  Stop, correct or revert the Terraform change, and review a new plan; a Helm
+  rollback does not change the Terraform configuration. If replacement is
+  intentional, require a separately approved data migration or teardown.
 - AKS shows `oidc_issuer_enabled = true`,
   `workload_identity_enabled = true` and Azure RBAC enabled.
 - The Service Bus queue shows `max_delivery_count = 3`,
@@ -758,8 +795,8 @@ Expected:
 - The ScaledObject is `Ready=True` and `Active=False` while the queue is empty.
 - The API PDB shows `ALLOWED DISRUPTIONS` of at least 1.
 
-The seed Job spec and log contain `seed.apiKey`. After the tenant exists,
-delete the Job so the key is not left in the namespace:
+The seed Job spec and log contain `seed.apiKey`. Delete the Job after every
+deployment, including upgrades, so the key is not left in the namespace:
 
 ```bash
 kubectl -n stratum delete job stratum-stratum-seed
@@ -952,6 +989,11 @@ the kind/KEDA run and is not the AKS record.
 - Terraform plan resource types, the static-secret resource check, the
   sensitive `administrator_password` line and the apply result (ticket 27).
 - Resource names and outputs. Do not record secrets.
+- Terraform safety guardrails: `budget_name` output, monthly amount, alert
+  email, `resource_group_lock` output, the state resource group
+  `CanNotDelete` lock, state blob versioning and 30-day delete retention, and
+  confirmation that `prevent_destroy` blocks a destroy plan for the data
+  services.
 - Both image tags and digests. The workflow uses the commit SHA; the manual
   path uses `0.1.0`.
 - Queue settings and role assignments.
@@ -959,6 +1001,9 @@ the kind/KEDA run and is not the AKS record.
 - `make check` result, the live Service Bus results and the no-connection-string
   checks (ticket 28).
 - The smoke result and the search result.
+- The `Check rollback path` summary (or manual `helm history` output) and the
+  post-deploy smoke result, including the resolved rollback revision or
+  `uninstall` for a first install.
 - The dead letter count for the malformed PDF.
 - The worker scale-out maximum and the idle count after the drain.
 - The observability release history, Pod state and collector Service.
@@ -975,15 +1020,45 @@ to fix an application error.
 | Trigger | Action | Data effect |
 |---|---|---|
 | Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
-| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
+| Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision before smoke. Inspect committed migrations and schema compatibility before retrying | Database rows from the failed hook may remain |
+| The post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, never auto-rolls back an existing release, uninstalls only a first install or non-live release that deployed the expected baseline revision, and fails. Check schema compatibility and use 11.1 | Smoke documents remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |
 | A migration must be undone | Run `/migrate -down` in a one-off Job | Drops all tables and rows |
-| The whole environment must go | Uninstall the chart, then `terraform destroy` | Deletes the database, blobs, queue and images |
+| The whole environment must go | Uninstall the chart, remove the guardrails in a reviewed change, then `terraform destroy` | Deletes the database, blobs, queue and images |
 
 ### 11.1 Roll back the application
+
+Before deploying, the workflow records whether the application release was
+live and its rollback baseline, or `uninstall` when no release was live. It
+classifies the release from `helm list --all` as live, present or absent, and
+records the highest retained Helm revision separately. The expected deployed
+revision is the live baseline plus one, or the highest retained revision plus
+one for a present non-live release; only a verified absent release uses
+revision 0 and expected revision 1. An unreadable retained history for a
+present non-live release fails the baseline. It gives the Helm release a
+unique deployment marker for
+that run. Freeze all deploys, rollbacks, uninstalls and manual release changes
+from before baseline capture until smoke and recovery finish; the shared
+`deploy-aks` concurrency group does not serialize manual Helm commands. If
+post-deploy smoke fails, it verifies that the current Helm revision and
+deployment marker still belong to this run and re-checks ownership immediately
+before uninstall; Helm has no compare-and-set operation and the check is not
+atomic with uninstall. The smoke-failure recovery step never runs automatic
+Helm rollback of an existing release: a failed earlier Helm upgrade can commit
+migrations before atomic rollback, so a later no-op migrate hook does not
+prove the baseline schema is compatible. The deploy step's `--atomic` flag can
+still roll back a failed upgrade before smoke runs; committed migrations remain,
+so inspect schema compatibility before retrying. Recovery uninstalls only a
+first install or non-live release that deployed the expected baseline revision
+after confirming ownership, then fails the job. Smoke failure does not
+guarantee that the previous release was restored; inspect the recovery step
+and history. After smoke passes, `Check rollback path` validates both histories
+with the recorded live-before state, compares the application target to the
+pre-deploy baseline, verifies the previous manifests, and writes the summary.
+For the manual path, inspect the history first:
 
 ```bash
 helm history stratum -n stratum
@@ -1005,7 +1080,14 @@ them by hand if needed.
 A Helm rollback does not run the migration job. The migration hook is
 annotated `pre-install,pre-upgrade` only. The schema stays at the newer
 version. Roll back the application only when the old code works with that
-schema.
+schema. The workflow narrows the ownership race by re-checking the Helm
+revision immediately before uninstall, but Helm has no compare-and-set
+operation. Keep the release freeze from before baseline capture through
+recovery, and coordinate with other operators through the shared `deploy-aks`
+workflow concurrency group. For emergency access
+revocation while keeping the deployment, use the lock and durable Terraform
+procedure in
+[`github-oidc-deploy.md`](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).
 
 ### 11.2 Stop intake and pause the worker
 
@@ -1105,8 +1187,34 @@ file does not leave a half-applied file, but earlier files stay applied.
 
 ### 11.4 Remove the environment
 
-Remove the Helm releases first, then destroy the Terraform resources. Read
-the destroy plan before you apply it.
+The data services and the application resource group lock have
+`prevent_destroy = true`, and the bootstrap puts a `CanNotDelete` lock on the
+state resource group. The normal `terraform plan -destroy` path fails until an
+operator deliberately removes the guardrails. For a disposable environment,
+get release owner approval and back up the data first.
+
+CI runs `scripts/ci/check_deploy_safety.py` on every change and requires these
+guardrails. CI has no teardown bypass. Do the removal on a reviewed teardown
+branch and update the checker and its tests in the same change so CI passes;
+do not merge that branch to `main` if the repository will deploy a protected
+environment later. In that reviewed change:
+
+- Remove the `prevent_destroy` blocks from the six data resources and
+  `azurerm_management_lock.resource_group`.
+- Remove the `azurerm_management_lock.resource_group` resource from
+  `infra/terraform/azure/main.tf`.
+- Remove the `resource_group_lock` output from
+  `infra/terraform/azure/outputs.tf`; it references the deleted resource.
+- Update `scripts/ci/check_deploy_safety.py` and its tests for the teardown
+  state.
+
+Apply the reviewed change so Azure deletes the lock. Keep the state resource
+group lock for audit. If you must remove it after a state backup, set
+`TF_STATE_RESOURCE_GROUP` to the state resource group from the bootstrap and
+`STATE_LOCK_NAME` (default `stratum-state-protect`), then run
+`az lock delete --name "$STATE_LOCK_NAME" --resource-group "$TF_STATE_RESOURCE_GROUP"`
+only with approval. Then remove the Helm releases and destroy the Terraform
+resources. Read the destroy plan before you apply it.
 
 ```bash
 helm uninstall stratum -n stratum
@@ -1115,6 +1223,8 @@ helm uninstall keda -n kube-system
 
 cd infra/terraform/azure
 export RESOURCE_GROUP="$(terraform output -raw resource_group)"
+export TF_STATE_RESOURCE_GROUP="<state resource group from bootstrap>"
+export STATE_LOCK_NAME="stratum-state-protect"
 read -r -s -p "PostgreSQL admin password: " TF_VAR_postgres_admin_password
 export TF_VAR_postgres_admin_password
 terraform plan -destroy -var-file=deploy.local.tfvars -out=/tmp/stratum-destroy.tfplan
@@ -1147,9 +1257,27 @@ rollback does not change them.
 - Dead letters expire after 30 days by default. The Terraform sets
   `P30D`.
 
+### 11.6 Emergency access revocation while keeping the deployment
+
+A `CanNotDelete` lock on the application or state resource group can block
+deletion of RBAC role assignments at the locked scope. Changing a principal ID
+or dropping a Terraform assignment does not revoke the old grant while the
+lock remains. For emergency revocation without tearing down the deployment,
+follow the lock backup, temporary lock removal, role removal or replacement,
+lock restore and verification steps in
+[github-oidc-deploy.md](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).
+Run that procedure's preflight before removing the lock to load the approved
+`deploy.local.tfvars` inputs and PostgreSQL password, and pass the reviewed
+empty or replacement `deploy_principal_id`. Do not use the section 11.4
+teardown procedure for this. Record the revocation and lock timeline, rotate
+affected credentials, and confirm `az lock list` shows `CanNotDelete` restored.
+
 ## 12. Close-out
 
 - [ ] Attach the evidence from section 10.4 to ticket 34.
+- [ ] Record the budget alert, application and state resource locks,
+      state blob versioning/soft delete, post-deploy smoke result and rollback
+      path summary.
 - [ ] Confirm the seed Job is deleted and the seed key is not in the
       repository. Limit access to the Helm release Secret.
 - [ ] Update ticket 27 with the Terraform plan, the static-secret check and

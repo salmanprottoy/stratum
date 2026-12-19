@@ -22,7 +22,10 @@ all done, then:
 - One behaviour per test. The name states the behaviour.
 - Use real PostgreSQL, Redpanda and Azurite in integration tests. Do not mock
   the database.
-- Mock only the LLM/embedding provider, the clock and the broker.
+- Mock only the LLM/embedding provider, the clock and the broker. Deployment
+  safety tests may use executable CLI fixtures for `az`, `gh`, `kubectl` and
+  similar tools when they are isolated in a temporary `PATH` and removed with
+  the test temporary directory.
 - A test that passes immediately is a bug in the test. Make it fail first.
 - Bug fixes start with a reproducing test.
 
