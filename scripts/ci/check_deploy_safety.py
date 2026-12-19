@@ -833,10 +833,15 @@ def check_smoke_text(text: str) -> List[str]:
 def _step_run_script(step: str) -> str:
     lines = step.splitlines()
     for index, line in enumerate(lines):
-        match = re.match(r"^(\s*)run:\s*\|?\s*$", line)
+        match = re.match(r"^(\s*)run:\s*(.*?)\s*$", line)
         if match is None:
             continue
         base = len(match.group(1))
+        value = match.group(2)
+        if value and not re.fullmatch(r"[|>][0-9+-]*", value):
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            return value
         body: List[str] = []
         for raw in lines[index + 1 :]:
             if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= base:
