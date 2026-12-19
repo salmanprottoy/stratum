@@ -23,6 +23,12 @@ def test_usd_to_micros_rejects_invalid_amounts(raw: str) -> None:
         usd_to_micros(raw)
 
 
+def test_usd_to_micros_uses_exact_half_up_rounding() -> None:
+    assert usd_to_micros("0.00000049999999999999999999999999999") == 0
+    assert usd_to_micros("0.0000005") == 1
+    assert usd_to_micros("1.00000049999999999999999999999999999") == 1_000_000
+
+
 def test_cost_micros_rounds_up() -> None:
     assert cost_micros(0, 20_000) == 0
     assert cost_micros(7, 20_000) == 1

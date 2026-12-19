@@ -197,6 +197,16 @@ class ConservativeFailingEmbedder:
         raise TransientError("embedding_unavailable", conservative_charge=True)
 
 
+class UnexpectedEmbedder:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("boom")
+
+
+class UnexpectedMetadata:
+    async def extract(self, text: str) -> Metadata:
+        raise RuntimeError("boom")
+
+
 class FailingSettleRepo(FakeRepo):
     async def settle_ai_spend(self, tenant_id, period_start, reserved_micros, actual_micros):
         raise AssertionError("permanent failure must not settle")
@@ -356,6 +366,51 @@ def test_ai_spend_keeps_the_reservation_after_a_transient_error_with_unknown_pai
 
     assert outcome.action == "retry"
     assert outcome.error_code == "embedding_unavailable"
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
+
+
+def test_ai_spend_keeps_reservation_on_unexpected_embedding_exception() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        embedder=UnexpectedEmbedder(),
+        pricing=Pricing(
+            embedding_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000_000,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "retry"
+    assert outcome.error_code == "internal_error"
+    assert repo.released == [(event.document_id, event.tenant_id)]
+    key = (event.tenant_id, date(2026, 12, 1))
+    assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
+
+
+def test_ai_spend_keeps_reservation_on_unexpected_metadata_exception() -> None:
+    repo = FakeRepo()
+    event = make_event(b"invoice text")
+    pipeline = build_pipeline(
+        repo,
+        metadata=UnexpectedMetadata(),
+        pricing=Pricing(
+            llm_input_micros_per_million=1_000_000,
+            llm_output_micros_per_million=1_000_000,
+            monthly_budget_micros=1_000_000,
+            llm_max_output_tokens=100,
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+
+    outcome = asyncio.run(pipeline.handle(event))
+
+    assert outcome.action == "retry"
+    assert outcome.error_code == "internal_error"
     key = (event.tenant_id, date(2026, 12, 1))
     assert repo.ai_spend[key] == repo.ai_reservations[0] > 0
 

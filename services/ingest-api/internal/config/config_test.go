@@ -138,6 +138,23 @@ func TestLoadRoundsUSDMicrosHalfUpLikeTheWorker(t *testing.T) {
 	}
 }
 
+func TestLoadUsesExactHalfUpRoundingForLongDecimals(t *testing.T) {
+	setValid(t)
+	t.Setenv("AI_MONTHLY_BUDGET_USD", "0.00000049999999999999999999999999999")
+	t.Setenv("EMBEDDING_PRICE_PER_MILLION_TOKENS", "0.0000005")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AIMonthlyBudgetMicros != 0 {
+		t.Fatalf("ai budget = %d micros, want 0", cfg.AIMonthlyBudgetMicros)
+	}
+	if cfg.EmbeddingPriceMicros != 1 {
+		t.Fatalf("embedding price = %d micros, want 1", cfg.EmbeddingPriceMicros)
+	}
+}
+
 func TestLoadRejectsMalformedOrOversizedUSDAmounts(t *testing.T) {
 	for _, raw := range []string{"1/2", "5000000000000"} {
 		t.Run(raw, func(t *testing.T) {

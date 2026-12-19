@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 
 MICROS_PER_USD = 1_000_000
 MAX_MICROS = 1 << 62
@@ -44,7 +44,11 @@ def usd_to_micros(raw: str) -> int:
         raise ValueError("expected a non-negative USD amount") from exc
     if not value.is_finite() or value < 0:
         raise ValueError("expected a non-negative USD amount")
-    micros = int((value * MICROS_PER_USD).to_integral_value(rounding=ROUND_HALF_UP))
+    numerator, denominator = value.as_integer_ratio()
+    scaled = numerator * MICROS_PER_USD
+    micros, remainder = divmod(scaled, denominator)
+    if remainder * 2 >= denominator:
+        micros += 1
     if micros > MAX_MICROS:
         raise ValueError("USD amount is too large")
     return micros

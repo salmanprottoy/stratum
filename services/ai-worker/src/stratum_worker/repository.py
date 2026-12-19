@@ -44,10 +44,13 @@ class Repository:
         await self.pool.close()
 
     async def claim(self, document_id: UUID, tenant_id: UUID) -> Claim:
-        """Move PENDING (or an expired PROCESSING lease) to PROCESSING.
+        """Move PENDING, an expired PROCESSING lease, or a cap-failed FAILED
+        document to PROCESSING.
 
         Only the worker that changes the row may process it. A fresh
-        PROCESSING row is another worker's job.
+        PROCESSING row is another worker's job. A document marked FAILED with
+        ai_spend_cap_exceeded can be reclaimed after the budget is restored so
+        an operator can resubmit its dead-lettered event.
         """
         async with self.pool.acquire() as connection:
             claimed = await connection.fetchval(
@@ -62,6 +65,8 @@ class Repository:
                         status = 'PENDING'
                         OR (status = 'PROCESSING'
                             AND processing_started_at < NOW() - make_interval(secs => $3))
+                        OR (status = 'FAILED'
+                            AND error_code = 'ai_spend_cap_exceeded')
                    )
                 RETURNING id
                 """,

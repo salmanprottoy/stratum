@@ -209,6 +209,61 @@ func (f failingEmbedder) Embed(context.Context, []string) ([][]float32, error) {
 	return nil, f.err
 }
 
+type retryingPanicEmbedder struct{}
+
+func (retryingPanicEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	panic("embedder must not be called")
+}
+
+func (retryingPanicEmbedder) Attempts() int {
+	return 3
+}
+
+type retryingUsageEmbedder struct {
+	usageEmbedder
+}
+
+func (retryingUsageEmbedder) Attempts() int {
+	return 3
+}
+
+func TestSearchReservesForProviderRetryBudget(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              retryingPanicEmbedder{},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 20,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	_, err := s.Query(context.Background(), uuid.New(), app.SearchRequest{Query: "invoice"})
+	if !errors.Is(err, domain.ErrAISpendCap) {
+		t.Fatalf("err = %v, want ErrAISpendCap for a 21-micro retry reservation", err)
+	}
+}
+
+func TestSearchSettlesRetryingEmbedderToReportedUsage(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              retryingUsageEmbedder{usageEmbedder{vectors: [][]float32{{0.1, 0.2}}, tokens: 2}},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 21,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 2 {
+		t.Fatalf("spent microdollars = %d, want 2", got)
+	}
+}
+
 func TestSearchRejectsWhenTheMonthlyAISpendCapIsReached(t *testing.T) {
 	repo := testutil.NewFakeRepo()
 	s := &app.Search{
@@ -283,6 +338,26 @@ func TestSearchKeepsEmbeddingSpendOnPermanentProviderError(t *testing.T) {
 	}
 	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 7 {
 		t.Fatalf("spent microdollars = %d, want the 7 reserved for the provider failure", got)
+	}
+}
+
+func TestSearchKeepsEmbeddingSpendOnUnknownUsageError(t *testing.T) {
+	repo := testutil.NewFakeRepo()
+	tenantID := uuid.New()
+	s := &app.Search{
+		Repo:                  repo,
+		Embedder:              failingEmbedder{err: &embed.UnknownUsageError{Err: errors.New("provider response body was interrupted")}},
+		Spend:                 repo,
+		EmbeddingPriceMicros:  1_000_000,
+		AIMonthlyBudgetMicros: 100,
+		Clock:                 func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if _, err := s.Query(context.Background(), tenantID, app.SearchRequest{Query: "invoice"}); err == nil {
+		t.Fatal("Query succeeded while the embedder failed")
+	}
+	if got := repo.AISpentFor(tenantID, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); got != 7 {
+		t.Fatalf("spent microdollars = %d, want the 7 reserved for unknown usage", got)
 	}
 }
 
