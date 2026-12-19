@@ -490,8 +490,18 @@ def check_workflow_text(text: str) -> List[str]:
     )
     if preflight is None:
         errors.append("workflow: Check required configuration preflight step is required")
-    elif "BUDGET_ALERT_EMAIL" not in preflight.group(0):
-        errors.append("workflow: preflight must require BUDGET_ALERT_EMAIL")
+    else:
+        preflight_text = preflight.group(0)
+        if "BUDGET_ALERT_EMAIL" not in preflight_text:
+            errors.append("workflow: preflight must require BUDGET_ALERT_EMAIL")
+        otel_guard = (
+            'if [ -n "${OTEL_ENDPOINT:-}" ] && '
+            '[ "$OTEL_ENDPOINT" != "http://otel-collector.observability.svc.cluster.local:4317" ]; then'
+        )
+        if otel_guard not in preflight_text:
+            errors.append(
+                "workflow: preflight must reject OTEL_ENDPOINT values other than the bundled collector URL"
+            )
 
     app_install = re.search(
         r'helm upgrade --install[^\n]*\$RELEASE_NAME[^\n]*infra/helm/stratum',
