@@ -33,7 +33,16 @@ echo "   document_id=$DOCUMENT_ID reference=$REFERENCE"
 echo "2. wait for INDEXED"
 STATUS=""
 for _ in $(seq 1 60); do
-  STATUS="$(curl -fsS --max-time 5 "$API_URL/v1/documents/$DOCUMENT_ID" -H "X-API-Key: $API_KEY" | json '.get("status","")')"
+  if STATUS_BODY="$(curl -fsS --max-time 5 "$API_URL/v1/documents/$DOCUMENT_ID" -H "X-API-Key: $API_KEY")"; then
+    STATUS="$(printf '%s' "$STATUS_BODY" | json '.get("status","")')"
+  else
+    curl_status=$?
+    if [ "$curl_status" -eq 28 ]; then
+      STATUS=""
+    else
+      exit "$curl_status"
+    fi
+  fi
   [ "$STATUS" = "INDEXED" ] && break
   [ "$STATUS" = "FAILED" ] && { echo "document FAILED"; exit 1; }
   sleep 2
@@ -65,11 +74,11 @@ echo "5. one trace"
 # The collector and Jaeger batch spans, so poll briefly for the complete trace.
 TRACE_OK=0
 for _ in $(seq 1 20); do
-  TRACE="$(curl -fsS --max-time 5 -G "$JAEGER_URL/api/traces" \
+  if TRACE_BODY="$(curl -fsS --max-time 5 -G "$JAEGER_URL/api/traces" \
     --data-urlencode "service=stratum-ai-worker" \
     --data-urlencode "tags={\"document.id\":\"$DOCUMENT_ID\"}" \
-    --data-urlencode "limit=5")"
-  if printf '%s' "$TRACE" | python3 -c '
+    --data-urlencode "limit=5")"; then
+    if printf '%s' "$TRACE_BODY" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)["data"]
 if not data:
@@ -80,8 +89,14 @@ if need - spans:
     raise SystemExit(1)
 print("   spans:", ", ".join(sorted(spans)))
 '; then
-    TRACE_OK=1
-    break
+      TRACE_OK=1
+      break
+    fi
+  else
+    curl_status=$?
+    if [ "$curl_status" -ne 28 ]; then
+      exit "$curl_status"
+    fi
   fi
   sleep 1
 done

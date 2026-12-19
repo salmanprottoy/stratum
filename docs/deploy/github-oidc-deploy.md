@@ -37,19 +37,33 @@ The job:
    the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 8. Renders a private values overlay from the Terraform outputs and environment
-   secrets, then runs `helm upgrade --install` with `--atomic`.
-9. Checks the rollback path for the application and observability releases:
-   it validates `helm history -o json`, verifies that an upgrade has a previous
-   superseded revision, reads the previous revision manifest, and records the
-   verified application rollback revision (or `uninstall` for a first install).
-10. Runs the post-deploy smoke test through port-forwards to the API and
-    Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one trace.
-    It uses `SEED_API_KEY`, removes the port-forwards when the step exits, and
-    gives every readiness and smoke request a `curl --max-time` limit.
-11. If the smoke test fails, rolls the application back to the verified
-    revision and checks the API and relay rollouts, or uninstalls the first
-    install. The job still fails so an operator reviews the result.
-12. Always removes the runner temporary secret files, including the values
+   secrets. Before deploying, it reserves at least 35 minutes of the 60-minute
+   job for smoke and recovery, records whether the application release was live
+   and deployed before this deploy, and records the baseline rollback target
+   (the current deployed revision, or `uninstall` when no release was live) and
+   verifies that target manifest.
+9. Runs `helm upgrade --install` with `--atomic`, then records the deployed
+   Helm revision and whether the migrate hook applied migrations (or `unknown`
+   when the hook logs cannot be confirmed).
+10. Runs the post-deploy smoke test immediately through port-forwards to the
+    API and Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one
+    trace. It uses `SEED_API_KEY`, removes the port-forwards when the step
+    exits, and gives every readiness and smoke request a `curl --max-time`
+    limit. A poll timeout consumes one attempt; the document `FAILED` state
+    still fails at once.
+11. If the smoke test fails, verifies that the current Helm revision is still
+    the revision this run deployed. For an upgrade, it also refuses automatic
+    rollback when the deploy applied migrations or could not confirm migration
+    state; the operator must check schema compatibility and roll back
+    manually. Otherwise it rolls the application back to the baseline
+    revision and checks the API and relay rollouts, or uninstalls a first
+    install or a release that was not live before the deploy. The job still
+    fails so an operator reviews the result.
+12. After smoke passes, verifies observability and deployment, checks the
+    rollback path for both releases with the recorded live-before state,
+    compares the history target to the pre-deploy baseline, reads the previous
+    manifests, and writes the summary to the job summary.
+13. Always removes the runner temporary secret files, including the values
     overlay, Terraform plan and Terraform outputs.
 
 The workflow has `contents: read` and `id-token: write` only. It has a
@@ -211,9 +225,11 @@ The workflow builds both images with the commit SHA as the tag. It does not
 push `latest`. The Terraform plan is saved and the same plan is applied; there
 is no `-auto-approve` path. The preflight rejects a missing
 `BUDGET_ALERT_EMAIL`. The Terraform plan contains the budget alert, resource
-group lock and destroy protections. After the Helm deploy, the workflow checks
-the rollback path and runs the post-deploy smoke test. A failed smoke step
-fails the run and leaves the rollback commands in the step summary.
+group lock and destroy protections. After the Helm deploy, the workflow runs
+the post-deploy smoke test immediately. A failed smoke step fails the run and
+triggers guarded recovery using the pre-deploy baseline. After smoke passes,
+the workflow verifies observability and deployment, checks the rollback path
+for both releases, and leaves the rollback commands in the step summary.
 
 ## 4. Verify
 
@@ -356,11 +372,14 @@ kubectl -n "$NAMESPACE" port-forward \
   runner while smoke runs, is written to the mode-0600 values overlay in
   `$RUNNER_TEMP` (removed by the final cleanup step), is stored in the Helm
   release Secret, and is in the seed Job command; restrict namespace and
-  release Secret access and delete the seed Job after the first run. The
-  rollback path check validates Helm history and previous revision manifests.
-  If smoke fails, the workflow runs the verified application rollback target or
-  uninstalls a first install, checks the application rollouts, and fails the
-  job. An operator removes the guardrails only in a reviewed teardown.
+  release Secret access and delete the seed Job after every deployment,
+  including upgrades. The rollback path check validates Helm history and
+  previous revision manifests. If smoke fails, the workflow verifies that the
+  current release revision is still the one it deployed, refuses automatic
+  rollback when migrations changed or are unknown, and otherwise runs the
+  baseline rollback target or uninstalls a first install or non-live release,
+  checks the application rollouts, and fails the job. An operator removes the
+  guardrails only in a reviewed teardown.
 - **Non-interactive AKS auth.** The workflow installs `kubelogin` v0.2.22 into
   `$HOME/.local/bin`, adds that directory to `$GITHUB_PATH`, and converts the
   kubeconfig to `azurecli` login mode so `kubectl` uses the OIDC Azure CLI
@@ -398,7 +417,7 @@ The workflow does not destroy resources. Choose the smallest rollback:
 
 | Trigger | Action |
 |---|---|
-| Post-deploy smoke fails | The workflow runs the verified application rollback (or uninstall on a first install) and fails. Inspect the failed run, check the release and use the manual command if the automatic rollback failed |
+| Post-deploy smoke fails | The workflow verifies release ownership, refuses automatic rollback when migrations changed or are unknown, then rolls back to the pre-deploy baseline (or uninstalls a first install or non-live release) and fails. Inspect the failed run, check the release and use the manual command if the automatic rollback failed |
 | Bad application revision | `helm rollback <release> <revision> -n <namespace>` |
 | Bad observability revision | `helm rollback stratum-observability <revision> -n observability` |
 | Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
@@ -409,7 +428,44 @@ The workflow does not destroy resources. Choose the smallest rollback:
 
 A Helm rollback does not run the migration hook. Roll back the application only
 when the old code works with the current schema. The migration hook is
-`pre-install,pre-upgrade` only.
+`pre-install,pre-upgrade` only. The workflow records whether the migrate hook
+applied versions during the deploy; if it did, or the logs cannot be read, the
+workflow does not roll the application back automatically. Check schema
+compatibility and use the manual command.
+
+### Emergency access revocation while keeping the deployment
+
+A `CanNotDelete` lock on the application resource group or state resource group
+can block deletion of RBAC role assignments at the locked scope. Changing a
+principal ID or removing a Terraform role assignment does not revoke the old
+grant while the lock exists. This differs from the teardown procedure below.
+
+For an emergency revocation while the deployment stays running:
+
+1. Get incident approval and identify the affected scope and lock. Use
+   `terraform output -raw resource_group_lock` and `az lock list` for the
+   application lock, or `$STATE_LOCK_NAME` in `$STATE_RESOURCE_GROUP` for the
+   state lock. Save the lock properties before changing them:
+   ```bash
+   az lock show --name "$LOCK_NAME" --resource-group "$RESOURCE_GROUP" -o json \
+     > /tmp/stratum-lock-backup.json
+   ```
+2. Remove only the needed lock with
+   `az lock delete --name "$LOCK_NAME" --resource-group "$RESOURCE_GROUP"`.
+3. Remove or replace the role assignment with `az role assignment delete` or a
+   reviewed Terraform apply. Do not leave the old grant in place.
+4. Recreate the same lock immediately with `az lock create` using the saved
+   name, level `CanNotDelete` and notes, or restore the application lock with
+   Terraform. Run `terraform plan` for the application scope and confirm there
+   is no drift, then verify `az lock list` shows `CanNotDelete` again.
+5. Record the revocation and lock timeline in the incident log. Rotate any
+   affected credentials, and keep the teardown procedure below separate from
+   this emergency path.
+
+To remove an application lock through Terraform instead of Azure CLI, update
+`azurerm_management_lock.resource_group` only in a reviewed change that also
+updates `scripts/ci/check_deploy_safety.py` and its tests; the guardrail check
+rejects a silent removal.
 
 The guardrails intentionally block `terraform destroy`. For a disposable
 environment, get release owner approval and back up what you need. CI runs
@@ -479,12 +535,15 @@ approval.
   uses the subscription billing currency.
 - The post-deploy smoke creates one document and covers the success path, not
   the malformed-PDF dead-letter path. The rollback path check validates Helm
-  history and the previous manifest; it runs a rollback only when the smoke
-  step fails. A Helm rollback does not revert the database schema.
+  history and the previous manifest and runs only after smoke passes; automatic
+  recovery runs only when smoke fails. It refuses to overwrite a release
+  revision changed by another operator and refuses automatic upgrade rollback
+  when migrations were applied or are unknown. A Helm rollback does not revert
+  the database schema.
 - The deploy principal has broad subscription roles. Split plan/apply
   identities and narrow the scope for production.
 - The seed key is stored in the Helm release Secret and the seed Job. Delete
-  the Job after the first run; key rotation is parked.
+  the Job after every deployment, including upgrades; key rotation is parked.
 - The workflow always builds a new image for the selected commit. The commit
   SHA tag is not immutable; a rerun of the same commit can overwrite it. Record
   the digest for evidence. Use Helm rollback for an application rollback.

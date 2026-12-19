@@ -12,10 +12,14 @@ The checks run without Azure credentials. They require:
 from __future__ import annotations
 
 import argparse
+import ast
+import math
 import re
+import shlex
 import sys
+import textwrap
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN = Path("infra/terraform/azure/main.tf")
@@ -84,6 +88,31 @@ def _brace_body(text: str, open_index: int) -> Optional[str]:
                 return text[open_index + 1 : index]
         index += 1
     return None
+
+
+def _strip_hcl_heredocs(text: str) -> str:
+    """Blank HCL heredoc bodies while keeping line structure and openers."""
+    lines = text.splitlines(keepends=True)
+    opener = re.compile(r'<<-?\s*"?([A-Za-z_][A-Za-z0-9_-]*)"?')
+    result: List[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        result.append(line)
+        index += 1
+        match = opener.search(line)
+        if match is None:
+            continue
+        delimiter = match.group(1)
+        indented = "<<-" in match.group(0)
+        while index < len(lines):
+            body_line = lines[index]
+            index += 1
+            candidate = body_line.strip() if indented else body_line.rstrip("\r\n")
+            result.append("\n" if body_line.endswith("\n") else "")
+            if candidate == delimiter:
+                break
+    return "".join(result)
 
 
 def _strip_hcl_comments(text: str) -> str:
@@ -178,8 +207,8 @@ def _has_prevent_destroy(body: str) -> bool:
 
 def check_terraform_text(main_text: str, variables_text: str) -> List[str]:
     errors: List[str] = []
-    main_text = _strip_hcl_comments(main_text)
-    variables_text = _strip_hcl_comments(variables_text)
+    main_text = _strip_hcl_heredocs(_strip_hcl_comments(main_text))
+    variables_text = _strip_hcl_heredocs(_strip_hcl_comments(variables_text))
     resources = _resource_blocks(main_text)
     variables = _variable_blocks(variables_text)
 
@@ -308,63 +337,180 @@ def check_terraform_text(main_text: str, variables_text: str) -> List[str]:
     return errors
 
 
+def _strip_shell_line_comment(line: str) -> str:
+    """Remove a shell comment outside quotes, keeping the line structure."""
+    single = False
+    double = False
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and not single:
+            escaped = True
+            continue
+        if char == "'" and not double:
+            single = not single
+            continue
+        if char == '"' and not single:
+            double = not double
+            continue
+        if char == "#" and not single and not double:
+            if index == 0 or line[index - 1] in " \t;|&()":
+                return line[:index].rstrip()
+    return line
+
+
+def _shell_code(text: str) -> str:
+    """Return executable shell lines with comments and heredoc bodies removed."""
+    result: List[str] = []
+    heredoc: Optional[str] = None
+    heredoc_tabs = False
+    heredoc_re = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+    for raw_line in text.splitlines():
+        if heredoc is not None:
+            candidate = raw_line.lstrip("\t") if heredoc_tabs else raw_line
+            if candidate == heredoc:
+                heredoc = None
+                heredoc_tabs = False
+            result.append("")
+            continue
+        line = _strip_shell_line_comment(raw_line)
+        result.append(line)
+        match = heredoc_re.search(line)
+        if match is not None:
+            heredoc_tabs = match.group(1) == "-"
+            heredoc = match.group(3)
+    return "\n".join(result) + ("\n" if text.endswith("\n") else "")
+
+
+def _logical_shell_lines(text: str) -> List[str]:
+    """Join shell line continuations and return non-empty executable lines."""
+    result: List[str] = []
+    current = ""
+    for raw_line in _shell_code(text).splitlines():
+        stripped = raw_line.strip()
+        current = f"{current} {stripped}".strip() if current else stripped
+        if current.endswith("\\"):
+            current = current[:-1].rstrip() + " "
+            continue
+        if current:
+            result.append(current)
+        current = ""
+    if current.strip():
+        result.append(current.strip())
+    return result
+
+
+def _strip_shell_keywords(tokens: List[str]) -> List[str]:
+    keywords = {"if", "then", "elif", "else", "do", "while", "until", "time", "!"}
+    index = 0
+    while index < len(tokens) and tokens[index] in keywords:
+        index += 1
+    return tokens[index:]
+
+
+def _command_tokens(line: str) -> List[str]:
+    try:
+        tokens = shlex.split(line, posix=True)
+    except ValueError:
+        return []
+    return _strip_shell_keywords(tokens)
+
+
+def _option_values(tokens: List[str], option: str) -> List[Optional[str]]:
+    values: List[Optional[str]] = []
+    for index, token in enumerate(tokens):
+        if token == option:
+            values.append(tokens[index + 1] if index + 1 < len(tokens) else None)
+        elif token.startswith(option + "="):
+            values.append(token.split("=", 1)[1])
+    return values
+
+
+def _has_exact_option(tokens: List[str], option: str, expected: str) -> bool:
+    values = _option_values(tokens, option)
+    return bool(values) and all(value == expected for value in values)
+
+
+def _cmd_tokens(text: str, prefix: Tuple[str, ...]) -> Iterator[List[str]]:
+    for line in _logical_shell_lines(text):
+        tokens = _command_tokens(line)
+        if len(tokens) >= len(prefix) and tuple(tokens[: len(prefix)]) == prefix:
+            yield tokens
+
+
 def check_bootstrap_text(text: str) -> List[str]:
     errors: List[str] = []
-    if not re.search(r"(?m)^\s*require\s+BUDGET_ALERT_EMAIL\s*$", text):
-        errors.append("bootstrap: BUDGET_ALERT_EMAIL must be required")
-    if "gh variable set BUDGET_ALERT_EMAIL" not in text:
-        errors.append(
-            "bootstrap: BUDGET_ALERT_EMAIL must be set with gh variable set"
-        )
-    if "gh variable set MONTHLY_BUDGET_AMOUNT" not in text:
-        errors.append(
-            "bootstrap: MONTHLY_BUDGET_AMOUNT must be set with gh variable set"
-        )
-
-    blob_update = re.search(
-        r"az storage account blob-service-properties update"
-        r"(?:(?!az storage account blob-service-properties update).)*",
-        text,
-        re.S,
+    code = _shell_code(text)
+    required_budget = any(
+        tokens[:2] == ["require", "BUDGET_ALERT_EMAIL"]
+        for tokens in (_command_tokens(line) for line in _logical_shell_lines(text))
     )
-    if blob_update is None:
+    if not required_budget:
+        errors.append("bootstrap: BUDGET_ALERT_EMAIL must be required")
+    for name in ("BUDGET_ALERT_EMAIL", "MONTHLY_BUDGET_AMOUNT"):
+        found = any(
+            tokens[:4] == ["gh", "variable", "set", name]
+            for tokens in _cmd_tokens(text, ("gh", "variable", "set"))
+        )
+        if not found:
+            errors.append(
+                f"bootstrap: {name} must be set with gh variable set"
+            )
+
+    blob_commands = list(_cmd_tokens(text, ("az", "storage", "account", "blob-service-properties", "update")))
+    if not blob_commands:
         errors.append(
             "bootstrap: state account blob versioning and delete retention are required"
         )
     else:
-        command = blob_update.group(0)
-        if "--enable-versioning true" not in command:
+        if not all(
+            _has_exact_option(command, "--enable-versioning", "true")
+            for command in blob_commands
+        ):
             errors.append(
                 "bootstrap: state account must use --enable-versioning true"
             )
-        if "--enable-delete-retention true" not in command:
+        if not all(
+            _has_exact_option(command, "--enable-delete-retention", "true")
+            for command in blob_commands
+        ):
             errors.append(
                 "bootstrap: state account must use --enable-delete-retention true"
             )
-        if "--delete-retention-days 30" not in command:
+        if not all(
+            _has_exact_option(command, "--delete-retention-days", "30")
+            for command in blob_commands
+        ):
             errors.append(
-                "bootstrap: state account must keep 30 days of blob delete retention"
+                "bootstrap: state account must use --delete-retention-days 30 for exact blob delete retention"
             )
 
-    lock_create = re.search(r"az lock create(?:(?!az lock create).)*", text, re.S)
-    if lock_create is None:
+    lock_create_commands = list(_cmd_tokens(text, ("az", "lock", "create")))
+    if not lock_create_commands:
         errors.append(
             "bootstrap: state resource group lock requires az lock create"
         )
     else:
-        command = lock_create.group(0)
-        if "--lock-type CanNotDelete" not in command:
+        if not all(
+            _has_exact_option(command, "--lock-type", "CanNotDelete")
+            for command in lock_create_commands
+        ):
             errors.append(
                 "bootstrap: state resource group lock must use --lock-type CanNotDelete"
             )
-        if '--resource-group "$STATE_RESOURCE_GROUP"' not in command:
+        if not all(
+            _has_exact_option(command, "--resource-group", "$STATE_RESOURCE_GROUP")
+            for command in lock_create_commands
+        ):
             errors.append(
                 'bootstrap: state resource group lock must target --resource-group "$STATE_RESOURCE_GROUP"'
             )
     lock_lookup = re.search(
         r'if !\s+EXISTING_STATE_LOCK_LEVEL="\$\(az lock list'
         r"(?:(?!\nfi\b).)*?\nfi\b",
-        text,
+        code,
         re.S,
     )
     if lock_lookup is None:
@@ -383,10 +529,15 @@ def check_bootstrap_text(text: str) -> List[str]:
                 "bootstrap: state lock ID lookup must use "
                 "--query \"[?id=='${STATE_LOCK_ID}'].level | [0]\""
             )
+        branch = command.split("then", 1)[1] if "then" in command else ""
+        if not re.search(r"\bexit\s+[1-9][0-9]*\b", branch):
+            errors.append(
+                "bootstrap: az lock list failure branch must exit nonzero"
+            )
     group_lookup = re.search(
         r'if !\s+STATE_GROUP_ID="\$\(az group show'
         r"(?:(?!\nfi\b).)*?\nfi\b",
-        text,
+        code,
         re.S,
     )
     if group_lookup is None:
@@ -403,38 +554,129 @@ def check_bootstrap_text(text: str) -> List[str]:
             errors.append(
                 "bootstrap: state resource group ID lookup must use --query id"
             )
+        branch = command.split("then", 1)[1] if "then" in command else ""
+        if not re.search(r"\bexit\s+[1-9][0-9]*\b", branch):
+            errors.append(
+                "bootstrap: az group show failure branch must exit nonzero"
+            )
     lock_id_definition = (
         'STATE_LOCK_ID="${STATE_GROUP_ID}/providers/'
         'Microsoft.Authorization/locks/${STATE_LOCK_NAME}"'
     )
-    if lock_id_definition not in text:
+    if lock_id_definition not in code:
         errors.append(
             "bootstrap: state lock ID must use the resolved resource group ID"
         )
-    if re.search(r"az lock (?:show|list)[^\n]*\|\|\s*true", text):
+    if re.search(r"az lock (?:show|list)[^\n]*\|\|\s*true", code):
         errors.append(
             "bootstrap: state resource group lock lookup must not ignore errors with || true"
         )
-    if re.search(r"(?m)^\s*az lock delete\b", text):
+    if any(
+        re.search(r"(?:^|[;&|]\s*)az\s+lock\s+delete\b", line)
+        for line in _logical_shell_lines(text)
+    ):
         errors.append(
             "bootstrap: az lock delete is not allowed; the state lock is a guardrail"
         )
     return errors
 
 
+CURL_RE = re.compile(r"(?<![A-Za-z0-9_.-])curl(?![A-Za-z0-9_.-])")
+
+
+def _curl_args(line: str, start: int) -> List[str]:
+    args: List[str] = []
+    current: Optional[str] = None
+    index = start
+    length = len(line)
+
+    def finish() -> None:
+        nonlocal current
+        if current is not None:
+            args.append(current)
+            current = None
+
+    while index < length:
+        char = line[index]
+        if char in " \t":
+            finish()
+            index += 1
+            continue
+        if char in ";|&<>)":
+            finish()
+            break
+        if char == "'":
+            index += 1
+            value: List[str] = []
+            while index < length and line[index] != "'":
+                value.append(line[index])
+                index += 1
+            current = (current or "") + "".join(value)
+            index += 1
+            continue
+        if char == '"':
+            index += 1
+            value = []
+            while index < length:
+                if line[index] == "\\" and index + 1 < length:
+                    value.append(line[index + 1])
+                    index += 2
+                    continue
+                if line[index] == '"':
+                    break
+                value.append(line[index])
+                index += 1
+            current = (current or "") + "".join(value)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            current = (current or "") + line[index + 1]
+            index += 2
+            continue
+        current = (current or "") + char
+        index += 1
+    finish()
+    return args
+
+
 def _curl_timeout_errors(label: str, text: str) -> List[str]:
     errors: List[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if re.search(r"(?<![\w-])curl(?:\s|$)", stripped):
-            values = re.findall(
-                r"--max-time\s+([0-9]+(?:\.[0-9]+)?)(?=\s|$)", stripped
-            )
-            if not values or any(float(value) <= 0 for value in values):
+    for line in _logical_shell_lines(text):
+        for match in CURL_RE.finditer(line):
+            args = _curl_args(line, match.end())
+            invalid = False
+            values = 0
+            index = 0
+            while index < len(args):
+                arg = args[index]
+                raw: Optional[str] = None
+                if arg == "--max-time":
+                    if index + 1 < len(args):
+                        raw = args[index + 1]
+                        index += 2
+                    else:
+                        invalid = True
+                        index += 1
+                elif arg.startswith("--max-time="):
+                    raw = arg.split("=", 1)[1]
+                    index += 1
+                else:
+                    index += 1
+                    continue
+                if raw is None:
+                    invalid = True
+                    continue
+                values += 1
+                try:
+                    seconds = float(raw)
+                except ValueError:
+                    invalid = True
+                    continue
+                if not math.isfinite(seconds) or seconds <= 0:
+                    invalid = True
+            if invalid or values == 0:
                 errors.append(
-                    f"{label}: curl request must set a positive --max-time: {stripped}"
+                    f"{label}: curl request must set a positive --max-time: {line}"
                 )
     return errors
 
@@ -443,19 +685,85 @@ def check_smoke_text(text: str) -> List[str]:
     return _curl_timeout_errors("smoke", text)
 
 
+def _step_run_script(step: str) -> str:
+    lines = step.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^(\s*)run:\s*\|?\s*$", line)
+        if match is None:
+            continue
+        base = len(match.group(1))
+        body: List[str] = []
+        for raw in lines[index + 1 :]:
+            if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= base:
+                break
+            body.append(raw)
+        return textwrap.dedent("\n".join(body))
+    return ""
+
+
+def _unquote_yaml_key(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        try:
+            value = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            return raw[1:-1]
+        if isinstance(value, str):
+            return value
+    return raw
+
+
 def _step_condition_errors(step_name: str, step: str) -> List[str]:
     errors: List[str] = []
-    if re.search(r"(?m)^        if\s*:", step):
-        errors.append(
-            f"workflow: {step_name} must not have a step condition that can disable it"
-        )
-    for match in re.finditer(r"(?m)^        continue-on-error\s*:\s*(.*?)\s*$", step):
-        value = match.group(1).strip().strip('"').strip("'").lower()
-        if value != "false":
+    key_re = re.compile(
+        r'^(?P<key>"(?:[^"\\]|\\.)+"|\'(?:[^\']|\'\')+\'|[A-Za-z0-9_-]+)\s*:\s*(?P<value>.*)$'
+    )
+    for raw in step.splitlines():
+        if raw.startswith("      - "):
+            content = raw[8:]
+        elif raw.startswith("        "):
+            content = raw[8:]
+        else:
+            continue
+        if not content or content[0].isspace():
+            continue
+        match = key_re.match(content)
+        if match is None:
+            continue
+        key = _unquote_yaml_key(match.group("key"))
+        value = match.group("value").strip()
+        if key == "if":
             errors.append(
-                f"workflow: {step_name} must not ignore failure with continue-on-error"
+                f"workflow: {step_name} must not have a step condition that can disable it"
             )
+        elif key == "continue-on-error":
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            if value.lower() != "false":
+                errors.append(
+                    f"workflow: {step_name} must not ignore failure with continue-on-error"
+                )
     return errors
+
+
+def _find_step(text: str, name: str) -> Optional[re.Match[str]]:
+    return re.search(
+        rf"(?ms)^      - name: {re.escape(name)}\s*$.*?(?=^      - |\Z)",
+        text,
+    )
+
+
+def _step_code(step_match: Optional[re.Match[str]]) -> str:
+    if step_match is None:
+        return ""
+    return _shell_code(_step_run_script(step_match.group(0)))
+
+
+def _require_fragments(
+    errors: List[str], prefix: str, code: str, fragments: Tuple[str, ...]
+) -> None:
+    for fragment in fragments:
+        if fragment not in code:
+            errors.append(f"{prefix} is missing {fragment}")
 
 
 def check_workflow_text(text: str) -> List[str]:
@@ -484,110 +792,170 @@ def check_workflow_text(text: str) -> List[str]:
             "workflow: TF_VAR_monthly_budget_amount must come from vars.MONTHLY_BUDGET_AMOUNT with default 100"
         )
 
-    preflight = re.search(
-        r"(?ms)^      - name: Check required configuration\s*$.*?(?=^      - name: |\Z)",
-        text,
-    )
+    preflight = _find_step(text, "Check required configuration")
     if preflight is None:
         errors.append("workflow: Check required configuration preflight step is required")
     else:
-        preflight_text = preflight.group(0)
-        if "BUDGET_ALERT_EMAIL" not in preflight_text:
+        preflight_code = _step_code(preflight)
+        if "BUDGET_ALERT_EMAIL" not in preflight_code:
             errors.append("workflow: preflight must require BUDGET_ALERT_EMAIL")
         otel_guard = (
             'if [ -n "${OTEL_ENDPOINT:-}" ] && '
             '[ "$OTEL_ENDPOINT" != "http://otel-collector.observability.svc.cluster.local:4317" ]; then'
         )
-        if otel_guard not in preflight_text:
+        if otel_guard not in preflight_code:
             errors.append(
                 "workflow: preflight must reject OTEL_ENDPOINT values other than the bundled collector URL"
             )
 
+    deploy_step = _find_step(text, "Deploy chart")
+    deploy_code = _step_code(deploy_step)
+    if deploy_step is None:
+        errors.append("workflow: Deploy chart step is required")
+        deploy_start = -1
+    else:
+        deploy_start = deploy_step.start()
     app_install = re.search(
         r'helm upgrade --install[^\n]*\$RELEASE_NAME[^\n]*infra/helm/stratum',
-        text,
+        deploy_code,
     )
     if app_install is None:
         errors.append("workflow: app chart deploy step is required")
-        app_install_start = -1
-    else:
-        app_install_start = app_install.start()
+    if 'echo "APP_DEPLOYED_REVISION=$APP_DEPLOYED_REVISION" >> "$GITHUB_ENV"' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must record APP_DEPLOYED_REVISION for rollback ownership"
+        )
+    if 'echo "APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED" >> "$GITHUB_ENV"' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must record APP_MIGRATIONS_APPLIED for rollback migration compatibility"
+        )
+    if "python3 scripts/ci/helm_state.py migration-state" not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must parse migration state with the tested helm_state helper"
+        )
+    if 'if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then' not in deploy_code:
+        errors.append(
+            "workflow: Deploy chart must verify the deployed revision follows the pre-deploy baseline"
+        )
 
-    rollback_step = re.search(
-        r"(?ms)^      - name: Check rollback path\s*$.*?(?=^      - name: |\Z)",
-        text,
-    )
+    reserve_step = _find_step(text, "Reserve job time for smoke and recovery")
+    if reserve_step is None:
+        errors.append(
+            "workflow: Reserve job time for smoke and recovery step is required"
+        )
+    else:
+        reserve_code = _step_code(reserve_step)
+        if "2100" not in reserve_code or "exit 1" not in reserve_code:
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery must fail before deploy when the job budget is low"
+            )
+        if deploy_start != -1 and reserve_step.start() > deploy_start:
+            errors.append(
+                "workflow: Reserve job time for smoke and recovery must run before the app chart deploy"
+            )
+
+    baseline_step = _find_step(text, "Record application release state")
+    if baseline_step is None:
+        errors.append(
+            "workflow: Record application release state step is required"
+        )
+    else:
+        baseline_code = _step_code(baseline_step)
+        _require_fragments(
+            errors,
+            "workflow: Record application release state",
+            baseline_code,
+            (
+                "helm list --all -n \"$NAMESPACE\" -o json",
+                'python3 scripts/ci/helm_state.py release-live --release "$RELEASE_NAME"',
+                "python3 scripts/ci/helm_state.py deployed-revision",
+                "APP_RELEASE_LIVE_BEFORE_DEPLOY",
+                'echo "APP_RELEASE_LIVE_BEFORE_DEPLOY=$APP_RELEASE_LIVE_BEFORE_DEPLOY" >> "$GITHUB_ENV"',
+                'echo "APP_ROLLBACK_REVISION=$APP_ROLLBACK_REVISION" >> "$GITHUB_ENV"',
+                'echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"',
+                'helm get manifest "$RELEASE_NAME" -n "$NAMESPACE" --revision "$APP_ROLLBACK_REVISION"',
+            ),
+        )
+        if deploy_start != -1 and baseline_step.start() > deploy_start:
+            errors.append(
+                "workflow: Record application release state must run before the app chart deploy"
+            )
+
+    rollback_step = _find_step(text, "Check rollback path")
     if rollback_step is None:
         errors.append("workflow: Check rollback path step is required")
         rollback_start = -1
     else:
         rollback_start = rollback_step.start()
         step = rollback_step.group(0)
-        for fragment in (
-            'helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json',
-            "helm history stratum-observability -n observability -o json",
-            "scripts/ci/check_helm_rollback.py",
-            '--app-history "$RUNNER_TEMP/stratum-app-history.json"',
-            '--observability-history "$RUNNER_TEMP/stratum-observability-history.json"',
-            '--release "$RELEASE_NAME"',
-            '--namespace "$NAMESPACE"',
-            "--observability-release stratum-observability",
-            "--observability-namespace observability",
-            'helm get manifest "$RELEASE_NAME" -n "$NAMESPACE" --revision "$APP_ROLLBACK_REVISION"',
-            "helm get manifest stratum-observability -n observability --revision \"$OBSERVABILITY_ROLLBACK_REVISION\"",
-            'echo "APP_ROLLBACK_REVISION=$APP_ROLLBACK_REVISION" >> "$GITHUB_ENV"',
-            'echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"',
-            "GITHUB_STEP_SUMMARY",
-        ):
-            if fragment not in step:
-                errors.append(
-                    f"workflow: Check rollback path is missing {fragment}"
-                )
+        code = _step_code(rollback_step)
+        _require_fragments(
+            errors,
+            "workflow: Check rollback path",
+            code,
+            (
+                'helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json',
+                "helm history stratum-observability -n observability -o json",
+                "scripts/ci/check_helm_rollback.py",
+                '--app-history "$RUNNER_TEMP/stratum-app-history.json"',
+                '--observability-history "$RUNNER_TEMP/stratum-observability-history.json"',
+                '--release "$RELEASE_NAME"',
+                '--namespace "$NAMESPACE"',
+                "--observability-release stratum-observability",
+                "--observability-namespace observability",
+                '--app-was-live "$APP_RELEASE_LIVE_BEFORE_DEPLOY"',
+                'helm get manifest "$RELEASE_NAME" -n "$NAMESPACE" --revision "$APP_ROLLBACK_REVISION"',
+                "helm get manifest stratum-observability -n observability --revision \"$OBSERVABILITY_ROLLBACK_REVISION\"",
+                "GITHUB_STEP_SUMMARY",
+            ),
+        )
         errors.extend(_step_condition_errors("Check rollback path", step))
-        if app_install_start != -1 and rollback_step.start() < app_install_start:
+        if deploy_start != -1 and rollback_step.start() < deploy_start:
             errors.append(
                 "workflow: Check rollback path must run after the app chart deploy"
             )
 
-    smoke_step = re.search(
-        r"(?ms)^      - name: Post-deploy smoke\s*$.*?(?=^      - name: |\Z)",
-        text,
-    )
+    smoke_step = _find_step(text, "Post-deploy smoke")
     if smoke_step is None:
         errors.append("workflow: Post-deploy smoke step is required")
         smoke_start = -1
     else:
         smoke_start = smoke_step.start()
         step = smoke_step.group(0)
+        code = _step_code(smoke_step)
         for fragment in (
             "id: smoke",
-            'kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE_NAME}-stratum-api" 18080:8080',
-            "kubectl -n observability port-forward svc/jaeger 16686:16686",
-            "trap 'kill \"$API_PID\" \"$JAEGER_PID\" 2>/dev/null || true' EXIT",
-            "API_URL=http://127.0.0.1:18080",
-            "JAEGER_URL=http://127.0.0.1:16686",
-            'API_KEY="$API_KEY"',
-            "bash scripts/smoke.sh",
             "secrets.SEED_API_KEY",
         ):
             if fragment not in step:
                 errors.append(
                     f"workflow: Post-deploy smoke is missing {fragment}"
                 )
+        _require_fragments(
+            errors,
+            "workflow: Post-deploy smoke",
+            code,
+            (
+                'kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE_NAME}-stratum-api" 18080:8080',
+                "kubectl -n observability port-forward svc/jaeger 16686:16686",
+                "trap 'kill \"$API_PID\" \"$JAEGER_PID\" 2>/dev/null || true' EXIT",
+                "API_URL=http://127.0.0.1:18080",
+                "JAEGER_URL=http://127.0.0.1:16686",
+                'API_KEY="$API_KEY"',
+                "bash scripts/smoke.sh",
+            ),
+        )
         errors.extend(_step_condition_errors("Post-deploy smoke", step))
-        if app_install_start != -1 and smoke_step.start() < app_install_start:
+        if deploy_start != -1 and smoke_step.start() < deploy_start:
             errors.append(
                 "workflow: Post-deploy smoke must run after the app chart deploy"
             )
-        if rollback_start != -1 and smoke_step.start() < rollback_start:
+        if rollback_start != -1 and smoke_step.start() > rollback_start:
             errors.append(
-                "workflow: Post-deploy smoke must run after the rollback path check"
+                "workflow: Post-deploy smoke must run before the rollback path check"
             )
 
-    failure_step = re.search(
-        r"(?ms)^      - name: Roll back on smoke failure\s*$.*?(?=^      - name: |\Z)",
-        text,
-    )
+    failure_step = _find_step(text, "Roll back on smoke failure")
     if failure_step is None:
         errors.append("workflow: Roll back on smoke failure step is required")
     else:
@@ -599,6 +967,15 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Roll back on smoke failure must run only when the smoke step fails"
             )
+        code = _step_code(failure_step)
+        if 'if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then' not in code:
+            errors.append(
+                "workflow: Roll back on smoke failure must verify Helm revision ownership before rollback"
+            )
+        if 'if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then' not in code:
+            errors.append(
+                "workflow: Roll back on smoke failure must verify migration compatibility before rollback"
+            )
         for fragment in (
             'if [ -z "${APP_ROLLBACK_REVISION:-}" ]',
             'if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]',
@@ -609,7 +986,7 @@ def check_workflow_text(text: str) -> List[str]:
             'kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-relay" --timeout=5m',
             "exit 1",
         ):
-            if fragment not in step:
+            if fragment not in code:
                 errors.append(
                     f"workflow: Roll back on smoke failure is missing {fragment}"
                 )
@@ -618,10 +995,7 @@ def check_workflow_text(text: str) -> List[str]:
                 "workflow: Roll back on smoke failure must run after Post-deploy smoke"
             )
 
-    cleanup_step = re.search(
-        r"(?ms)^      - name: Clean up runner secret files\s*$.*?(?=^      - name: |\Z)",
-        text,
-    )
+    cleanup_step = _find_step(text, "Clean up runner secret files")
     if cleanup_step is None:
         errors.append("workflow: Clean up runner secret files step is required")
     else:
@@ -630,7 +1004,8 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: Clean up runner secret files must use if: always()"
             )
-        if "rm -f" not in step:
+        code = _step_code(cleanup_step)
+        if "rm -f" not in code:
             errors.append(
                 "workflow: Clean up runner secret files must use rm -f"
             )
@@ -639,7 +1014,7 @@ def check_workflow_text(text: str) -> List[str]:
             "stratum.tfplan",
             "stratum-tf-outputs.json",
         ):
-            if f'"$RUNNER_TEMP/{name}"' not in step:
+            if f'"$RUNNER_TEMP/{name}"' not in code:
                 errors.append(
                     f"workflow: Clean up runner secret files must remove {name}"
                 )

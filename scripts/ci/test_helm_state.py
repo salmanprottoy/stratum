@@ -1,0 +1,98 @@
+import contextlib
+import io
+import json
+import unittest
+
+import helm_state
+
+
+def run_cli(args, stdin: str = ""):
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    old_stdin = helm_state.sys.stdin
+    helm_state.sys.stdin = io.StringIO(stdin)
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = helm_state.main(args)
+    finally:
+        helm_state.sys.stdin = old_stdin
+    return code, stdout.getvalue().strip(), stderr.getvalue()
+
+
+class HelmStateTest(unittest.TestCase):
+    def test_release_live_only_for_deployed_release(self) -> None:
+        releases = [
+            {"name": "other", "status": "deployed"},
+            {"name": "stratum", "status": "failed"},
+        ]
+        self.assertFalse(helm_state.release_live(releases, "stratum"))
+        releases[-1]["status"] = "deployed"
+        self.assertTrue(helm_state.release_live(releases, "stratum"))
+
+    def test_release_live_rejects_invalid_shape(self) -> None:
+        with self.assertRaises(ValueError):
+            helm_state.release_live({"name": "stratum"}, "stratum")
+
+    def test_deployed_revision_requires_exactly_one_deployed_entry(self) -> None:
+        history = [
+            {"revision": 1, "status": "superseded"},
+            {"revision": 2, "status": "deployed"},
+        ]
+        self.assertEqual(2, helm_state.deployed_revision(history))
+        with self.assertRaises(ValueError):
+            helm_state.deployed_revision(
+                [
+                    {"revision": 1, "status": "deployed"},
+                    {"revision": 2, "status": "deployed"},
+                ]
+            )
+
+    def test_latest_revision_uses_highest_valid_revision(self) -> None:
+        history = [
+            {"revision": 1, "status": "superseded"},
+            {"revision": 3, "status": "pending-upgrade"},
+            {"revision": "bad", "status": "failed"},
+        ]
+        self.assertEqual(3, helm_state.latest_revision(history))
+        with self.assertRaises(ValueError):
+            helm_state.latest_revision([])
+
+    def test_migration_state_handles_null_empty_versions_and_unknown(self) -> None:
+        cases = (
+            ('{"msg":"migrations applied","versions":["0001_init"]}\n', "true"),
+            ('{"msg":"migrations applied","versions":[]}\n', "false"),
+            ('{"msg":"migrations applied","versions":null}\n', "false"),
+            ('{"msg":"migrations applied","versions":"bad"}\n', "unknown"),
+            ("not json\n", "unknown"),
+            ('{"msg":"other","versions":["0001_init"]}\n', "unknown"),
+            ("", "unknown"),
+        )
+        for logs, expected in cases:
+            with self.subTest(logs=logs):
+                self.assertEqual(expected, helm_state.migration_state(logs.splitlines()))
+
+    def test_cli_migration_state(self) -> None:
+        code, out, err = run_cli(
+            ["migration-state"],
+            '{"msg":"migrations applied","versions":null}\n',
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("false", out)
+
+    def test_cli_invalid_release_list_fails(self) -> None:
+        code, out, err = run_cli(["release-live", "--release", "stratum"], "{bad")
+        self.assertEqual(1, code)
+        self.assertEqual("", out)
+        self.assertIn("invalid JSON", err)
+
+    def test_cli_latest_revision(self) -> None:
+        code, out, err = run_cli(
+            ["latest-revision"],
+            json.dumps([{"revision": 4, "status": "deployed"}]),
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("4", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

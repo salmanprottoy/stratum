@@ -244,7 +244,39 @@ jobs:
             --terraform-output "$RUNNER_TEMP/stratum-tf-outputs.json" \
             --output "$RUNNER_TEMP/stratum-aks-values.json"
 
+      - name: Reserve job time for smoke and recovery
+        env:
+          RUN_STARTED_AT: ${{ github.run_started_at }}
+        run: |
+          set -euo pipefail
+          started="$(date -u -d "$RUN_STARTED_AT" +%s)"
+          now="$(date -u +%s)"
+          remaining=$(( 3600 - (now - started) ))
+          if [ "$remaining" -lt 2100 ]; then
+            echo "::error::fewer than 35 minutes remain in the 60-minute deploy job; refusing to deploy without smoke and recovery time" >&2
+            exit 1
+          fi
+
+      - name: Record application release state
+        run: |
+          set -euo pipefail
+          APP_RELEASE_LIVE_BEFORE_DEPLOY="$(helm list --all -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py release-live --release "$RELEASE_NAME")"
+          echo "APP_RELEASE_LIVE_BEFORE_DEPLOY=$APP_RELEASE_LIVE_BEFORE_DEPLOY" >> "$GITHUB_ENV"
+          if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ]; then
+            APP_ROLLBACK_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py deployed-revision)"
+            if ! [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
+              echo "error: could not resolve the live application rollback revision" >&2
+              exit 1
+            fi
+            helm get manifest "$RELEASE_NAME" -n "$NAMESPACE" --revision "$APP_ROLLBACK_REVISION" >/dev/null
+            echo "APP_ROLLBACK_REVISION=$APP_ROLLBACK_REVISION" >> "$GITHUB_ENV"
+          else
+            echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"
+          fi
+
       - name: Deploy chart
+        id: deploy_chart
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
@@ -254,6 +286,96 @@ jobs:
             -f "$RUNNER_TEMP/stratum-aks-values.json" \
             --atomic \
             --timeout 15m
+          APP_DEPLOYED_REVISION=unknown
+          if APP_DEPLOYED_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py latest-revision)" && [[ "$APP_DEPLOYED_REVISION" =~ ^[0-9]+$ ]]; then
+            if [ "$APP_RELEASE_LIVE_BEFORE_DEPLOY" = "true" ] && [ "$APP_DEPLOYED_REVISION" != "$((APP_ROLLBACK_REVISION + 1))" ]; then
+              APP_DEPLOYED_REVISION=unknown
+              echo "::warning::deployed Helm revision does not follow the pre-deploy baseline; automatic rollback will be skipped"
+            fi
+          else
+            APP_DEPLOYED_REVISION=unknown
+            echo "::warning::could not record the deployed Helm revision; automatic rollback will be skipped"
+          fi
+          echo "APP_DEPLOYED_REVISION=$APP_DEPLOYED_REVISION" >> "$GITHUB_ENV"
+          APP_MIGRATIONS_APPLIED=unknown
+          if MIGRATE_LOGS="$(kubectl -n "$NAMESPACE" logs "job/${RELEASE_NAME}-stratum-migrate" 2>/dev/null)"; then
+            if ! APP_MIGRATIONS_APPLIED="$(printf '%s\n' "$MIGRATE_LOGS" | python3 scripts/ci/helm_state.py migration-state)" || [ -z "$APP_MIGRATIONS_APPLIED" ]; then
+              APP_MIGRATIONS_APPLIED=unknown
+            fi
+          fi
+          echo "APP_MIGRATIONS_APPLIED=$APP_MIGRATIONS_APPLIED" >> "$GITHUB_ENV"
+
+      - name: Post-deploy smoke
+        id: smoke
+        timeout-minutes: 12
+        env:
+          API_KEY: ${{ secrets.SEED_API_KEY }}
+        run: |
+          set -euo pipefail
+          kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE_NAME}-stratum-api" 18080:8080 \
+            >"$RUNNER_TEMP/aks-smoke-api-port-forward.log" 2>&1 &
+          API_PID=$!
+          kubectl -n observability port-forward svc/jaeger 16686:16686 \
+            >"$RUNNER_TEMP/aks-smoke-jaeger-port-forward.log" 2>&1 &
+          JAEGER_PID=$!
+          trap 'kill "$API_PID" "$JAEGER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:16686/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --max-time 5 http://127.0.0.1:16686/ >/dev/null
+          API_URL=http://127.0.0.1:18080 \
+            JAEGER_URL=http://127.0.0.1:16686 \
+            API_KEY="$API_KEY" \
+            bash scripts/smoke.sh
+
+      - name: Roll back on smoke failure
+        if: failure() && steps.smoke.outcome == 'failure'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_ROLLBACK_REVISION:-}" ]; then
+            echo "error: APP_ROLLBACK_REVISION is not set; inspect helm history and roll back manually" >&2
+            exit 1
+          fi
+          if ! [[ "${APP_DEPLOYED_REVISION:-}" =~ ^[0-9]+$ ]]; then
+            echo "error: deployed revision is unknown; refusing automatic rollback; inspect helm history" >&2
+            exit 1
+          fi
+          if ! CURRENT_APP_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py latest-revision)"; then
+            echo "error: cannot read the current Helm release revision; refusing automatic rollback" >&2
+            exit 1
+          fi
+          if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then
+            echo "error: Helm release revision changed from $APP_DEPLOYED_REVISION to ${CURRENT_APP_REVISION:-unknown}; refusing to overwrite another operator's release" >&2
+            exit 1
+          fi
+          if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
+            if [ "${APP_MIGRATIONS_APPLIED:-unknown}" != "false" ]; then
+              echo "error: migrations were applied or could not be confirmed; verify schema compatibility and roll back manually" >&2
+              exit 1
+            fi
+            helm rollback "$RELEASE_NAME" "$APP_ROLLBACK_REVISION" -n "$NAMESPACE" --wait --timeout 10m
+            helm status "$RELEASE_NAME" -n "$NAMESPACE" >/dev/null
+            kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-api" --timeout=5m
+            kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-relay" --timeout=5m
+          elif [ "$APP_ROLLBACK_REVISION" = "uninstall" ]; then
+            helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" --wait --timeout 10m
+          else
+            echo "error: unsupported APP_ROLLBACK_REVISION value: $APP_ROLLBACK_REVISION" >&2
+            exit 1
+          fi
+          echo "::error::Post-deploy smoke failed; the application release used the verified rollback path."
+          exit 1
 
       - name: Verify observability
         run: |
@@ -310,73 +432,21 @@ jobs:
             --release "$RELEASE_NAME" \
             --namespace "$NAMESPACE" \
             --observability-release stratum-observability \
-            --observability-namespace observability)"
+            --observability-namespace observability \
+            --app-was-live "$APP_RELEASE_LIVE_BEFORE_DEPLOY")"
           printf '%s\n' "$ROLLBACK_SUMMARY" | tee -a "$GITHUB_STEP_SUMMARY"
-          APP_ROLLBACK_REVISION="$(printf '%s\n' "$ROLLBACK_SUMMARY" | sed -n 's/^app_rollback_revision=//p')"
+          SUMMARY_APP_ROLLBACK_REVISION="$(printf '%s\n' "$ROLLBACK_SUMMARY" | sed -n 's/^app_rollback_revision=//p')"
           OBSERVABILITY_ROLLBACK_REVISION="$(printf '%s\n' "$ROLLBACK_SUMMARY" | sed -n 's/^observability_rollback_revision=//p')"
+          if [ "$SUMMARY_APP_ROLLBACK_REVISION" != "${APP_ROLLBACK_REVISION:-}" ]; then
+            echo "error: rollback target changed since the pre-deploy baseline" >&2
+            exit 1
+          fi
           if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
             helm get manifest "$RELEASE_NAME" -n "$NAMESPACE" --revision "$APP_ROLLBACK_REVISION" >/dev/null
-            echo "APP_ROLLBACK_REVISION=$APP_ROLLBACK_REVISION" >> "$GITHUB_ENV"
-          else
-            echo "APP_ROLLBACK_REVISION=uninstall" >> "$GITHUB_ENV"
           fi
           if [[ "$OBSERVABILITY_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
             helm get manifest stratum-observability -n observability --revision "$OBSERVABILITY_ROLLBACK_REVISION" >/dev/null
           fi
-
-      - name: Post-deploy smoke
-        id: smoke
-        env:
-          API_KEY: ${{ secrets.SEED_API_KEY }}
-        run: |
-          set -euo pipefail
-          kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE_NAME}-stratum-api" 18080:8080 \
-            >"$RUNNER_TEMP/aks-smoke-api-port-forward.log" 2>&1 &
-          API_PID=$!
-          kubectl -n observability port-forward svc/jaeger 16686:16686 \
-            >"$RUNNER_TEMP/aks-smoke-jaeger-port-forward.log" 2>&1 &
-          JAEGER_PID=$!
-          trap 'kill "$API_PID" "$JAEGER_PID" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS --max-time 5 http://127.0.0.1:18080/readyz >/dev/null
-          for _ in $(seq 1 30); do
-            if curl -fsS --max-time 5 http://127.0.0.1:16686/ >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS --max-time 5 http://127.0.0.1:16686/ >/dev/null
-          API_URL=http://127.0.0.1:18080 \
-            JAEGER_URL=http://127.0.0.1:16686 \
-            API_KEY="$API_KEY" \
-            bash scripts/smoke.sh
-
-      - name: Roll back on smoke failure
-        if: failure() && steps.smoke.outcome == 'failure'
-        run: |
-          set -euo pipefail
-          if [ -z "${APP_ROLLBACK_REVISION:-}" ]; then
-            echo "error: APP_ROLLBACK_REVISION is not set; inspect helm history and roll back manually" >&2
-            exit 1
-          fi
-          if [[ "$APP_ROLLBACK_REVISION" =~ ^[0-9]+$ ]]; then
-            helm rollback "$RELEASE_NAME" "$APP_ROLLBACK_REVISION" -n "$NAMESPACE" --wait --timeout 10m
-            helm status "$RELEASE_NAME" -n "$NAMESPACE" >/dev/null
-            kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-api" --timeout=5m
-            kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-stratum-relay" --timeout=5m
-          elif [ "$APP_ROLLBACK_REVISION" = "uninstall" ]; then
-            helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" --wait --timeout 10m
-          else
-            echo "error: unsupported APP_ROLLBACK_REVISION value: $APP_ROLLBACK_REVISION" >&2
-            exit 1
-          fi
-          echo "::error::Post-deploy smoke failed; the application release used the verified rollback path."
-          exit 1
 
       - name: Clean up runner secret files
         if: always()
