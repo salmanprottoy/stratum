@@ -55,6 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "DEPLOY_JOB_STARTED_AT=$(date -u +%s)" >> "$GITHUB_ENV"
+          echo "DEPLOY_RELEASE_MARKER=deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -163,6 +164,8 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.18.4
 
       - name: Build and push images
         run: |
@@ -271,7 +274,7 @@ jobs:
           set -euo pipefail
           job_limit=120
           deploy_limit=35
-          smoke_limit=12
+          smoke_limit=20
           rollback_limit=25
           cleanup_margin=3
           reserve=$(( deploy_limit + smoke_limit + rollback_limit + cleanup_margin ))
@@ -293,6 +296,7 @@ jobs:
             --create-namespace \
             -f infra/helm/stratum/values-aks.yaml \
             -f "$RUNNER_TEMP/stratum-aks-values.json" \
+            --description "$DEPLOY_RELEASE_MARKER" \
             --atomic \
             --timeout 15m)"
           printf '%s\n' "$UPGRADE_OUTPUT"
@@ -308,12 +312,25 @@ jobs:
           fi
           echo "APP_DEPLOYED_REVISION=$APP_DEPLOYED_REVISION" >> "$GITHUB_ENV"
           APP_MIGRATIONS_APPLIED=unknown
-          MIGRATE_LOGS=""
+          MIGRATE_LOGS_FILE="$RUNNER_TEMP/stratum-migrate-logs.txt"
+          : > "$MIGRATE_LOGS_FILE"
           MIGRATE_STATUS=0
-          if ! MIGRATE_LOGS="$(kubectl -n "$NAMESPACE" logs "job/${RELEASE_NAME}-stratum-migrate" 2>/dev/null)"; then
+          MIGRATE_PODS=""
+          if ! MIGRATE_PODS="$(kubectl -n "$NAMESPACE" get pods -l "job-name=${RELEASE_NAME}-stratum-migrate" -o name 2>/dev/null)"; then
             MIGRATE_STATUS=1
           fi
-          if ! APP_MIGRATIONS_APPLIED="$(printf '%s\n' "$MIGRATE_LOGS" | python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS")"; then
+          if [ -z "$MIGRATE_PODS" ]; then
+            MIGRATE_STATUS=1
+          else
+            while IFS= read -r pod; do
+              [ -n "$pod" ] || continue
+              printf '%s\n' '---stratum-migrate-pod---' >> "$MIGRATE_LOGS_FILE"
+              if ! kubectl -n "$NAMESPACE" logs --request-timeout=10s "$pod" 2>/dev/null >> "$MIGRATE_LOGS_FILE"; then
+                MIGRATE_STATUS=1
+              fi
+            done <<< "$MIGRATE_PODS"
+          fi
+          if ! APP_MIGRATIONS_APPLIED="$(python3 scripts/ci/helm_state.py migration-record --status "$MIGRATE_STATUS" < "$MIGRATE_LOGS_FILE")"; then
             APP_MIGRATIONS_APPLIED=unknown
           fi
           if [ -z "$APP_MIGRATIONS_APPLIED" ]; then
@@ -323,7 +340,7 @@ jobs:
 
       - name: Post-deploy smoke
         id: smoke
-        timeout-minutes: 12
+        timeout-minutes: 20
         env:
           API_KEY: ${{ secrets.SEED_API_KEY }}
         run: |
@@ -368,8 +385,12 @@ jobs:
             exit 1
           fi
           check_owned_revision() {
-            if ! CURRENT_APP_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py latest-revision)"; then
-              echo "error: cannot read the current Helm release revision; refusing automatic rollback" >&2
+            if [ -z "${DEPLOY_RELEASE_MARKER:-}" ]; then
+              echo "error: deployment marker is missing; refusing automatic rollback" >&2
+              exit 1
+            fi
+            if ! CURRENT_APP_REVISION="$(helm history "$RELEASE_NAME" -n "$NAMESPACE" -o json | python3 scripts/ci/helm_state.py owned-revision --revision "$APP_DEPLOYED_REVISION" --marker "$DEPLOY_RELEASE_MARKER")"; then
+              echo "error: cannot confirm the current Helm release is the one deployed by this run; refusing automatic rollback" >&2
               exit 1
             fi
             if [ "$CURRENT_APP_REVISION" != "$APP_DEPLOYED_REVISION" ]; then
@@ -477,5 +498,6 @@ jobs:
             "$RUNNER_TEMP/stratum-aks-values.json" \
             "$RUNNER_TEMP/stratum.tfplan" \
             "$RUNNER_TEMP/stratum-tf-outputs.json" \
+            "$RUNNER_TEMP/stratum-migrate-logs.txt" \
             "$RUNNER_TEMP/stratum-app-history.json" \
             "$RUNNER_TEMP/stratum-observability-history.json"

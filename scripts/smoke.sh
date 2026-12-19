@@ -100,6 +100,6 @@ print("   spans:", ", ".join(sorted(spans)))
   fi
   sleep 1
 done
-[ "$TRACE_OK" = "1" ] || { echo "no complete trace for $DOCUMENT_ID after 20s"; exit 1; }
+[ "$TRACE_OK" = "1" ] || { echo "no complete trace for $DOCUMENT_ID after 20 attempts"; exit 1; }
 
 echo "smoke passed"

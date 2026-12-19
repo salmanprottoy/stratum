@@ -42,8 +42,9 @@ The repository has these assets:
   pushes both images, applies Terraform with remote state,   installs the observability stack and KEDA, and deploys the chart. It records
   the pre-deploy release state, parses the deployed revision from the Helm
   upgrade output, runs a post-deploy smoke test through port-forwards, and
-  guards automatic recovery by revision ownership (re-checked immediately
-  before each Helm mutation), migration state and a compute-validated job time
+  guards automatic recovery by deployment-marker and revision ownership
+  (re-checked immediately before each Helm mutation), migration state and a
+  compute-validated job time
   budget. Helm has no compare-and-set operation, so operators must freeze
   concurrent release changes during recovery. After smoke passes it checks the
   Helm rollback path. It has not run against Azure.
@@ -1012,7 +1013,7 @@ to fix an application error.
 |---|---|---|
 | Values are wrong and the first install fails | `--atomic` already removed the release. Fix the values and install again | Database rows from the failed hook may remain |
 | Values are wrong during an upgrade | `--atomic` already rolled back to the previous revision. Fix the values and upgrade again | Database rows from the failed hook may remain |
-| The post-deploy smoke fails | The workflow verifies release ownership and migration state, then rolls back the baseline revision or uninstalls a first install or non-live release and fails. It refuses automatic rollback if the revision changed or migrations changed or are unknown; check the result and use 11.1 | Smoke documents remain |
+| The post-deploy smoke fails | The workflow verifies deployment-marker and revision ownership, then rolls back the baseline revision or uninstalls a first install or non-live release and fails. It refuses automatic Helm rollback of an existing release if migrations changed or are unknown; check the result and use 11.1 | Smoke documents remain |
 | The new application revision is bad | Roll back the Helm release | None |
 | The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
@@ -1023,18 +1024,19 @@ to fix an application error.
 ### 11.1 Roll back the application
 
 Before deploying, the workflow records whether the application release was
-live and its rollback baseline, or `uninstall` when no release was live. If
-post-deploy smoke fails, it verifies that the current Helm revision is still
-the revision it deployed and re-checks ownership immediately before each Helm
-mutation. Helm has no compare-and-set operation, so operators must freeze
-concurrent deploys, rollbacks and uninstalls of the release during recovery
-and coordinate through the shared `deploy-aks` workflow concurrency group; the
-re-check narrows the race but cannot eliminate it. For an upgrade, it refuses
-automatic rollback when the migrate hook applied migrations or the migration
-state is unknown. It otherwise runs the baseline rollback or uninstalls a
-first install or non-live release, then fails the job. Smoke failure does not
-guarantee the previous release was restored; inspect the recovery step and
-history. After smoke passes, `Check rollback path`
+live and its rollback baseline, or `uninstall` when no release was live. It
+also gives the Helm release a unique deployment marker for that run. If
+post-deploy smoke fails, it verifies that the current Helm revision and
+deployment marker still belong to this run and re-checks ownership immediately
+before each Helm mutation. Helm has no compare-and-set operation, so operators
+must freeze concurrent deploys, rollbacks and uninstalls of the release during
+recovery and coordinate through the shared `deploy-aks` workflow concurrency
+group; the re-check narrows the race but cannot eliminate it. For an upgrade,
+it refuses automatic Helm rollback when the migrate hook applied migrations or
+the migration state is unknown. It otherwise runs the baseline rollback or
+uninstalls a first install or non-live release after confirming ownership, then
+fails the job. Smoke failure does not guarantee the previous release was
+restored; inspect the recovery step and history. After smoke passes, `Check rollback path`
 validates both histories with the recorded live-before state, compares the
 application target to the pre-deploy baseline, verifies the previous
 manifests, and writes the summary. For the manual path, inspect the history

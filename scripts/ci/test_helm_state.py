@@ -47,30 +47,94 @@ class HelmStateTest(unittest.TestCase):
                     {"revision": 2, "status": "deployed"},
                 ]
             )
+        with self.assertRaises(ValueError):
+            helm_state.deployed_revision(
+                [
+                    {"revision": 2, "status": "deployed"},
+                    {"revision": "bad", "status": "failed"},
+                ]
+            )
 
     def test_latest_revision_uses_highest_valid_revision(self) -> None:
         history = [
             {"revision": 1, "status": "superseded"},
             {"revision": 3, "status": "pending-upgrade"},
-            {"revision": "bad", "status": "failed"},
         ]
         self.assertEqual(3, helm_state.latest_revision(history))
         with self.assertRaises(ValueError):
             helm_state.latest_revision([])
+        with self.assertRaises(ValueError):
+            helm_state.latest_revision(
+                [
+                    {"revision": 3, "status": "deployed"},
+                    {"revision": "bad", "status": "failed"},
+                ]
+            )
+
+    def test_owned_revision_requires_matching_revision_marker_and_state(self) -> None:
+        history = [
+            {
+                "revision": 1,
+                "status": "superseded",
+                "description": "Install complete",
+            },
+            {
+                "revision": 2,
+                "status": "deployed",
+                "description": "deploy-42-1",
+            },
+        ]
+        self.assertEqual(2, helm_state.owned_revision(history, 2, "deploy-42-1"))
+        with self.assertRaises(ValueError):
+            helm_state.owned_revision(history, 1, "deploy-42-1")
+        with self.assertRaises(ValueError):
+            helm_state.owned_revision(history, 2, "deploy-other-1")
+        with self.assertRaises(ValueError):
+            helm_state.owned_revision(
+                [{"revision": 2, "status": "pending-upgrade", "description": "deploy-42-1"}],
+                2,
+                "deploy-42-1",
+            )
+        with self.assertRaises(ValueError):
+            helm_state.owned_revision(history, 2, "")
 
     def test_migration_state_handles_null_empty_versions_and_unknown(self) -> None:
         cases = (
             ('{"msg":"migrations applied","versions":["0001_init"]}\n', "true"),
             ('{"msg":"migrations applied","versions":[]}\n', "false"),
             ('{"msg":"migrations applied","versions":null}\n', "false"),
+            ('{"msg":"migrations applied"}\n', "unknown"),
             ('{"msg":"migrations applied","versions":"bad"}\n', "unknown"),
             ("not json\n", "unknown"),
             ('{"msg":"other","versions":["0001_init"]}\n', "unknown"),
             ("", "unknown"),
+            (
+                '{"msg":"migrations applied","versions":["0001_init"]}\n'
+                '{"msg":"migrations applied","versions":[]}\n',
+                "unknown",
+            ),
         )
         for logs, expected in cases:
             with self.subTest(logs=logs):
                 self.assertEqual(expected, helm_state.migration_state(logs.splitlines()))
+
+    def test_migration_record_aggregates_each_pod_attempt(self) -> None:
+        sep = helm_state.POD_LOG_SEPARATOR
+        noop = '{"msg":"migrations applied","versions":[]}'
+        applied = '{"msg":"migrations applied","versions":["0001_init"]}'
+        self.assertEqual("false", helm_state.migration_record([sep, noop], 0))
+        self.assertEqual(
+            "false", helm_state.migration_record([sep, noop, sep, noop], 0)
+        )
+        self.assertEqual(
+            "unknown", helm_state.migration_record([sep, applied, sep, noop], 0)
+        )
+        self.assertEqual(
+            "unknown", helm_state.migration_record([sep, noop, sep, "not json"], 0)
+        )
+        self.assertEqual(
+            "unknown", helm_state.migration_record([sep, noop], 1)
+        )
 
     def test_upgrade_revision_parses_table_and_json(self) -> None:
         table = (
@@ -132,6 +196,36 @@ class HelmStateTest(unittest.TestCase):
         )
         self.assertEqual(0, code, err)
         self.assertEqual("4", out)
+
+    def test_cli_owned_revision(self) -> None:
+        history = [
+            {"revision": 4, "status": "deployed", "description": "deploy-7-2"}
+        ]
+        code, out, err = run_cli(
+            [
+                "owned-revision",
+                "--revision",
+                "4",
+                "--marker",
+                "deploy-7-2",
+            ],
+            json.dumps(history),
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("4", out)
+        code, out, err = run_cli(
+            [
+                "owned-revision",
+                "--revision",
+                "4",
+                "--marker",
+                "deploy-other-1",
+            ],
+            json.dumps(history),
+        )
+        self.assertEqual(1, code)
+        self.assertEqual("", out)
+        self.assertIn("marker", err)
 
 
 if __name__ == "__main__":
