@@ -85,8 +85,18 @@ has the one-time bootstrap and the manual `deploy` workflow. The workflow
 builds and pushes both images to ACR, plans and applies Terraform with remote
 state, installs the observability stack, installs KEDA 2.21.1, and deploys the
 chart with an atomic Helm release. It uses GitHub OIDC and the `aks`
-environment; there is no static Azure credential. The workflow has not run
-against Azure yet. The manual break-glass path is
+environment; there is no static Azure credential. Terraform adds a monthly
+subscription budget alert, a `CanNotDelete` lock on the application resource
+group, and `prevent_destroy` lifecycles for data services; the bootstrap locks
+the state resource group and enables state blob versioning and soft delete.
+After deploy, the workflow runs a bounded post-deploy smoke test through
+port-forwards, then checks the Helm rollback path. If smoke fails, it verifies
+the release marker and revision, never automatically rolls back an existing
+release because schema compatibility with the baseline cannot be confirmed
+after an earlier failed upgrade, and uninstalls only a first install or
+non-live release that deployed the expected baseline revision after re-checking
+ownership. The deploy step uses `--atomic`, which can still roll back a failed
+upgrade before smoke. The workflow has not run against Azure yet. The manual break-glass path is
 [`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
 
 The observability chart in `infra/observability` deploys the OpenTelemetry
