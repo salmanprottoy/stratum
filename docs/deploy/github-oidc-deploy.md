@@ -37,8 +37,9 @@ The job:
    the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 8. Renders a private values overlay from the Terraform outputs and environment
-   secrets. Before deploying, it reserves at least 35 minutes of the 60-minute
-   job for smoke and recovery, records whether the application release was live
+   secrets. A first step records the job start epoch for the time budget. Before
+   deploying, it reserves at least 55 minutes of the 90-minute job for the chart
+   upgrade, smoke and recovery, records whether the application release was live
    and deployed before this deploy, and records the baseline rollback target
    (the current deployed revision, or `uninstall` when no release was live) and
    verifies that target manifest.

@@ -15,7 +15,7 @@ jobs:
     name: deploy to AKS
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     environment:
       name: aks
     permissions:
@@ -51,6 +51,11 @@ jobs:
       LLM_MODEL: ${{ vars.LLM_MODEL }}
       OTEL_ENDPOINT: ${{ vars.OTEL_ENDPOINT }}
     steps:
+      - name: Record job start time
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_JOB_STARTED_AT=$(date -u +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check required configuration
@@ -245,15 +250,13 @@ jobs:
             --output "$RUNNER_TEMP/stratum-aks-values.json"
 
       - name: Reserve job time for smoke and recovery
-        env:
-          RUN_STARTED_AT: ${{ github.run_started_at }}
         run: |
           set -euo pipefail
-          started="$(date -u -d "$RUN_STARTED_AT" +%s)"
+          started="${DEPLOY_JOB_STARTED_AT:?job start timestamp is missing}"
           now="$(date -u +%s)"
-          remaining=$(( 3600 - (now - started) ))
-          if [ "$remaining" -lt 2100 ]; then
-            echo "::error::fewer than 35 minutes remain in the 60-minute deploy job; refusing to deploy without smoke and recovery time" >&2
+          remaining=$(( 5400 - (now - started) ))
+          if [ "$remaining" -lt 3300 ]; then
+            echo "::error::fewer than 55 minutes remain in the 90-minute deploy job; refusing to deploy without upgrade, smoke and recovery time" >&2
             exit 1
           fi
 
@@ -276,7 +279,7 @@ jobs:
 
       - name: Deploy chart
         id: deploy_chart
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: |
           set -euo pipefail
           helm upgrade --install "$RELEASE_NAME" infra/helm/stratum \
@@ -340,7 +343,7 @@ jobs:
 
       - name: Roll back on smoke failure
         if: failure() && steps.smoke.outcome == 'failure'
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           set -euo pipefail
           if [ -z "${APP_ROLLBACK_REVISION:-}" ]; then

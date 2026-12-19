@@ -439,6 +439,15 @@ class BootstrapSafetyTest(unittest.TestCase):
         errors = check_deploy_safety.check_bootstrap_text(wrong_days)
         self.assertTrue(any("--delete-retention-days" in error for error in errors), errors)
 
+        later_command = original.replace(
+            "  --enable-delete-retention true \\\n  --delete-retention-days 30 \\\n  --output none\n",
+            "  --enable-delete-retention true \\\n  --output none ; echo --delete-retention-days 30\n",
+            1,
+        )
+        self.assertNotEqual(later_command, original)
+        errors = check_deploy_safety.check_bootstrap_text(later_command)
+        self.assertTrue(any("--delete-retention-days" in error for error in errors), errors)
+
     def test_bootstrap_lock_lookup_failures_must_exit_nonzero(self) -> None:
         original = read(BOOTSTRAP)
         cases = (
@@ -794,6 +803,27 @@ class WorkflowSafetyTest(unittest.TestCase):
         )
         self.assertEqual([], check_deploy_safety.check_workflow_text(text))
 
+    def test_quoted_continue_on_error_true_is_rejected(self) -> None:
+        old = "        id: smoke\n"
+        for key in ('"continue-on-error"', "'continue-on-error'"):
+            for value in ("true", "True", "${{ true }}"):
+                with self.subTest(key=key, value=value):
+                    self.assertIn(old, read(WORKFLOW))
+                    text = read(WORKFLOW).replace(
+                        old,
+                        old + f"        {key}: {value}\n",
+                        1,
+                    )
+                    errors = check_deploy_safety.check_workflow_text(text)
+                    self.assertTrue(
+                        any(
+                            "Post-deploy smoke" in error
+                            and "continue-on-error" in error
+                            for error in errors
+                        ),
+                        errors,
+                    )
+
     def test_workflow_record_release_state_before_deploy(self) -> None:
         text = read(WORKFLOW)
         self.assertIn("      - name: Record application release state\n", text)
@@ -923,17 +953,68 @@ class WorkflowSafetyTest(unittest.TestCase):
 
     def test_workflow_has_job_time_reserve_and_step_limits(self) -> None:
         text = read(WORKFLOW)
-        self.assertIn("      - name: Reserve job time for smoke and recovery\n", text)
+        self.assertIn("    timeout-minutes: 90\n", text)
+        self.assertIn("      - name: Record job start time\n", text)
+        self.assertLess(
+            text.index("      - name: Record job start time\n"),
+            text.index("      - name: Reserve job time for smoke and recovery\n"),
+        )
         self.assertLess(
             text.index("      - name: Reserve job time for smoke and recovery\n"),
             text.index("      - name: Deploy chart\n"),
         )
+        reserve_start = text.index("      - name: Reserve job time for smoke and recovery\n")
+        reserve_end = text.index("      - name: ", reserve_start + 1)
+        reserve = text[reserve_start:reserve_end]
+        self.assertIn("3300", reserve)
+        self.assertIn("5400", reserve)
+        self.assertIn("DEPLOY_JOB_STARTED_AT", reserve)
+        deploy_start = text.index("      - name: Deploy chart\n")
+        deploy_end = text.index("      - name: ", deploy_start + 1)
+        self.assertIn("timeout-minutes: 35", text[deploy_start:deploy_end])
         smoke_start = text.index("      - name: Post-deploy smoke\n")
         smoke_end = text.index("      - name: ", smoke_start + 1)
         self.assertIn("timeout-minutes: 12", text[smoke_start:smoke_end])
         rollback_start = text.index("      - name: Roll back on smoke failure\n")
         rollback_end = text.index("      - name: ", rollback_start + 1)
-        self.assertIn("timeout-minutes: 20", text[rollback_start:rollback_end])
+        self.assertIn("timeout-minutes: 25", text[rollback_start:rollback_end])
+
+    def test_workflow_job_time_guards_fail_closed(self) -> None:
+        mutations = (
+            (
+                "      - name: Record job start time\n",
+                "      - name: Other start time\n",
+                "Record job start time",
+            ),
+            (
+                '          echo "DEPLOY_JOB_STARTED_AT=$(date -u +%s)" >> "$GITHUB_ENV"',
+                '          echo "DEPLOY_JOB_STARTED_AT=$(date -u -d "${{ github.run_started_at }}" +%s)" >> "$GITHUB_ENV"',
+                "run_started_at",
+            ),
+            (
+                'if [ "$remaining" -lt 3300 ]; then',
+                'if [ "$remaining" -lt 2100 ]; then',
+                "job budget",
+            ),
+            (
+                "        timeout-minutes: 35\n",
+                "        timeout-minutes: 20\n",
+                "Deploy chart",
+            ),
+            (
+                "        timeout-minutes: 25\n",
+                "        timeout-minutes: 20\n",
+                "Roll back on smoke failure",
+            ),
+        )
+        for old, new, expected in mutations:
+            with self.subTest(expected=expected):
+                self.assertIn(old, read(WORKFLOW))
+                text = read(WORKFLOW).replace(old, new, 1)
+                errors = check_deploy_safety.check_workflow_text(text)
+                self.assertTrue(
+                    any(expected in error for error in errors), errors
+                )
 
     def test_commented_out_workflow_safeguards_are_rejected(self) -> None:
         cases = (
@@ -1114,6 +1195,23 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertTrue(
             any("smoke.sh" in error for error in errors), errors
         )
+
+    def test_post_deploy_smoke_echo_does_not_count_as_running_script(self) -> None:
+        text = read(WORKFLOW).replace(
+            "          bash scripts/smoke.sh\n",
+            "          echo 'bash scripts/smoke.sh'\n",
+            1,
+        )
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(any("smoke.sh" in error for error in errors), errors)
+
+    def test_post_deploy_smoke_accepts_continued_command(self) -> None:
+        text = read(WORKFLOW).replace(
+            "          bash scripts/smoke.sh\n",
+            "          bash \\\n            scripts/smoke.sh\n",
+            1,
+        )
+        self.assertEqual([], check_deploy_safety.check_workflow_text(text))
 
     def test_post_deploy_smoke_uses_port_forwards_and_cleans_up(self) -> None:
         text = read(WORKFLOW).replace(
