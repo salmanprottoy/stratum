@@ -414,18 +414,13 @@ def _shell_code(text: str) -> str:
 
 
 def _logical_shell_lines(text: str) -> List[str]:
-    """Join shell line continuations and return non-empty executable lines."""
+    """Join shell continuations without changing meaningful whitespace."""
     result: List[str] = []
     current = ""
-    base_indent = ""
     for raw_line in _shell_code(text).splitlines():
         if not current:
-            stripped = raw_line.lstrip(" \t")
-            base_indent = raw_line[: len(raw_line) - len(stripped)]
-            current = stripped
+            current = raw_line.lstrip(" \t")
         else:
-            if raw_line.startswith(base_indent):
-                raw_line = raw_line[len(base_indent) :]
             current += raw_line
         if current.endswith("\\"):
             current = current[:-1]
@@ -434,7 +429,6 @@ def _logical_shell_lines(text: str) -> List[str]:
         if line:
             result.append(line)
         current = ""
-        base_indent = ""
     line = current.strip()
     if line:
         result.append(line)
@@ -541,6 +535,7 @@ def _command_substitutions(line: str) -> Iterator[str]:
     index = 0
     length = len(line)
     single = False
+    double = False
     escaped = False
     while index < length:
         char = line[index]
@@ -552,8 +547,12 @@ def _command_substitutions(line: str) -> Iterator[str]:
             escaped = True
             index += 1
             continue
-        if char == "'":
+        if char == "'" and not double:
             single = not single
+            index += 1
+            continue
+        if char == '"' and not single:
+            double = not double
             index += 1
             continue
         if (
@@ -932,7 +931,10 @@ def _require_commands(
 
 def check_workflow_text(text: str) -> List[str]:
     errors: List[str] = []
-    errors.extend(_curl_timeout_errors("workflow", text))
+    for step_match in re.finditer(r"(?ms)^      - .*?(?=^      - |\Z)", text):
+        script = _step_code(step_match)
+        if script:
+            errors.extend(_curl_timeout_errors("workflow", script))
 
     def step_timeout(step_match: Optional[re.Match[str]]) -> Optional[int]:
         if step_match is None:
