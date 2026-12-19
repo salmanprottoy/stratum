@@ -316,7 +316,7 @@ jobs:
           : > "$MIGRATE_LOGS_FILE"
           MIGRATE_STATUS=0
           MIGRATE_PODS=""
-          if ! MIGRATE_PODS="$(kubectl -n "$NAMESPACE" get pods -l "job-name=${RELEASE_NAME}-stratum-migrate" -o name 2>/dev/null)"; then
+          if ! MIGRATE_PODS="$(kubectl -n "$NAMESPACE" get pods --request-timeout=10s -l "job-name=${RELEASE_NAME}-stratum-migrate" -o name 2>/dev/null)"; then
             MIGRATE_STATUS=1
           fi
           if [ -z "$MIGRATE_PODS" ]; then
