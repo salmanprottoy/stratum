@@ -156,6 +156,83 @@ func TestUploadRejectsOversizedAndEmptyFiles(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsWhenTheDocumentQuotaIsReached(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	docs.UploadQuota = domain.UploadQuota{MaxDocuments: 1}
+	tenantID := uuid.New()
+
+	firstCmd := command(tenantID, "first")
+	first, _, err := docs.Upload(context.Background(), firstCmd)
+	if err != nil {
+		t.Fatalf("first Upload: %v", err)
+	}
+	secondCmd := command(tenantID, "second")
+	secondCmd.IdempotencyKey = "key-2"
+	if _, _, err := docs.Upload(context.Background(), secondCmd); !errors.Is(err, domain.ErrUploadQuota) {
+		t.Fatalf("second Upload err = %v, want ErrUploadQuota", err)
+	}
+	if len(repo.Documents) != 1 || len(repo.Outbox) != 1 {
+		t.Fatalf("documents = %d, outbox = %d, want 1 and 1", len(repo.Documents), len(repo.Outbox))
+	}
+	if blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1 after compensating the rejected upload", blobs.ObjectCount())
+	}
+
+	replayCmd := command(tenantID, "first")
+	replayed, replayedFlag, err := docs.Upload(context.Background(), replayCmd)
+	if err != nil {
+		t.Fatalf("replay Upload: %v", err)
+	}
+	if !replayedFlag || replayed.ID != first.ID {
+		t.Fatalf("replay = %+v, %v; want %s", replayed, replayedFlag, first.ID)
+	}
+
+	conflictCmd := command(tenantID, "different")
+	if _, _, err := docs.Upload(context.Background(), conflictCmd); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("different replay err = %v, want ErrIdempotencyConflict", err)
+	}
+	if blobs.ObjectCount() != 1 {
+		t.Fatalf("blobs = %d, want 1 after conflicting replay", blobs.ObjectCount())
+	}
+}
+
+func TestUploadQuotaFreesAfterDelete(t *testing.T) {
+	docs, _, _ := newDocuments(t)
+	docs.UploadQuota = domain.UploadQuota{MaxDocuments: 1}
+	tenantID := uuid.New()
+
+	first, _, err := docs.Upload(context.Background(), command(tenantID, "first"))
+	if err != nil {
+		t.Fatalf("first Upload: %v", err)
+	}
+	if err := docs.Delete(context.Background(), tenantID, first.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	secondCmd := command(tenantID, "second")
+	secondCmd.IdempotencyKey = "key-2"
+	if _, _, err := docs.Upload(context.Background(), secondCmd); err != nil {
+		t.Fatalf("Upload after delete: %v", err)
+	}
+}
+
+func TestUploadRejectsWhenTheByteQuotaIsReached(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	docs.UploadQuota = domain.UploadQuota{MaxBytes: 4}
+	tenantID := uuid.New()
+
+	if _, _, err := docs.Upload(context.Background(), command(tenantID, "1234")); err != nil {
+		t.Fatalf("first Upload: %v", err)
+	}
+	secondCmd := command(tenantID, "5")
+	secondCmd.IdempotencyKey = "key-2"
+	if _, _, err := docs.Upload(context.Background(), secondCmd); !errors.Is(err, domain.ErrUploadQuota) {
+		t.Fatalf("second Upload err = %v, want ErrUploadQuota", err)
+	}
+	if len(repo.Documents) != 1 || blobs.ObjectCount() != 1 {
+		t.Fatalf("documents = %d, blobs = %d, want 1 and 1", len(repo.Documents), blobs.ObjectCount())
+	}
+}
+
 func TestUploadRequiresIdempotencyKey(t *testing.T) {
 	docs, _, _ := newDocuments(t)
 	cmd := command(uuid.New(), "data")

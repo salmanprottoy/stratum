@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -12,6 +12,7 @@ from pgvector.asyncpg import register_vector
 
 from .errors import PermanentError
 from .events import EVENT_TYPE, SCHEMA_VERSION
+from .spend import AI_SPEND_CAP_EXCEEDED
 
 
 @dataclass(frozen=True)
@@ -44,10 +45,13 @@ class Repository:
         await self.pool.close()
 
     async def claim(self, document_id: UUID, tenant_id: UUID) -> Claim:
-        """Move PENDING (or an expired PROCESSING lease) to PROCESSING.
+        """Move PENDING, an expired PROCESSING lease, or a cap-failed FAILED
+        document to PROCESSING.
 
         Only the worker that changes the row may process it. A fresh
-        PROCESSING row is another worker's job.
+        PROCESSING row is another worker's job. A document marked FAILED with
+        ai_spend_cap_exceeded can be reclaimed after the budget is restored so
+        an operator can resubmit its dead-lettered event.
         """
         async with self.pool.acquire() as connection:
             claimed = await connection.fetchval(
@@ -62,12 +66,15 @@ class Repository:
                         status = 'PENDING'
                         OR (status = 'PROCESSING'
                             AND processing_started_at < NOW() - make_interval(secs => $3))
+                        OR (status = 'FAILED'
+                            AND error_code = $4)
                    )
                 RETURNING id
                 """,
                 document_id,
                 tenant_id,
                 self.lease_seconds,
+                AI_SPEND_CAP_EXCEEDED,
             )
             if claimed is not None:
                 return Claim("claimed", "PROCESSING")
@@ -275,6 +282,70 @@ class Repository:
                         json.dumps(event),
                     )
                 return len(rows)
+
+    async def reserve_ai_spend(
+        self,
+        tenant_id: UUID,
+        period_start: date,
+        amount_micros: int,
+        cap_micros: int,
+    ) -> bool:
+        """Atomically reserve estimated spend if the month stays under cap."""
+        if amount_micros < 0 or cap_micros < 0:
+            raise ValueError("spend amounts must be non-negative")
+        if amount_micros == 0:
+            return True
+        if amount_micros > cap_micros:
+            return False
+        async with self.pool.acquire() as connection:
+            spent = await connection.fetchval(
+                """
+                INSERT INTO tenant_ai_spend
+                    (tenant_id, period_start, spent_microdollars)
+                SELECT $1::uuid, $2::date, $3::bigint
+                 WHERE $3::bigint <= $4::bigint
+                ON CONFLICT (tenant_id, period_start) DO UPDATE
+                   SET spent_microdollars = tenant_ai_spend.spent_microdollars
+                                            + EXCLUDED.spent_microdollars,
+                       updated_at = NOW()
+                 WHERE tenant_ai_spend.spent_microdollars
+                       + EXCLUDED.spent_microdollars <= $4
+                RETURNING spent_microdollars
+                """,
+                tenant_id,
+                period_start,
+                amount_micros,
+                cap_micros,
+            )
+        return spent is not None
+
+    async def settle_ai_spend(
+        self,
+        tenant_id: UUID,
+        period_start: date,
+        reserved_micros: int,
+        actual_micros: int,
+    ) -> None:
+        """Replace a reservation with the provider's actual token cost."""
+        if reserved_micros < 0 or actual_micros < 0:
+            raise ValueError("spend amounts must be non-negative")
+        if reserved_micros == 0 and actual_micros == 0:
+            return
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """
+                UPDATE tenant_ai_spend
+                   SET spent_microdollars = GREATEST(
+                           spent_microdollars - $3 + $4, 0
+                       ),
+                       updated_at = NOW()
+                 WHERE tenant_id = $1 AND period_start = $2
+                """,
+                tenant_id,
+                period_start,
+                reserved_micros,
+                actual_micros,
+            )
 
     async def fail(self, document_id: UUID, tenant_id: UUID, error_code: str) -> None:
         async with self.pool.acquire() as connection:

@@ -186,6 +186,8 @@ func writeUploadError(w http.ResponseWriter, err error) {
 		writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request", err.Error())
 	case errors.Is(err, domain.ErrTooLarge):
 		writeProblem(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Payload too large", "The upload exceeds the configured limit.")
+	case errors.Is(err, domain.ErrUploadQuota):
+		writeProblem(w, http.StatusTooManyRequests, "upload_quota_exceeded", "Upload quota exceeded", "The tenant has reached its configured upload quota.")
 	case errors.Is(err, domain.ErrIdempotencyConflict):
 		writeProblem(w, http.StatusUnprocessableEntity, "idempotency_conflict", "Idempotency conflict",
 			"This Idempotency-Key was already used with different content.")

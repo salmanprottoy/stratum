@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
+	"github.com/stratum-project/stratum/services/ingest-api/internal/embed"
 )
 
 // SearchMode selects which retrieval arms run.
@@ -48,8 +50,12 @@ type SearchRequest struct {
 
 // Search implements hybrid retrieval with Reciprocal Rank Fusion.
 type Search struct {
-	Repo     Repository
-	Embedder Embedder
+	Repo                  Repository
+	Embedder              Embedder
+	Spend                 AISpendStore
+	EmbeddingPriceMicros  int64
+	AIMonthlyBudgetMicros int64
+	Clock                 func() time.Time
 }
 
 // Query validates the request, retrieves both arms and fuses them.
@@ -87,9 +93,74 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 	var err error
 
 	if req.Mode != ModeText {
-		vectors, embedErr := s.Embedder.Embed(ctx, []string{req.Query})
+		price := s.EmbeddingPriceMicros
+		var reserved int64
+		var periodStart time.Time
+		if price > 0 {
+			estimatedTokens := len([]byte(req.Query))
+			if estimatedTokens < 1 {
+				estimatedTokens = 1
+			}
+			attempts := 1
+			if retrying, ok := s.Embedder.(RetryingEmbedder); ok {
+				if n := retrying.Attempts(); n > 1 {
+					attempts = n
+				}
+			}
+			reserved = reservationCostMicros(estimatedTokens, attempts, price)
+			if reserved > 0 {
+				if s.Spend == nil {
+					return nil, fmt.Errorf("ai spend store is not configured")
+				}
+				now := time.Now().UTC()
+				if s.Clock != nil {
+					now = s.Clock().UTC()
+				}
+				periodStart = monthStart(now)
+				allowed, reserveErr := s.Spend.ReserveAISpend(ctx, tenantID, periodStart, reserved, s.AIMonthlyBudgetMicros)
+				if reserveErr != nil {
+					return nil, fmt.Errorf("reserve ai spend: %w", reserveErr)
+				}
+				if !allowed {
+					return nil, domain.ErrAISpendCap
+				}
+			}
+		}
+
+		var vectors [][]float32
+		var usedTokens int
+		var embedErr error
+		if reporter, ok := s.Embedder.(UsageEmbedder); ok {
+			vectors, usedTokens, embedErr = reporter.EmbedWithUsage(ctx, []string{req.Query})
+		} else {
+			vectors, embedErr = s.Embedder.Embed(ctx, []string{req.Query})
+		}
 		if embedErr != nil {
+			if reserved > 0 {
+				actual := int64(0)
+				if embed.IsPermanent(embedErr) || embed.IsUnknownUsage(embedErr) {
+					actual = reserved
+				} else if usedTokens > 0 {
+					actual = tokenCostMicros(usedTokens, price)
+					if actual > reserved {
+						actual = reserved
+					}
+				}
+				_ = s.settleSpend(ctx, tenantID, periodStart, reserved, actual)
+			}
 			return nil, fmt.Errorf("embed query: %w", embedErr)
+		}
+		if reserved > 0 {
+			actual := reserved
+			if usedTokens > 0 {
+				actual = tokenCostMicros(usedTokens, price)
+				if actual > reserved {
+					actual = reserved
+				}
+			}
+			if settleErr := s.settleSpend(ctx, tenantID, periodStart, reserved, actual); settleErr != nil {
+				return nil, fmt.Errorf("settle ai spend: %w", settleErr)
+			}
 		}
 		if len(vectors) != 1 {
 			return nil, fmt.Errorf("embed query: provider returned %d vectors", len(vectors))
@@ -107,6 +178,15 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 	}
 
 	return Fuse(vectorHits, textHits, req.Limit), nil
+}
+
+func (s *Search) settleSpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, reserved, actual int64) error {
+	if reserved <= 0 || actual == reserved {
+		return nil
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.Spend.SettleAISpend(settleCtx, tenantID, periodStart, reserved, actual)
 }
 
 // Fuse merges ranked lists with Reciprocal Rank Fusion: each arm contributes

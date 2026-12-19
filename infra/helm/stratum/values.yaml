@@ -48,6 +48,17 @@ llm:
 otel:
   endpoint: ""
 
+limits:
+  rateLimitRequests: "600"
+  rateLimitWindow: 1m
+  tenantMaxDocuments: "1000"
+  tenantMaxStorageBytes: "1073741824"
+  aiMonthlyBudgetUsd: "10"
+  embeddingPricePerMillionTokens: "0.02"
+  llmInputPricePerMillionTokens: "0.15"
+  llmOutputPricePerMillionTokens: "0.60"
+  llmMaxOutputTokens: "500"
+
 api:
   replicas: 2
   resources:

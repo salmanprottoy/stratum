@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -64,6 +66,64 @@ type Embedder interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
 }
 
+// PermanentError marks a provider failure that a retry cannot fix. The
+// provider may already have billed the response, so callers keep the spend
+// reservation charged.
+type PermanentError struct {
+	Err error
+}
+
+func (e *PermanentError) Error() string {
+	if e == nil || e.Err == nil {
+		return "permanent embedding error"
+	}
+	return e.Err.Error()
+}
+
+func (e *PermanentError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsPermanent reports whether err is a permanent provider failure.
+func IsPermanent(err error) bool {
+	var permanent *PermanentError
+	return errors.As(err, &permanent)
+}
+
+func permanentf(format string, args ...any) error {
+	return &PermanentError{Err: fmt.Errorf(format, args...)}
+}
+
+// UnknownUsageError marks a provider failure where an attempt may have been
+// billed but its usage could not be read.
+type UnknownUsageError struct {
+	Err error
+}
+
+func (e *UnknownUsageError) Error() string {
+	if e == nil || e.Err == nil {
+		return "embedding provider usage is unknown"
+	}
+	return e.Err.Error()
+}
+
+func (e *UnknownUsageError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsUnknownUsage reports whether err may represent a billed provider attempt
+// with unknown token usage.
+func IsUnknownUsage(err error) bool {
+	var unknown *UnknownUsageError
+	return errors.As(err, &unknown)
+}
+
 // Fake produces stable vectors from SHA-256 so tests and €0 local runs work.
 type Fake struct {
 	Dim int
@@ -102,43 +162,80 @@ func fakeVector(text string, dim int) []float32 {
 
 // OpenAI calls an OpenAI-compatible /embeddings endpoint.
 type OpenAI struct {
-	BaseURL string
-	APIKey  string
-	Model   string
-	Dim     int
-	Client  *http.Client
+	BaseURL     string
+	APIKey      string
+	Model       string
+	Dim         int
+	Client      *http.Client
+	MaxAttempts int
+}
+
+// Attempts returns the maximum number of provider calls for one Embed call.
+func (o *OpenAI) Attempts() int {
+	if o.MaxAttempts > 0 {
+		return o.MaxAttempts
+	}
+	return 3
 }
 
 func (o *OpenAI) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vectors, _, err := o.EmbedWithUsage(ctx, texts)
+	return vectors, err
+}
+
+// EmbedWithUsage also returns the provider's reported token count when present.
+// It returns zero tokens when any attempt may have been billed but its usage
+// is unknown, so callers keep the full conservative reservation charged.
+func (o *OpenAI) EmbedWithUsage(ctx context.Context, texts []string) ([][]float32, int, error) {
 	if len(texts) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	body, err := json.Marshal(map[string]any{"model": o.Model, "input": texts})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	var billedTokens int
+	unknownUsage := false
+	for attempt := 0; attempt < o.Attempts(); attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				if unknownUsage {
+					return nil, 0, &UnknownUsageError{Err: ctx.Err()}
+				}
+				return nil, billedTokens, ctx.Err()
 			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
 			}
 		}
-		vectors, err := o.once(ctx, body)
+		vectors, tokens, ambiguous, err := o.once(ctx, body)
+		if ambiguous {
+			unknownUsage = true
+		}
+		if tokens > 0 {
+			billedTokens += tokens
+		}
 		if err == nil {
-			return vectors, nil
+			if unknownUsage {
+				return vectors, 0, nil
+			}
+			return vectors, billedTokens, nil
 		}
 		lastErr = err
+		if IsPermanent(err) {
+			break
+		}
 	}
-	return nil, lastErr
+	if unknownUsage {
+		return nil, 0, &UnknownUsageError{Err: lastErr}
+	}
+	return nil, billedTokens, lastErr
 }
 
-func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, error) {
+func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, int, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if o.APIKey != "" {
@@ -146,34 +243,66 @@ func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, error) {
 	}
 	resp, err := o.Client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, requestMayHaveBeenBilled(err), err
 	}
 	defer resp.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return nil, err
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			return nil, 0, true, err
+		}
+		return nil, 0, false, statusError(resp.StatusCode, nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("embedding provider status %d: %s", resp.StatusCode, string(payload))
+		return nil, 0, false, statusError(resp.StatusCode, payload)
 	}
 	var parsed struct {
 		Data []struct {
 			Embedding []float32 `json:"embedding"`
 			Index     int       `json:"index"`
 		} `json:"data"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+			TotalTokens  int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return nil, err
+		return nil, 0, true, &PermanentError{Err: err}
+	}
+	tokens := parsed.Usage.TotalTokens
+	if tokens == 0 {
+		tokens = parsed.Usage.PromptTokens
 	}
 	if len(parsed.Data) == 0 {
-		return nil, fmt.Errorf("embedding provider returned no vectors")
+		return nil, tokens, false, permanentf("embedding provider returned no vectors")
 	}
 	out := make([][]float32, len(parsed.Data))
 	for _, item := range parsed.Data {
+		if item.Index < 0 || item.Index >= len(out) {
+			return nil, tokens, false, permanentf("embedding provider returned index %d for %d vectors", item.Index, len(out))
+		}
 		if len(item.Embedding) != o.Dim {
-			return nil, fmt.Errorf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
+			return nil, tokens, false, permanentf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
 		}
 		out[item.Index] = item.Embedding
 	}
-	return out, nil
+	return out, tokens, false, nil
+}
+
+func statusError(statusCode int, payload []byte) error {
+	err := fmt.Errorf("embedding provider status %d: %s", statusCode, string(payload))
+	if statusCode >= 400 && statusCode < 500 &&
+		statusCode != http.StatusRequestTimeout &&
+		statusCode != http.StatusTooManyRequests {
+		return &PermanentError{Err: err}
+	}
+	return err
+}
+
+func requestMayHaveBeenBilled(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return false
+	}
+	return true
 }

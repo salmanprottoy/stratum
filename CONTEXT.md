@@ -20,6 +20,10 @@
 | **Lease sweep** | Recovering a document whose `PROCESSING` lease expired by returning it to `PENDING` with a new outbox event. |
 | **Extraction** | Text plus structured metadata (`title`, `summary`, `language`, `document_type`, `entities`). |
 | **Hybrid search** | Full-text and vector retrieval fused with Reciprocal Rank Fusion. |
+| **Rate limit** | A per-tenant fixed-window request budget shared across API replicas. |
+| **Upload quota** | A per-tenant cap on document count and stored bytes, checked at upload commit. |
+| **AI spend cap** | A per-tenant monthly budget in microdollars for paid embedding and extraction calls. |
+| **Spend reservation** | A conservative pre-call charge that is settled to actual token usage or released on failure. |
 
 ## Invariants
 
@@ -36,6 +40,8 @@
 7. Adds use `halfvec(1536)` with cosine distance. The embedding model dimension
    is part of the contract.
 8. No static cloud credential is mounted into a pod in the cloud profile.
+9. Request rate limits, upload quotas and AI spend caps are enforced per tenant
+   in shared storage across replicas.
 
 ## Status machine
 

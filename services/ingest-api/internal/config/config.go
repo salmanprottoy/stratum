@@ -4,7 +4,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -39,12 +41,22 @@ type Config struct {
 	RelayPollInterval time.Duration
 	OutboxRetention   time.Duration
 	MigrationsDir     string
+
+	RateLimitRequests     int
+	RateLimitWindow       time.Duration
+	TenantMaxDocuments    int64
+	TenantMaxStorageBytes int64
+	AIMonthlyBudgetMicros int64
+	EmbeddingPriceMicros  int64
 }
 
 // Load reads and validates the full configuration for the API.
 func Load() (Config, error) {
 	cfg, err := fromEnv()
 	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadLimitEnv(); err != nil {
 		return Config{}, err
 	}
 	if err := cfg.validateDatabaseAndBroker(); err != nil {
@@ -54,6 +66,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.validateEmbedding(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.validateLimits(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -139,6 +154,60 @@ func fromEnv() (Config, error) {
 	return cfg, nil
 }
 
+// loadLimitEnv applies API limit defaults and overrides. Other commands must
+// not fail because an API-only limit variable is invalid.
+func (c *Config) loadLimitEnv() error {
+	c.RateLimitRequests = 600
+	c.RateLimitWindow = time.Minute
+	c.TenantMaxDocuments = 1000
+	c.TenantMaxStorageBytes = 1 << 30
+	c.AIMonthlyBudgetMicros = 10_000_000
+	c.EmbeddingPriceMicros = 20_000
+	if raw := os.Getenv("RATE_LIMIT_REQUESTS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return errors.New("RATE_LIMIT_REQUESTS must be a non-negative integer")
+		}
+		c.RateLimitRequests = n
+	}
+	if raw := os.Getenv("RATE_LIMIT_WINDOW"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return errors.New("RATE_LIMIT_WINDOW must be a positive duration")
+		}
+		c.RateLimitWindow = d
+	}
+	if raw := os.Getenv("TENANT_MAX_DOCUMENTS"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			return errors.New("TENANT_MAX_DOCUMENTS must be a non-negative integer")
+		}
+		c.TenantMaxDocuments = n
+	}
+	if raw := os.Getenv("TENANT_MAX_STORAGE_BYTES"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			return errors.New("TENANT_MAX_STORAGE_BYTES must be a non-negative integer")
+		}
+		c.TenantMaxStorageBytes = n
+	}
+	if raw := os.Getenv("AI_MONTHLY_BUDGET_USD"); raw != "" {
+		m, err := parseUSDMicros(raw)
+		if err != nil {
+			return errors.New("AI_MONTHLY_BUDGET_USD must be a non-negative USD amount")
+		}
+		c.AIMonthlyBudgetMicros = m
+	}
+	if raw := os.Getenv("EMBEDDING_PRICE_PER_MILLION_TOKENS"); raw != "" {
+		m, err := parseUSDMicros(raw)
+		if err != nil {
+			return errors.New("EMBEDDING_PRICE_PER_MILLION_TOKENS must be a non-negative USD amount")
+		}
+		c.EmbeddingPriceMicros = m
+	}
+	return nil
+}
+
 func (c Config) Validate() error {
 	if err := c.validateDatabaseAndBroker(); err != nil {
 		return err
@@ -146,7 +215,53 @@ func (c Config) Validate() error {
 	if err := c.validateStorage(); err != nil {
 		return err
 	}
-	return c.validateEmbedding()
+	if err := c.validateEmbedding(); err != nil {
+		return err
+	}
+	return c.validateLimits()
+}
+
+func (c Config) validateLimits() error {
+	if c.RateLimitRequests < 0 {
+		return errors.New("RATE_LIMIT_REQUESTS must be a non-negative integer")
+	}
+	if c.RateLimitWindow < 0 {
+		return errors.New("RATE_LIMIT_WINDOW must be a non-negative duration")
+	}
+	if c.TenantMaxDocuments < 0 {
+		return errors.New("TENANT_MAX_DOCUMENTS must be a non-negative integer")
+	}
+	if c.TenantMaxStorageBytes < 0 {
+		return errors.New("TENANT_MAX_STORAGE_BYTES must be a non-negative integer")
+	}
+	if c.AIMonthlyBudgetMicros < 0 || c.EmbeddingPriceMicros < 0 {
+		return errors.New("AI spend settings must be non-negative")
+	}
+	return nil
+}
+
+var usdAmountPattern = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+
+func parseUSDMicros(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if !usdAmountPattern.MatchString(s) {
+		return 0, errors.New("invalid USD amount")
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || r.Sign() < 0 {
+		return 0, errors.New("invalid USD amount")
+	}
+	r.Mul(r, big.NewRat(1_000_000, 1))
+	q, rem := new(big.Int), new(big.Int)
+	q.QuoRem(r.Num(), r.Denom(), rem)
+	if new(big.Int).Lsh(rem, 1).Cmp(r.Denom()) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	const maxMicros = int64(1) << 62
+	if !q.IsInt64() || q.Int64() > maxMicros {
+		return 0, errors.New("USD amount is too large")
+	}
+	return q.Int64(), nil
 }
 
 func (c Config) validateDatabaseAndBroker() error {

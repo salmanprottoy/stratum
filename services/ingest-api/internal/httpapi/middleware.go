@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -163,6 +165,41 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(tenant.WithID(r.Context(), tenantID)))
+	})
+}
+
+func (s *Server) rateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Limiter == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		tenantID, ok := tenant.IDFrom(r.Context())
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		result, err := s.Limiter.Allow(r.Context(), tenantID)
+		if err != nil {
+			s.log().Error("rate limit", "error", err)
+			writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "The request rate limit could not be checked.")
+			return
+		}
+		if result.Limit > 0 {
+			resetSeconds := int(math.Ceil(result.ResetAfter.Seconds()))
+			if resetSeconds < 1 {
+				resetSeconds = 1
+			}
+			w.Header().Set("RateLimit-Limit", strconv.Itoa(result.Limit))
+			w.Header().Set("RateLimit-Remaining", strconv.Itoa(result.Remaining))
+			w.Header().Set("RateLimit-Reset", strconv.Itoa(resetSeconds))
+			if !result.Allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(resetSeconds))
+				writeProblem(w, http.StatusTooManyRequests, "rate_limited", "Rate limit exceeded", "The tenant has exceeded its request rate limit. Retry later.")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

@@ -93,3 +93,31 @@ host is already an FQDN. */}}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}
 {{- end -}}
+
+{{- define "stratum.apiLimitEnv" -}}
+- name: RATE_LIMIT_REQUESTS
+  value: {{ .Values.limits.rateLimitRequests | quote }}
+- name: RATE_LIMIT_WINDOW
+  value: {{ .Values.limits.rateLimitWindow | quote }}
+- name: TENANT_MAX_DOCUMENTS
+  value: {{ .Values.limits.tenantMaxDocuments | quote }}
+- name: TENANT_MAX_STORAGE_BYTES
+  value: {{ .Values.limits.tenantMaxStorageBytes | quote }}
+- name: AI_MONTHLY_BUDGET_USD
+  value: {{ .Values.limits.aiMonthlyBudgetUsd | quote }}
+- name: EMBEDDING_PRICE_PER_MILLION_TOKENS
+  value: {{ .Values.limits.embeddingPricePerMillionTokens | quote }}
+{{- end -}}
+
+{{- define "stratum.workerLimitEnv" -}}
+- name: AI_MONTHLY_BUDGET_USD
+  value: {{ .Values.limits.aiMonthlyBudgetUsd | quote }}
+- name: EMBEDDING_PRICE_PER_MILLION_TOKENS
+  value: {{ .Values.limits.embeddingPricePerMillionTokens | quote }}
+- name: LLM_INPUT_PRICE_PER_MILLION_TOKENS
+  value: {{ .Values.limits.llmInputPricePerMillionTokens | quote }}
+- name: LLM_OUTPUT_PRICE_PER_MILLION_TOKENS
+  value: {{ .Values.limits.llmOutputPricePerMillionTokens | quote }}
+- name: LLM_MAX_OUTPUT_TOKENS
+  value: {{ .Values.limits.llmMaxOutputTokens | quote }}
+{{- end -}}
