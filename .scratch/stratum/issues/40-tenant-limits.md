@@ -11,7 +11,7 @@
 On 2026-12-19:
 - `make check` passed after review fixes: `go vet`, `go test -race ./...`, 135 pytest passed (20 skipped), 18 retrieval tests and 145 CI guardrail tests.
 - `helm lint` (kind values), `helm template` (AKS and kind), `scripts/ci/check_aks_render.py`, `scripts/ci/check_observability.py` and `docker compose config` passed.
-- `make test-integration` was not run: the Docker daemon was unavailable on this host. `go test -tags=integration -run '^$' ./...` compiled the integration tests successfully. The CI integration job runs the new store and repository tests against PostgreSQL, including the quota-full replay case, first-reservation spend caps, stale rate-window protection and the zero-budget pipeline path.
+- `make test-integration` was not run: the Docker daemon was unavailable on this host. `go test -tags=integration -run '^$' ./...` compiled the integration tests successfully. The CI integration job passed on PR head `4dc2203` (run 50510695657) and runs the new store and repository tests against PostgreSQL, including the quota-full replay case, first-reservation spend caps, stale rate-window protection and the zero-budget pipeline path.
 - Review pass 1: OpenAPI 429 responses use one shared component with rate-limit headers; Helm scopes API and worker limit env vars to those deployments; relay ignores invalid API-only limit env vars; worker spend control is centralized; the quota-full concurrent replay branch has store and app tests.
 - Review pass 2: checked the first monthly reservation against the cap in the Go and Python stores; stopped an older rate window from resetting a newer count; kept reservations on permanent embedding errors and settled transient failures with detached context; accumulated provider retry usage and retained conservative charges when usage is unknown; aligned Go USD rounding with the worker half-up rule; made token cost overflow-safe; documented the authentication boundary for unauthenticated traffic.
 
@@ -21,6 +21,6 @@ On 2026-12-19:
 - [x] API search embedding reserves and settles against the same cap and returns `429 ai_spend_cap_exceeded` when the cap is reached.
 - [x] Configuration, OpenAPI, Helm values, compose defaults and operator docs describe the defaults and codes.
 - [x] `make check` is green.
-- [ ] `make test-integration` is green when Docker is available; the Docker daemon was unavailable during this run.
+- [x] Integration tests are green in the CI integration job (PostgreSQL store and repository suites, Service Bus contract and retry e2e); `make test-integration` was not run locally because Docker was unavailable.
 
 Limits use configured defaults for every tenant. Per-tenant overrides are future work. Spend is recorded in microdollars for the UTC calendar month; a worker crash after a reservation can leave the conservative reservation charged until the month ends, which never allows overspend.

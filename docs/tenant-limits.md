@@ -36,8 +36,10 @@ and is rejected with `429`.
 
 The limiter runs after API-key authentication. Requests with a missing or
 invalid key receive `401` before tenant resolution, so they do not count
-against a tenant window. Use the cluster network policy or ingress limits to
-bound unauthenticated traffic.
+against a tenant window. The chart's default API NetworkPolicy allows TCP
+8080 from any source. If untrusted workloads share the cluster, restrict that
+ingress rule to trusted namespaces or add a gateway rate limit before the API
+to bound unauthenticated traffic.
 
 The state is in `tenant_rate_limit_state`. Counts update with one atomic
 `INSERT ... ON CONFLICT` statement.
