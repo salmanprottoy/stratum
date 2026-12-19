@@ -10,6 +10,7 @@ import (
 	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -32,6 +33,11 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil)
+}
+
+func newHarnessWith(t *testing.T, configure func(*testutil.FakeRepo, *httpapi.Server)) *harness {
+	t.Helper()
 	repo := testutil.NewFakeRepo()
 	blobs := storage.NewMemoryBlobStore("documents")
 	tenantA := uuid.New()
@@ -49,6 +55,9 @@ func newHarness(t *testing.T) *harness {
 		Auth:           repo,
 		Metrics:        telemetry.NewMetrics(),
 		MaxUploadBytes: 1 << 20,
+	}
+	if configure != nil {
+		configure(repo, server)
 	}
 	ts := httptest.NewServer(server.Routes())
 	t.Cleanup(ts.Close)
@@ -439,6 +448,101 @@ func TestMethodNotAllowedReturnsProblemJSON(t *testing.T) {
 		t.Fatalf("Allow = %q, want GET", got)
 	}
 	assertProblem(t, resp, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestRequestsAreRateLimitedPerTenant(t *testing.T) {
+	clock := func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) }
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, server *httpapi.Server) {
+		server.Limiter = &app.RateLimiter{
+			Store:    repo,
+			Requests: 1,
+			Window:   time.Minute,
+			Clock:    clock,
+		}
+	})
+
+	first := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	if first.StatusCode != http.StatusAccepted {
+		first.Body.Close()
+		t.Fatalf("first status = %d, want 202", first.StatusCode)
+	}
+	first.Body.Close()
+
+	second := h.upload(t, "key-a", "idem-2", "a.pdf", []byte("%PDF-1.4 again"))
+	if got := second.Header.Get("RateLimit-Limit"); got != "1" {
+		second.Body.Close()
+		t.Fatalf("RateLimit-Limit = %q, want 1", got)
+	}
+	if got := second.Header.Get("RateLimit-Remaining"); got != "0" {
+		second.Body.Close()
+		t.Fatalf("RateLimit-Remaining = %q, want 0", got)
+	}
+	if got := second.Header.Get("RateLimit-Reset"); got != "60" {
+		second.Body.Close()
+		t.Fatalf("RateLimit-Reset = %q, want 60", got)
+	}
+	if got := second.Header.Get("Retry-After"); got != "60" {
+		second.Body.Close()
+		t.Fatalf("Retry-After = %q, want 60", got)
+	}
+	assertProblem(t, second, http.StatusTooManyRequests, "rate_limited")
+
+	other := h.upload(t, "key-b", "idem-1", "a.pdf", []byte("%PDF-1.4 other"))
+	if other.StatusCode != http.StatusAccepted {
+		other.Body.Close()
+		t.Fatalf("other tenant status = %d, want 202", other.StatusCode)
+	}
+	other.Body.Close()
+	if h.blobs.ObjectCount() != 2 {
+		t.Fatalf("blobs = %d, want 2 (one per accepted tenant)", h.blobs.ObjectCount())
+	}
+}
+
+func TestUploadQuotaExceededReturns429(t *testing.T) {
+	h := newHarnessWith(t, func(_ *testutil.FakeRepo, server *httpapi.Server) {
+		server.Docs.UploadQuota = domain.UploadQuota{MaxDocuments: 1}
+	})
+
+	first := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	if first.StatusCode != http.StatusAccepted {
+		first.Body.Close()
+		t.Fatalf("first status = %d, want 202", first.StatusCode)
+	}
+	first.Body.Close()
+
+	assertProblem(t, h.upload(t, "key-a", "idem-2", "a.pdf", []byte("%PDF-1.4 again")), http.StatusTooManyRequests, "upload_quota_exceeded")
+	other := h.upload(t, "key-b", "idem-1", "a.pdf", []byte("%PDF-1.4 other"))
+	if other.StatusCode != http.StatusAccepted {
+		other.Body.Close()
+		t.Fatalf("other tenant status = %d, want 202", other.StatusCode)
+	}
+	other.Body.Close()
+
+	replay := h.upload(t, "key-a", "idem-1", "a.pdf", []byte("%PDF-1.4 hello"))
+	if replay.StatusCode != http.StatusOK {
+		replay.Body.Close()
+		t.Fatalf("replay status = %d, want 200", replay.StatusCode)
+	}
+	replay.Body.Close()
+}
+
+func TestSearchReturns429WhenAISpendCapIsReached(t *testing.T) {
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, server *httpapi.Server) {
+		server.Search.Spend = repo
+		server.Search.EmbeddingPriceMicros = 1_000_000
+		server.Search.AIMonthlyBudgetMicros = 0
+		server.Search.Clock = func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) }
+	})
+
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/search",
+		strings.NewReader(`{"query":"invoice","limit":5}`))
+	req.Header.Set("X-API-Key", "key-a")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	assertProblem(t, resp, http.StatusTooManyRequests, "ai_spend_cap_exceeded")
 }
 
 func assertProblem(t *testing.T, resp *http.Response, wantStatus int, wantCode string) {

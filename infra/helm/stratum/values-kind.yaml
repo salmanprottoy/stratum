@@ -28,6 +28,13 @@ llm:
 otel:
   endpoint: ""
 
+# The kind stack runs local fake providers and the k6 spike. Keep request and
+# upload limits disabled there; production defaults stay finite in values.yaml.
+limits:
+  rateLimitRequests: "0"
+  tenantMaxDocuments: "0"
+  tenantMaxStorageBytes: "0"
+
 seed:
   enabled: true
   apiKey: dev-key-stratum

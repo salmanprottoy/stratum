@@ -41,6 +41,7 @@ spec:
                 name: {{ include "stratum.fullname" . }}-env
           env:
             {{- include "stratum.env" . | nindent 12 }}
+            {{- include "stratum.workerLimitEnv" . | nindent 12 }}
             - name: METRICS_PORT
               value: "9090"
             - name: LLM_PROVIDER

@@ -40,6 +40,18 @@ func TestOpenAPISpecLoadsAndValidates(t *testing.T) {
 	if _, ok := doc.Components.SecuritySchemes["ApiKeyAuth"]; !ok {
 		t.Fatal("ApiKeyAuth security scheme is missing")
 	}
+	for _, path := range []string{"/v1/documents", "/v1/documents/{id}", "/v1/search"} {
+		item := doc.Paths.Find(path)
+		if item.Post != nil && item.Post.Responses.Status(429) == nil {
+			t.Errorf("POST %s is missing the 429 response", path)
+		}
+		if item.Get != nil && item.Get.Responses.Status(429) == nil {
+			t.Errorf("GET %s is missing the 429 response", path)
+		}
+		if item.Delete != nil && item.Delete.Responses.Status(429) == nil {
+			t.Errorf("DELETE %s is missing the 429 response", path)
+		}
+	}
 }
 
 func TestUploadedEnvelopeMatchesItsSchema(t *testing.T) {

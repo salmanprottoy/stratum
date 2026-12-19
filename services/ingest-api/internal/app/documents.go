@@ -22,7 +22,7 @@ import (
 // Repository is the persistence port used by the use cases.
 type Repository interface {
 	FindByIdempotencyKey(ctx context.Context, tenantID uuid.UUID, key string) (domain.Document, error)
-	InsertDocumentWithOutbox(ctx context.Context, doc domain.Document, ev domain.OutboxEvent) error
+	InsertDocumentWithOutbox(ctx context.Context, doc domain.Document, ev domain.OutboxEvent, quota domain.UploadQuota) error
 	GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (domain.Document, error)
 	DeleteDocument(ctx context.Context, tenantID, documentID uuid.UUID) error
 	Authenticate(ctx context.Context, apiKey string) (uuid.UUID, error)
@@ -58,6 +58,7 @@ type Documents struct {
 	Blobs          BlobStore
 	Clock          Clock
 	MaxUploadBytes int64
+	UploadQuota    domain.UploadQuota
 }
 
 // UploadCommand is one POST /v1/documents request.
@@ -175,7 +176,7 @@ func (d *Documents) Upload(ctx context.Context, cmd UploadCommand) (domain.Docum
 		CreatedAt:     now,
 	}
 
-	if err := d.Repo.InsertDocumentWithOutbox(ctx, doc, ev); err != nil {
+	if err := d.Repo.InsertDocumentWithOutbox(ctx, doc, ev, d.UploadQuota); err != nil {
 		// Compensate the blob write. If the insert lost the unique-key race,
 		// the winner's document is the truth; delete our orphan and replay it.
 		_ = d.Blobs.Delete(ctx, key)

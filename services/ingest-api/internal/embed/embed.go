@@ -110,35 +110,41 @@ type OpenAI struct {
 }
 
 func (o *OpenAI) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vectors, _, err := o.EmbedWithUsage(ctx, texts)
+	return vectors, err
+}
+
+// EmbedWithUsage also returns the provider's reported token count when present.
+func (o *OpenAI) EmbedWithUsage(ctx context.Context, texts []string) ([][]float32, int, error) {
 	if len(texts) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	body, err := json.Marshal(map[string]any{"model": o.Model, "input": texts})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, 0, ctx.Err()
 			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
 			}
 		}
-		vectors, err := o.once(ctx, body)
+		vectors, tokens, err := o.once(ctx, body)
 		if err == nil {
-			return vectors, nil
+			return vectors, tokens, nil
 		}
 		lastErr = err
 	}
-	return nil, lastErr
+	return nil, 0, lastErr
 }
 
-func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, error) {
+func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if o.APIKey != "" {
@@ -146,34 +152,42 @@ func (o *OpenAI) once(ctx context.Context, body []byte) ([][]float32, error) {
 	}
 	resp, err := o.Client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("embedding provider status %d: %s", resp.StatusCode, string(payload))
+		return nil, 0, fmt.Errorf("embedding provider status %d: %s", resp.StatusCode, string(payload))
 	}
 	var parsed struct {
 		Data []struct {
 			Embedding []float32 `json:"embedding"`
 			Index     int       `json:"index"`
 		} `json:"data"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+			TotalTokens  int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(parsed.Data) == 0 {
-		return nil, fmt.Errorf("embedding provider returned no vectors")
+		return nil, 0, fmt.Errorf("embedding provider returned no vectors")
 	}
 	out := make([][]float32, len(parsed.Data))
 	for _, item := range parsed.Data {
 		if len(item.Embedding) != o.Dim {
-			return nil, fmt.Errorf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
+			return nil, 0, fmt.Errorf("embedding dimension %d does not match configured %d", len(item.Embedding), o.Dim)
 		}
 		out[item.Index] = item.Embedding
 	}
-	return out, nil
+	tokens := parsed.Usage.TotalTokens
+	if tokens == 0 {
+		tokens = parsed.Usage.PromptTokens
+	}
+	return out, tokens, nil
 }

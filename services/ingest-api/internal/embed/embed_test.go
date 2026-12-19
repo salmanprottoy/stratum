@@ -76,6 +76,40 @@ func TestOpenAIAdapterParsesVectors(t *testing.T) {
 	}
 }
 
+func TestOpenAIAdapterReportsTokenUsage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":  []map[string]any{{"index": 0, "embedding": []float32{0.1, 0.2, 0.3}}},
+			"usage": map[string]any{"prompt_tokens": 7, "total_tokens": 7},
+		})
+	}))
+	defer server.Close()
+
+	client, err := embed.New(embed.Config{
+		Provider: "openai",
+		BaseURL:  server.URL,
+		APIKey:   "test-key",
+		Model:    "test-model",
+		Dim:      3,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	usageClient, ok := client.(interface {
+		EmbedWithUsage(context.Context, []string) ([][]float32, int, error)
+	})
+	if !ok {
+		t.Fatal("OpenAI embedder does not report token usage")
+	}
+	vectors, tokens, err := usageClient.EmbedWithUsage(context.Background(), []string{"hello"})
+	if err != nil {
+		t.Fatalf("EmbedWithUsage: %v", err)
+	}
+	if len(vectors) != 1 || tokens != 7 {
+		t.Fatalf("vectors = %d, tokens = %d, want 1 and 7", len(vectors), tokens)
+	}
+}
+
 func TestOpenAIAdapterRejectsWrongDimension(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
