@@ -23,6 +23,22 @@ seed:
   enabled: true
   tenantSlug: demo
   apiKey: ""
+
+ingress:
+  enabled: true
+  hostname: "api.stratum.example.com"
+  alb:
+    id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.ServiceNetworking/trafficControllers/alb-stratumdev"
+    frontendName: "frontend-stratumdev"
+  tls:
+    acmeEmail: "ops@stratum.example.com"
+    acmeServer: "https://acme-v02.api.letsencrypt.org/directory"
+  waf:
+    policyId: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.Network/applicationGatewayWebApplicationFirewallPolicies/waf-stratumdev"
+
+networkPolicy:
+  apiIngressCidrs:
+    - "10.20.16.0/24"
 """
 
 BASE_RENDER = """\
@@ -149,6 +165,155 @@ spec:
           command: ["/seed", "-slug", "demo", "-key", ""]
           securityContext:
             runAsUser: 65532
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stratum-stratum-api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: stratum
+      app.kubernetes.io/instance: stratum
+      app.kubernetes.io/component: api
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: "10.20.16.0/24"
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: stratum-stratum-api-letsencrypt
+spec:
+  acme:
+    server: "https://acme-v02.api.letsencrypt.org/directory"
+    email: "ops@stratum.example.com"
+    privateKeySecretRef:
+      name: stratum-stratum-api-letsencrypt-account-key
+    solvers:
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - name: stratum-stratum-api
+                namespace: stratum
+                kind: Gateway
+                sectionName: http
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: stratum-stratum-api-tls
+spec:
+  secretName: stratum-stratum-api-tls
+  issuerRef:
+    kind: Issuer
+    name: stratum-stratum-api-letsencrypt
+  dnsNames:
+    - "api.stratum.example.com"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: stratum-stratum-api
+  labels:
+    app.kubernetes.io/name: stratum
+  annotations:
+    alb.networking.azure.io/alb-id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.ServiceNetworking/trafficControllers/alb-stratumdev"
+spec:
+  gatewayClassName: "azure-alb-external"
+  addresses:
+    - type: alb.networking.azure.io/alb-frontend
+      value: "frontend-stratumdev"
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "api.stratum.example.com"
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "api.stratum.example.com"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: stratum-stratum-api-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: stratum-stratum-api-https
+spec:
+  parentRefs:
+    - name: stratum-stratum-api
+      sectionName: https
+  hostnames:
+    - "api.stratum.example.com"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: stratum-stratum-api
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: stratum-stratum-api-http-redirect
+spec:
+  parentRefs:
+    - name: stratum-stratum-api
+      sectionName: http
+  hostnames:
+    - "api.stratum.example.com"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+            port: 443
+---
+apiVersion: alb.networking.azure.io/v1
+kind: WebApplicationFirewallPolicy
+metadata:
+  name: stratum-stratum-api-waf
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: stratum-stratum-api
+    namespace: stratum
+  webApplicationFirewall:
+    id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.Network/applicationGatewayWebApplicationFirewallPolicies/waf-stratumdev"
 """
 
 
@@ -312,6 +477,223 @@ seed:
         self.assertTrue(
             any("workload identity" in error.lower() for error in errors), errors
         )
+
+    def test_missing_waf_policy_is_rejected(self):
+        render = BASE_RENDER.replace(
+            "kind: WebApplicationFirewallPolicy", "kind: ConfigMap", 1
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("WebApplicationFirewallPolicy" in error for error in errors), errors
+        )
+
+    def test_waf_policy_must_bind_the_waf_id(self):
+        render = BASE_RENDER.replace(
+            "    id: \"/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.Network/applicationGatewayWebApplicationFirewallPolicies/waf-stratumdev\"",
+            '    id: "/subscriptions/11111111-1111-1111-1111-111111111111/other"',
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("WAF" in error for error in errors), errors)
+
+    def test_waf_policy_must_target_the_gateway(self):
+        render = BASE_RENDER.replace(
+            """\
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: stratum-stratum-api""",
+            """\
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: other-gateway""",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("WAF" in error and "target" in error for error in errors), errors)
+
+    def test_gateway_requires_https_listener(self):
+        render = BASE_RENDER.replace(
+            """\
+    - name: https
+      protocol: HTTPS""",
+            """\
+    - name: https
+      protocol: HTTP""",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("HTTPS" in error for error in errors), errors)
+
+    def test_gateway_requires_alb_annotation(self):
+        render = BASE_RENDER.replace(
+            '    alb.networking.azure.io/alb-id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.ServiceNetworking/trafficControllers/alb-stratumdev"\n',
+            "",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("ALB annotation" in error for error in errors), errors)
+
+    def test_certificate_secret_matches_gateway(self):
+        render = BASE_RENDER.replace(
+            "  secretName: stratum-stratum-api-tls",
+            "  secretName: stratum-stratum-api-other",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("TLS secret" in error for error in errors), errors)
+
+    def test_https_redirect_is_required(self):
+        render = BASE_RENDER.replace(
+            "        - type: RequestRedirect",
+            "        - type: ExtensionRef",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("redirect" in error.lower() for error in errors), errors)
+
+    def test_redirect_must_use_https_301(self):
+        render = BASE_RENDER.replace(
+            "            scheme: https\n            statusCode: 301",
+            "            scheme: http\n            statusCode: 302",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("redirect" in error.lower() for error in errors), errors)
+
+    def test_https_route_backend_port_is_checked(self):
+        render = BASE_RENDER.replace(
+            """\
+      backendRefs:
+        - name: stratum-stratum-api
+          port: 8080""",
+            """\
+      backendRefs:
+        - name: stratum-stratum-api
+          port: 8081""",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("backend" in error for error in errors), errors)
+
+    def test_issuer_solver_uses_gateway_http_route(self):
+        render = BASE_RENDER.replace(
+            """\
+              - name: stratum-stratum-api
+                namespace: stratum
+                kind: Gateway
+                sectionName: http""",
+            """\
+              - name: stratum-stratum-api
+                namespace: stratum
+                kind: Gateway
+                sectionName: https""",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("solver" in error for error in errors), errors)
+
+    def test_api_network_policy_requires_ip_block(self):
+        render = BASE_RENDER.replace(
+            """\
+    - from:
+        - ipBlock:
+            cidr: "10.20.16.0/24"
+      ports:
+        - protocol: TCP
+          port: 8080""",
+            """\
+    - ports:
+        - protocol: TCP
+          port: 8080""",
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "8080" in error for error in errors),
+            errors,
+        )
+
+    def test_api_network_policy_rejects_extra_any_source_rule(self):
+        render = BASE_RENDER.replace(
+            "          port: 9090\n  egress:",
+            "          port: 9090\n    - ports:\n        - protocol: TCP\n          port: 8080\n  egress:",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "8080" in error for error in errors),
+            errors,
+        )
+
+    def test_api_network_policy_cidr_matches_values(self):
+        render = BASE_RENDER.replace(
+            '            cidr: "10.20.16.0/24"',
+            '            cidr: "10.20.99.0/24"',
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "configured" in error for error in errors),
+            errors,
+        )
+
+    def test_api_network_policy_rejects_world_cidr(self):
+        render = BASE_RENDER.replace(
+            '            cidr: "10.20.16.0/24"',
+            '            cidr: "0.0.0.0/0"',
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "0.0.0.0/0" in error for error in errors),
+            errors,
+        )
+
+    def test_aks_values_require_ingress_configuration(self):
+        mutations = (
+            ("  enabled: true\n  hostname:", "  enabled: false\n  hostname:", "ingress.enabled"),
+            (
+                '  hostname: "api.stratum.example.com"',
+                '  hostname: ""',
+                "ingress.hostname",
+            ),
+            (
+                '    frontendName: "frontend-stratumdev"',
+                '    frontendName: ""',
+                "ingress.alb.frontendName",
+            ),
+            (
+                '    acmeEmail: "ops@stratum.example.com"',
+                '    acmeEmail: ""',
+                "ingress.tls.acmeEmail",
+            ),
+            (
+                '    acmeServer: "https://acme-v02.api.letsencrypt.org/directory"',
+                '    acmeServer: "http://acme-staging.example.com/directory"',
+                "ingress.tls.acmeServer",
+            ),
+            (
+                '    policyId: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-stratumdev/providers/Microsoft.Network/applicationGatewayWebApplicationFirewallPolicies/waf-stratumdev"',
+                '    policyId: ""',
+                "ingress.waf.policyId",
+            ),
+            (
+                '  apiIngressCidrs:\n    - "10.20.16.0/24"',
+                "  apiIngressCidrs: []",
+                "apiIngressCidrs",
+            ),
+            (
+                '    - "10.20.16.0/24"',
+                '    - "0.0.0.0/0"',
+                "0.0.0.0/0",
+            ),
+        )
+        for old, new, expected in mutations:
+            with self.subTest(expected=expected):
+                values = BASE_VALUES.replace(old, new, 1)
+                self.assertNotEqual(BASE_VALUES, values, old)
+                errors = check_aks_render.check_aks_values(values)
+                self.assertTrue(
+                    any(expected in error for error in errors), (expected, errors)
+                )
+
+    def test_render_must_match_aks_values(self):
+        values = BASE_VALUES.replace(
+            "waf-stratumdev", "waf-other", 1
+        )
+        errors = check_aks_render.check_aks_render(BASE_RENDER, values)
+        self.assertTrue(any("WAF" in error for error in errors), errors)
 
 
 class TerraformPolicyTest(unittest.TestCase):

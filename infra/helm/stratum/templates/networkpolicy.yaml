@@ -54,9 +54,14 @@ spec:
       app.kubernetes.io/component: api
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    - ports:
+    {{- range .Values.networkPolicy.apiIngressCidrs }}
+    - from:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
         - protocol: TCP
           port: 8080
+    {{- end }}
     - from:
         - namespaceSelector:
             matchLabels:

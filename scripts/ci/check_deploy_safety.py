@@ -33,7 +33,7 @@ DATA_RESOURCES = (
     ("azurerm_servicebus_namespace", "main"),
     ("azurerm_servicebus_queue", "documents"),
     ("azurerm_storage_account", "main"),
-    ("azurerm_storage_container", "documents"),
+    ("azapi_resource", "documents_container"),
     ("azurerm_postgresql_flexible_server", "main"),
     ("azurerm_postgresql_flexible_server_database", "stratum"),
 )

@@ -1,0 +1,141 @@
+{{- if .Values.ingress.enabled }}
+{{- $fullname := include "stratum.fullname" . -}}
+{{- $host := required "ingress.hostname is required when ingress.enabled is true" .Values.ingress.hostname -}}
+{{- $gatewayClass := required "ingress.gatewayClassName is required when ingress.enabled is true" .Values.ingress.gatewayClassName -}}
+{{- $albId := required "ingress.alb.id is required when ingress.enabled is true" .Values.ingress.alb.id -}}
+{{- $frontend := required "ingress.alb.frontendName is required when ingress.enabled is true" .Values.ingress.alb.frontendName -}}
+{{- $acmeEmail := required "ingress.tls.acmeEmail is required when ingress.enabled is true" .Values.ingress.tls.acmeEmail -}}
+{{- $acmeServer := required "ingress.tls.acmeServer is required when ingress.enabled is true" .Values.ingress.tls.acmeServer -}}
+{{- $wafId := required "ingress.waf.policyId is required when ingress.enabled is true" .Values.ingress.waf.policyId -}}
+{{- $gatewayName := printf "%s-api" $fullname | trunc 63 | trimSuffix "-" -}}
+{{- $issuerName := printf "%s-api-letsencrypt" $fullname | trunc 63 | trimSuffix "-" -}}
+{{- $certSecret := printf "%s-api-tls" $fullname | trunc 63 | trimSuffix "-" -}}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuerName }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  acme:
+    server: {{ $acmeServer | quote }}
+    email: {{ $acmeEmail | quote }}
+    privateKeySecretRef:
+      name: {{ printf "%s-account-key" $issuerName | trunc 63 | trimSuffix "-" }}
+    solvers:
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - name: {{ $gatewayName }}
+                namespace: {{ .Release.Namespace }}
+                kind: Gateway
+                sectionName: http
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ printf "%s-api-tls" $fullname | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $certSecret }}
+  issuerRef:
+    kind: Issuer
+    name: {{ $issuerName }}
+  dnsNames:
+    - {{ $host | quote }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gatewayName }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+  annotations:
+    alb.networking.azure.io/alb-id: {{ $albId | quote }}
+spec:
+  gatewayClassName: {{ $gatewayClass | quote }}
+  addresses:
+    - type: alb.networking.azure.io/alb-frontend
+      value: {{ $frontend | quote }}
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: {{ $host | quote }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ $host | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ $certSecret }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ printf "%s-api-https" $fullname | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $gatewayName }}
+      sectionName: https
+  hostnames:
+    - {{ $host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: {{ $fullname }}-api
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ printf "%s-api-http-redirect" $fullname | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $gatewayName }}
+      sectionName: http
+  hostnames:
+    - {{ $host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+            port: 443
+---
+apiVersion: alb.networking.azure.io/v1
+kind: WebApplicationFirewallPolicy
+metadata:
+  name: {{ printf "%s-api-waf" $fullname | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: {{ $gatewayName }}
+    namespace: {{ .Release.Namespace }}
+  webApplicationFirewall:
+    id: {{ $wafId | quote }}
+{{- end }}

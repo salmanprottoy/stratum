@@ -3,15 +3,23 @@
 **Status:** Implemented, not executed against Azure. The workflow, bootstrap
 script, observability chart, safety guardrails and guardrail tests pass
 locally. No Azure subscription, AKS cluster or Terraform state was available
-for a live run. Ticket 34 holds the live evidence.
+for a live run. Ticket 41 adds the AGC Gateway API TLS ingress with WAF and
+private PostgreSQL/Blob access; no plan, apply, DNS, certificate, WAF, private
+endpoint or zone-redundant failover was live-verified. Ticket 34 holds the live
+evidence.
 
 **Use this document to:** bootstrap remote Terraform state and a GitHub OIDC
 identity, configure the `aks` environment, run the deploy workflow, verify the
 release and roll back.
 
-**Do not use this document to:** claim production readiness or expose a public
-endpoint. The chart has no Ingress or TLS. The manual break-glass path remains
-in [`aks-servicebus-runbook.md`](aks-servicebus-runbook.md).
+**Do not use this document to:** claim production readiness or deploy over an
+AKS cluster created before ticket 41. The module now creates the VNet and moves
+AKS into its AKS subnet, so the plan for an existing cluster shows an AKS
+replacement. The API is exposed through the AGC Gateway API HTTPS listener with
+WAF; the observability stack remains port-forward only. Do not bypass the AGC
+WAF or the API NetworkPolicy with a broad NetworkPolicy rule. The manual
+break-glass path remains in
+[`aks-servicebus-runbook.md`](aks-servicebus-runbook.md).
 
 ## 1. What the workflow does
 
@@ -21,14 +29,20 @@ environment `aks`.
 
 The job:
 
-1. Checks the required repository variables and environment secrets.
+1. Checks the required repository variables and environment secrets. This
+   includes `API_HOSTNAME` and `ACME_EMAIL` and validates their formats.
 2. Reads the pinned Terraform version from `.terraform-version`.
 3. Runs `terraform fmt -check`, `terraform init` with remote backend config,
    `terraform validate`, a saved `terraform plan`, and `terraform apply` of that
-   saved plan. Terraform creates the monthly subscription budget alert, the
-   `CanNotDelete` lock on the application resource group, and the
-   `prevent_destroy` lifecycles for the data services and the lock.
-4. Reads the Terraform outputs.
+   saved plan. Terraform creates the VNet and AKS/AGC/private-endpoint/PostgreSQL
+   subnets, the AGC frontend and WAF policy, the ALB controller identity and
+   roles, the Blob private endpoint and DNS zones/links, and the General
+   Purpose zone-redundant PostgreSQL server. It also creates the monthly
+   subscription budget alert, the `CanNotDelete` lock on the application
+   resource group, and the `prevent_destroy` lifecycles for the data services
+   and the lock. Terraform does not install Kubernetes workloads.
+4. Reads the Terraform outputs, including the AGC/WAF outputs and the ALB
+   controller client ID.
 5. Logs in to Azure with GitHub OIDC, pushes both `linux/amd64` images to ACR
    with the commit SHA as the tag, and connects to AKS with non-interactive
    `kubelogin` Azure CLI authentication. The `azure/setup-helm` action pins
@@ -37,8 +51,19 @@ The job:
    `observability` namespace: OpenTelemetry collector, Jaeger, Prometheus with
    the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
-8. Renders a private values overlay from the Terraform outputs and environment
-   secrets. A first step records the job start epoch for the time budget and a
+8. Installs the AGC ALB Controller chart `1.13.1` from
+   `oci://mcr.microsoft.com/application-lb/charts/alb-controller` in
+   `azure-alb-system` with the Terraform-created client ID, Gateway API CRDs
+   and the WAF security policy feature, then verifies the controller rollout
+   and `azure-alb-external` GatewayClass. It then installs cert-manager
+   `v1.19.3` from `oci://quay.io/jetstack/charts/cert-manager` in
+   `cert-manager` with Gateway API support and CRDs, and waits for its
+   deployments. ALB Controller runs first so the Gateway API CRDs exist before
+   cert-manager starts.
+9. Renders a private values overlay from the Terraform outputs and environment
+   secrets, including the AGC ALB/frontend/WAF IDs, `API_HOSTNAME`,
+   `ACME_EMAIL`, and the AGC subnet CIDR for the API NetworkPolicy. A first
+   step records the job start epoch for the time budget and a
    unique deployment marker for this run. From before recording whether the
    application release was live and deployed until smoke and recovery finish,
    freeze concurrent deploys, rollbacks, uninstalls and manual release changes,
@@ -55,7 +80,7 @@ The job:
    time for the chart deploy, smoke and recovery from the same stage limits as
    the step timeouts (currently 113 of 180 minutes) immediately before the
    deploy.
-9. Runs `helm upgrade --install` with `--atomic`, `--timeout 10m` and the unique
+10. Runs `helm upgrade --install` with `--atomic`, `--timeout 10m` and the unique
    deployment marker as the release description while capturing its output.
    The 65-minute deploy step covers six Helm `--timeout` waits (deletion of a
    previous migrate Job, pre-upgrade migrate hook, resource readiness, deletion
@@ -71,14 +96,16 @@ The job:
    evidence. A no-op migrate hook does not prove schema compatibility with the
    rollback target, because an earlier failed upgrade can leave committed
    migrations.
-10. Runs the post-deploy smoke test immediately through port-forwards to the
+11. Runs the post-deploy smoke test immediately through port-forwards to the
     API and Jaeger: upload, wait for `INDEXED`, replay, hybrid search and one
     trace. It uses `SEED_API_KEY`, removes the port-forwards when the step
     exits, and gives every readiness and smoke request a positive `curl
     --max-time` or `-m` limit. A poll timeout consumes one attempt; the
     document `FAILED` state still fails at once. The 20-minute smoke step cap
-    covers the retry windows and bounded requests.
-11. If the smoke test fails, verifies that the current Helm revision and
+    covers the retry windows and bounded requests. Smoke uses port-forwards, so
+    it does not wait for the API DNS CNAME or certificate issuance; verify the
+    public HTTPS path in section 4 after creating the DNS record.
+12. If the smoke test fails, verifies that the current Helm revision and
     deployment marker still belong to this run, and re-checks ownership
     immediately before uninstall. It never runs automatic Helm rollback of an
     existing release: a failed earlier Helm upgrade can have committed
@@ -92,11 +119,14 @@ The job:
     eliminate the race with another operator. Keep the release freeze from
     before baseline capture through recovery and share the `deploy-aks`
     concurrency group coordination with all operators.
-12. After smoke passes, verifies observability and deployment, checks the
-    rollback path for both releases with the recorded live-before state,
-    compares the history target to the pre-deploy baseline, reads the previous
-    manifests, and writes the summary to the job summary.
-13. Always removes the runner temporary files, including the values overlay,
+13. After smoke passes, verifies observability and deployment, lists the
+    Gateway, HTTPRoutes, Issuer, Certificate and
+    WebApplicationFirewallPolicy (it does not wait for Certificate Ready because
+    the DNS CNAME may not exist yet), checks the rollback path for both
+    releases with the recorded live-before state, compares the history target
+    to the pre-deploy baseline, reads the previous manifests, and writes the
+    summary to the job summary.
+14. Always removes the runner temporary files, including the values overlay,
     Terraform plan, Terraform outputs, Helm history captures and migrate log
     capture.
 
@@ -123,8 +153,11 @@ or a Service Bus connection string.
 - Helm 3.16 or later and Docker for local checks.
 - The `Microsoft.ContainerService`, `Microsoft.ContainerRegistry`,
   `Microsoft.ServiceBus`, `Microsoft.Storage`, `Microsoft.DBforPostgreSQL`,
-  `Microsoft.Consumption` and `Microsoft.Authorization` resource providers
-  registered in the subscription. Runbook section 3 has the check.
+  `Microsoft.Consumption`, `Microsoft.Authorization`, `Microsoft.Network`,
+  `Microsoft.NetworkFunction` and `Microsoft.ServiceNetworking` resource
+  providers registered in the subscription. Runbook section 3 has the check.
+- Outbound access to `mcr.microsoft.com` and `quay.io` for the ALB Controller
+  and cert-manager OCI Helm charts.
 
 The bootstrap creates resources outside the application Terraform state. It is
 not run by the deploy workflow.
@@ -229,7 +262,25 @@ can avoid provider cost.
 The PostgreSQL password must have 8 to 128 characters and at least three of:
 uppercase, lowercase, digits and symbols. The render script URL-encodes it.
 
-### 2.5 Optional repository variables
+### 2.5 Set the required ingress repository variables
+
+The public API hostname and Let's Encrypt account email are required repository
+variables. Set them before the workflow run:
+
+```bash
+gh variable set API_HOSTNAME --body "api.<your-domain>" --repo salmanprottoy/stratum
+gh variable set ACME_EMAIL --body "<approved mailbox>" --repo salmanprottoy/stratum
+```
+
+`API_HOSTNAME` must be a lowercase DNS hostname with at least one dot and no
+scheme, port or path; the workflow rejects invalid values in preflight.
+`ACME_EMAIL` receives Let's Encrypt certificate notices. The first workflow run
+can create the infrastructure before a DNS record exists. After it completes,
+create a CNAME at your DNS provider from `API_HOSTNAME` to
+`terraform output -raw agc_frontend_fqdn` so cert-manager's HTTP-01 challenge
+can succeed. Terraform does not manage your external DNS zone.
+
+### 2.6 Optional repository variables
 
 The workflow reads these repository variables:
 
@@ -248,6 +299,13 @@ The workflow reads these repository variables:
 otherwise set it with `gh variable set BUDGET_ALERT_EMAIL`. The workflow
 preflight fails when it is empty.
 
+The workflow uses Terraform defaults for the PostgreSQL tier, zones and backups
+(`GP_Standard_D2ds_v5`, zones `1` and `2`, 14-day backups) and for
+`waf_allowed_ip_cidrs` (empty). It does not pass overrides for those Terraform
+variables. Change them in a reviewed Terraform change (or manual
+`deploy.local.tfvars`) before the first apply if the approved deployment needs a
+different SKU, zones, retention or WAF client IP allowlist.
+
 Set them with `gh variable set`, for example:
 
 ```bash
@@ -265,13 +323,22 @@ gh variable set LLM_PROVIDER --body openai --repo salmanprottoy/stratum
 
 The workflow builds both images with the commit SHA as the tag. It does not
 push `latest`. The Terraform plan is saved and the same plan is applied; there
-is no `-auto-approve` path. The preflight rejects a missing
-`BUDGET_ALERT_EMAIL`. The Terraform plan contains the budget alert, resource
-group lock and destroy protections. After the Helm deploy, the workflow runs
-the post-deploy smoke test immediately. A failed smoke step fails the run and
-triggers guarded recovery using the pre-deploy baseline. After smoke passes,
-the workflow verifies observability and deployment, checks the rollback path
-for both releases, and leaves the rollback commands in the step summary.
+is no `-auto-approve` path. The preflight rejects missing or invalid
+`API_HOSTNAME` and `ACME_EMAIL` and a missing `BUDGET_ALERT_EMAIL`. The
+Terraform plan contains the VNet/subnets, AGC/WAF edge, ALB controller
+identity, private endpoints/DNS and zone-redundant PostgreSQL server, plus the
+budget alert, resource group lock and destroy protections. Review the plan for
+unexpected destroys or replacements: applying this version to a pre-ticket-41
+cluster would replace AKS because the cluster moves into the module VNet.
+
+After the Helm deploy, the workflow runs the post-deploy smoke test
+immediately. Smoke uses port-forwards and does not depend on DNS or
+certificate issuance. A failed smoke step fails the run and triggers guarded
+recovery using the pre-deploy baseline. After smoke passes, the workflow
+verifies observability, deployment and ingress objects, checks the rollback
+path for both releases, and leaves the rollback commands in the step summary.
+It lists the Certificate but does not wait for `Ready=True`; create the DNS
+CNAME to `terraform output -raw agc_frontend_fqdn` and verify in section 4.1.
 
 ## 4. Verify
 
@@ -285,6 +352,7 @@ export CLUSTER_NAME="<cluster_name output>"
 export ACR_NAME="<acr_name output>"
 export NAMESPACE="<namespace output>"
 export RELEASE_NAME="<release_name output>"
+export API_HOSTNAME="<repository variable API_HOSTNAME>"
 az login
 az aks install-cli --kubelogin-version v0.2.22
 az aks get-credentials --resource-group "$RESOURCE_GROUP" \
@@ -311,7 +379,15 @@ terraform init -input=false \
 ```
 
 Run the `terraform output` commands in this section from
-`infra/terraform/azure`; the shell stays in that directory after `cd`.
+`infra/terraform/azure`; the shell stays in that directory after `cd`. Read
+the edge and database outputs:
+
+```bash
+terraform output -raw agc_frontend_fqdn
+terraform output -raw agc_id
+terraform output -raw waf_policy_id
+terraform output -raw postgres_private_dns_zone
+```
 
 Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deployment.md):
 
@@ -324,6 +400,15 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
   `terraform output -raw budget_name`,
   `terraform output -raw resource_group_lock`, `az consumption budget list`,
   and `az lock list --resource-group ...`.
+- AGC/WAF edge: `agc_id`, `agc_frontend_name`, `agc_frontend_fqdn`, `waf_policy_id`,
+  `alb_controller_identity_client_id`, ALB controller and cert-manager chart
+  versions, DNS CNAME, Certificate Ready status, HTTPS `/readyz`, HTTP 301
+  redirect, WAF block result and API NetworkPolicy AGC CIDR. Use the commands
+  in section 4.1.
+- Private data: PostgreSQL private DNS zone, delegated subnet, `Disabled`
+  public access, empty firewall rules, `GP_Standard_D2ds_v5`, zones 1/2,
+  zone-redundant HA and 14-day backups; Blob `Disabled` public access, shared
+  key disabled, private endpoint state and private DNS resolution.
 - Both image tags and digests:
   ```bash
   az acr repository show --name "$ACR_NAME" \
@@ -371,12 +456,90 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
 - The `Check rollback path` step summary and the `Post-deploy smoke` result.
 - Worker scale-out and scale-in.
 
-The API has no Ingress. Use a port-forward for the live checks:
+### 4.1 Create the API DNS record and verify the edge
+
+The API uses the AGC Gateway API HTTPS listener. The certificate cannot be
+issued until `API_HOSTNAME` resolves to the AGC frontend. Create a CNAME at your
+DNS provider:
+
+```text
+<API_HOSTNAME> CNAME <terraform output -raw agc_frontend_fqdn>
+```
+
+Wait for DNS propagation and inspect the Gateway API and cert-manager objects:
+
+```bash
+dig +short CNAME "$API_HOSTNAME"
+kubectl -n "$NAMESPACE" get gateway,httproute,issuer,certificate
+kubectl -n "$NAMESPACE" get challenges
+kubectl -n "$NAMESPACE" describe certificate "${RELEASE_NAME}-stratum-api-tls"
+kubectl -n "$NAMESPACE" get webapplicationfirewallpolicy.alb.networking.azure.io -o yaml
+```
+
+Wait until the Certificate is `Ready=True` and the challenge is valid. Then
+check TLS and the HTTP redirect:
+
+```bash
+curl -fsS --max-time 10 "https://$API_HOSTNAME/readyz"
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 \
+  "http://$API_HOSTNAME/readyz"
+# Expected redirect: 301 https://$API_HOSTNAME/readyz
+```
+
+Check the WAF policy settings (Prevention, DRS 2.1, request body and file upload
+limits):
+
+```bash
+az resource show --ids "$(terraform output -raw waf_policy_id)" \
+  --query "{settings:properties.policySettings,rules:properties.managedRules.managedRuleSets[].{type:ruleSetType,version:ruleSetVersion}}" -o json
+```
+
+AGC does not support WAF rate-limit rules; do not add one. To verify blocking,
+send a request that DRS blocks (for example a query string containing a SQL
+injection pattern) and expect HTTP `403`. Terraform does not configure WAF
+diagnostic logs, so use the test request and WAF policy settings as evidence.
+If `waf_allowed_ip_cidrs` is non-empty, requests from outside the allowlist get
+HTTP `403` from the custom `RemoteAddr` `IPMatch` block rule before the managed
+rules run.
+
+Check private data settings:
+
+```bash
+export BASE="<name_prefix plus environment, e.g. stratumdev>"
+az postgres flexible-server show -g "$RESOURCE_GROUP" -n "pg-$BASE" \
+  --query "{publicNetworkAccess:network.publicNetworkAccess,delegatedSubnet:network.delegatedSubnetResourceId,privateDnsZone:network.privateDnsZoneArmResourceId,sku:sku.name,zone:availabilityZone,ha:highAvailability,backups:backup.backupRetentionDays}" -o json
+az postgres flexible-server firewall-rule list -g "$RESOURCE_GROUP" -s "pg-$BASE" -o table
+az storage account show -n "$(terraform output -raw storage_account)" -g "$RESOURCE_GROUP" \
+  --query "{publicNetworkAccess:publicNetworkAccess,allowSharedKeyAccess:allowSharedKeyAccess,privateEndpoints:privateEndpointConnections[].privateLinkServiceId}" -o json
+az network private-endpoint show -n "pe-$BASE-blob" -g "$RESOURCE_GROUP" \
+  --query "{subnet:subnet.id,state:privateLinkServiceConnections[0].privateLinkServiceConnectionState.status,group:privateLinkServiceConnections[0].groupIds}" -o json
+```
+
+Expected: PostgreSQL `publicNetworkAccess` is `Disabled`, delegated subnet and
+private DNS zone are set, SKU is `GP_Standard_D2ds_v5`, HA mode is
+`ZoneRedundant` with standby zone `2`, backups are `14` days and the firewall
+rule list is empty. Blob `publicNetworkAccess` is `Disabled`,
+`allowSharedKeyAccess` is `false`, `pe-$BASE-blob` is connected to the `blob`
+group in the private-endpoint subnet, and both private DNS zones
+(`privatelink.blob.core.windows.net` and
+`$BASE.private.postgres.database.azure.com`) are linked to the VNet. Confirm
+from inside the cluster if needed:
+
+```bash
+kubectl -n "$NAMESPACE" run dns-check --rm -i --restart=Never \
+  --image=busybox:1.36 -- nslookup "pg-$BASE.postgres.database.azure.com"
+```
+
+The name must resolve to a private address in the VNet. The port-forward below
+remains useful for diagnostics and for the live upload checks:
 
 ```bash
 kubectl -n "$NAMESPACE" port-forward \
   "svc/${RELEASE_NAME}-stratum-api" 8080:8080
 ```
+
+The API checks in runbook section 10 still work through the port-forward; the
+same checks can use `https://$API_HOSTNAME` after the certificate is Ready.
 
 ## 5. Security model
 
@@ -409,8 +572,42 @@ kubectl -n "$NAMESPACE" port-forward \
   `prevent_destroy = true` protects the PostgreSQL server and database, the
   storage account and container, the Service Bus namespace and queue, and the
   resource group lock. The budget sends email only and does not stop spending.
+  The AGC, WAF policy, private endpoint and zone-redundant General Purpose
+  PostgreSQL add cost; HA roughly doubles database compute. Review the monthly
+  budget before apply.
+- **AGC TLS ingress and WAF.** The chart renders a Gateway API `Gateway` on
+  `azure-alb-external` bound to the Terraform-created AGC frontend. HTTPS 443
+  terminates a cert-manager Certificate issued by Let's Encrypt production via
+  HTTP-01 on the HTTP 80 listener; HTTP 80 returns a 301 redirect. The AGC
+  security policy binds the Terraform WAF policy in Prevention mode with
+  `Microsoft_DefaultRuleSet` 2.1, 128 KB request body limits and a 40 MB upload
+  limit. AGC does not support OWASP CRS, DRS 2.2 or WAF rate-limit rules; the
+  application enforces per-tenant limits. `waf_allowed_ip_cidrs` is optional and
+  empty by default. The cert-manager account key and TLS certificate are
+  Kubernetes Secrets in the release namespace. The API NetworkPolicy allows
+  port 8080 only from the AGC subnet CIDR (`agc_subnet_prefix`) and port 9090
+  from the observability namespace.
+- **ALB controller identity and private data.** Terraform creates a
+  user-assigned identity federated to
+  `system:serviceaccount:azure-alb-system:alb-controller-sa` with `Reader` on
+  the AKS node resource group, `AppGw for Containers Configuration Manager` on
+  the application resource group and `Network Contributor` on the AGC subnet.
+  The `10.20.0.0/16` VNet has dedicated AKS, AGC, private-endpoint and
+  PostgreSQL subnets; the AGC and PostgreSQL subnets are delegated. PostgreSQL
+  has public access disabled, the delegated subnet, private DNS
+  (`<BASE>.private.postgres.database.azure.com`), no firewall rule,
+  `require_secure_transport = ON`, `GP_Standard_D2ds_v5` zone-redundant HA in
+  distinct zones 1 and 2, auto-grow, 14-day backups and `prevent_destroy`. Blob
+  disables public access, shared-key access and nested public items, keeps the
+  `documents` container private, and uses a private endpoint in the
+  private-endpoint subnet with a linked `privatelink.blob.core.windows.net`
+  zone plus workload identity data roles. The container is created through ARM
+  with the `azapi` provider (`azapi_resource.documents_container`), not the
+  Blob data plane, so Terraform does not call the disabled public endpoint or
+  use a shared key. No storage key or connection string is mounted.
 - **Post-deploy verification.** The smoke step port-forwards the API and
-  Jaeger without exposing an Ingress. Every readiness and smoke request has a
+  Jaeger; the public API is exposed only through the AGC HTTPS listener with
+  WAF. Every readiness and smoke request has a
   `curl --max-time` limit, so a stalled request fails the smoke step and can
   trigger rollback. It passes `SEED_API_KEY` through the step environment and
   does not echo it. The seed key is visible in `curl -H` arguments on the
@@ -449,8 +646,9 @@ kubectl -n "$NAMESPACE" port-forward \
 - **Plan then apply.** The workflow saves the plan and applies that file. It
   does not apply an unreviewed fresh plan.
 - **Observability access.** Collector, Prometheus, Alertmanager, Grafana and
-  Jaeger are ClusterIP Services with no Ingress. The app NetworkPolicies allow
-  port 9090 only from the `observability` namespace. The observability
+  Jaeger are ClusterIP Services with no Ingress, separate from the API ingress
+  above. The app NetworkPolicies allow port 9090 only from the `observability`
+  namespace. The observability
   NetworkPolicies allow the app namespace to send OTLP only to the collector,
   allow Prometheus to scrape only the app Pods and reach the collector and
   Alertmanager, allow Grafana to reach only Prometheus and Jaeger, and allow no
@@ -479,6 +677,7 @@ The workflow does not destroy resources. Choose the smallest rollback:
 | Bad values or failed first install | `--atomic` removes the failed release; fix the values and rerun |
 | Bad upgrade | `--atomic` rolls back to the previous successful revision; fix the values and rerun |
 | Bad image | Rerun the workflow on a commit with a good image, or install the previous tag |
+| API TLS ingress or WAF config is wrong | Fix the values/overlay or revert the chart change; inspect `Gateway`, `HTTPRoute`, `Issuer`, `Certificate` and `WebApplicationFirewallPolicy` in the release namespace. DNS or certificate problems are fixed at the DNS/provider side, not by app rollback |
 | Queue backlog or worker loop | Pause KEDA, stop the API, fix the worker |
 | Whole environment | Uninstall the chart, remove the guardrails in a reviewed change, then `terraform destroy` with the remote backend |
 
@@ -563,7 +762,9 @@ commands from `infra/terraform/azure` with the approved backend initialized.
      --query '[].{role:roleDefinitionName,scope:scope}' -o table
    ```
    Delete any bootstrap role grants shown on `DEPLOY_SCOPE` and the state
-   container as well.
+   container as well. If the compromised principal is the ALB controller
+   workload identity, also remove its federated credential and the three
+   `azurerm_role_assignment.alb_*` grants in a reviewed Terraform change.
 5. Make the durable Terraform and workflow input changes **before restoring the
    lock**. If `deploy_principal_id` still names the revoked principal, the next
    ordinary Terraform apply recreates
@@ -718,6 +919,12 @@ approval.
 | Prometheus target is down | Check the headless `*-metrics` Service names, port 9090 and NetworkPolicy ingress from `observability`; the worker target is down while KEDA keeps it at zero |
 | Grafana login fails | Read the `grafana-admin` Secret; after changing `grafana.adminPassword`, run `kubectl -n observability rollout restart deployment/grafana` |
 | No traces in Jaeger | Check that `otel.endpoint` is not empty; the workflow keeps the `values-aks.yaml` collector URL when `OTEL_ENDPOINT` is unset and rejects external overrides before deploying |
+| Certificate is not Ready or HTTP-01 challenge is pending | Confirm the DNS CNAME from `API_HOSTNAME` to `terraform output -raw agc_frontend_fqdn` exists and propagated; inspect `kubectl -n <namespace> describe certificate,order,challenge`; verify the Gateway has the HTTP 80 listener and `alb.networking.azure.io` frontend association |
+| Gateway is not Accepted or ALB controller is failing | Check `ALB_CLIENT_ID` equals `terraform output -raw alb_controller_identity_client_id`, the federated subject is `system:serviceaccount:azure-alb-system:alb-controller-sa`, and the identity has Reader on the AKS node resource group, AppGw for Containers Configuration Manager on the app resource group and Network Contributor on the AGC subnet; check `kubectl -n azure-alb-system logs deployment/alb-controller` and `kubectl get gatewayclass azure-alb-external` |
+| AGC returns 502 or 504 | Check the Gateway backend Service name/port, API Pod readiness, and that the API NetworkPolicy allows port 8080 from the AGC subnet (`networkPolicy.apiIngressCidrs` from `terraform output -raw agc_subnet_prefix`) |
+| WAF blocks a legitimate upload | The WAF body limit is 128 KB and the file upload limit is 40 MB while the app accepts up to 32 MiB; inspect `WebApplicationFirewallPolicy` and the AGC WAF policy settings. `waf_allowed_ip_cidrs` only restricts clients; it does not bypass managed rules. AGC cannot add a rate-limit rule |
+| PostgreSQL connection fails | Check the private DNS zone `<BASE>.private.postgres.database.azure.com` is linked to the VNet, the server has public access disabled with no firewall rule, the delegated subnet is correct, and the API connects with `sslmode=require`; resolve the server name from a Pod |
+| Blob request returns 403 | Shared-key access is disabled; the workload must use workload identity with the Blob data role. Check the private endpoint connection, `privatelink.blob.core.windows.net` link and `public_network_access_enabled = false` |
 | Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` (at least 1) as repository variables and run the workflow. Check `terraform output -raw budget_name`, the subscription scope and that the deploy identity has subscription budget permission; alert delivery is email only |
 | Delete is denied | The application resource group or state resource group has a `CanNotDelete` lock; use the reviewed teardown path in section 6 |
 | Rollback check fails | Read the `helm history` error. The latest revision must be `deployed`; an upgrade needs a previous `superseded` revision and a readable manifest |
@@ -727,11 +934,26 @@ approval.
 ## 8. Known limits
 
 - The workflow and bootstrap have not run against Azure. The live evidence is
-  still open in ticket 34.
+  still open in ticket 34. AGC TLS/WAF, cert-manager HTTP-01 issuance, private
+  endpoints/DNS and zone-redundant PostgreSQL failover are also unverified live.
 - There is no image scan before the push.
-- PostgreSQL is public with the Azure-services firewall rule; there is no
-  private endpoint or delegated subnet.
-- The chart has no Ingress or TLS.
+- PostgreSQL and Blob are reachable only through private access, but both
+  private DNS resolution and the zone-redundant database failover have not been
+  live-tested. The default `GP_Standard_D2ds_v5` Server uses zones 1 and 2 and
+  roughly doubles database compute cost versus a single instance; the region
+  must support availability zones. Backup retention defaults to 14 days and can
+  be set from 7 to 35 before first apply. There is no read replica.
+- The chart uses an AGC Gateway API TLS ingress with WAF, not a port-forward-only
+  edge. It requires a manual DNS CNAME from `API_HOSTNAME` to the AGC frontend
+  before Let's Encrypt can issue the certificate; the deploy workflow does not
+  wait for `Certificate Ready`. AGC WAF supports DRS 2.1 only (no OWASP CRS or
+  DRS 2.2) and has no rate-limit rule, so per-tenant application limits remain
+  the rate control. Terraform does not create WAF diagnostic log settings.
+  Client IP allowlisting is empty by default. The observability stack still has
+  no Ingress.
+- The module creates the VNet and moves AKS into its AKS subnet. Applying it to
+  a cluster from before ticket 41 would replace AKS; reselect the VNet before a
+  plan. This is a first-apply-only change.
 - The observability stack uses emptyDir storage. Prometheus metrics and Jaeger
   traces do not survive pod restarts. Alertmanager routes alerts to a default
   receiver with no external notification integration; add a receiver for
@@ -779,3 +1001,6 @@ approval.
   workflow.
 - [Ticket 39](../../.scratch/stratum/issues/39-aks-observability.md) — the AKS
   observability stack.
+- [Ticket 41](../../.scratch/stratum/issues/41-safe-external-private-access.md)
+  — AGC TLS ingress, WAF, private PostgreSQL/Blob access and the database tier
+  and zone review.

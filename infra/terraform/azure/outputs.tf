@@ -65,3 +65,39 @@ output "budget_name" {
 output "resource_group_lock" {
   value = azurerm_management_lock.resource_group.name
 }
+
+output "vnet_name" {
+  value = azurerm_virtual_network.main.name
+}
+
+output "vnet_address_space" {
+  value = azurerm_virtual_network.main.address_space
+}
+
+output "agc_id" {
+  value = azurerm_application_load_balancer.main.id
+}
+
+output "agc_frontend_name" {
+  value = azurerm_application_load_balancer_frontend.main.name
+}
+
+output "agc_frontend_fqdn" {
+  value = azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name
+}
+
+output "agc_subnet_prefix" {
+  value = local.agc_subnet_prefix
+}
+
+output "waf_policy_id" {
+  value = azurerm_web_application_firewall_policy.main.id
+}
+
+output "alb_controller_identity_client_id" {
+  value = azurerm_user_assigned_identity.alb.client_id
+}
+
+output "postgres_private_dns_zone" {
+  value = azurerm_private_dns_zone.postgres.name
+}
