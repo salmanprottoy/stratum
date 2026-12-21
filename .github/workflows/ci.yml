@@ -144,6 +144,8 @@ jobs:
         run: python3 scripts/ci/check_deploy_workflow.py
       - name: Check deploy safety
         run: python3 scripts/ci/check_deploy_safety.py
+      - name: Check private access and ingress
+        run: python3 scripts/ci/check_private_access.py
       - name: Check AKS render
         run: python3 scripts/ci/check_aks_render.py /tmp/stratum-aks.yaml
       - name: Check observability

@@ -116,12 +116,29 @@ keda:
   lagThreshold: "5"
   queueLength: "5"
 
+ingress:
+  # Disabled for local kind. values-aks.yaml enables it on AGC.
+  enabled: false
+  hostname: ""
+  gatewayClassName: azure-alb-external
+  alb:
+    id: ""
+    frontendName: ""
+  tls:
+    acmeEmail: ""
+    acmeServer: https://acme-v02.api.letsencrypt.org/directory
+  waf:
+    policyId: ""
+
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
 
 networkPolicy:
   enabled: true
+  # Empty denies pod/external traffic on API port 8080 (node port-forward
+  # traffic is still allowed by Kubernetes). AKS sets the AGC subnet CIDR.
+  apiIngressCidrs: []
 
 workloadIdentity:
   enabled: false

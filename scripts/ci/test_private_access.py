@@ -1,0 +1,556 @@
+import unittest
+from pathlib import Path
+from typing import Optional
+
+import check_private_access
+
+REPO = Path(__file__).resolve().parents[2]
+MAIN = REPO / "infra/terraform/azure/main.tf"
+VARIABLES = REPO / "infra/terraform/azure/variables.tf"
+OUTPUTS = REPO / "infra/terraform/azure/outputs.tf"
+VERSIONS = REPO / "infra/terraform/azure/versions.tf"
+WORKFLOW = REPO / ".github/workflows/deploy.yml"
+
+
+def read(path: Path) -> str:
+    return path.read_text()
+
+
+def replace_once(text: str, old: str, new: str) -> str:
+    if old not in text:
+        raise AssertionError(f"fixture text not found: {old!r}")
+    changed = text.replace(old, new, 1)
+    if changed == text:
+        raise AssertionError(f"fixture mutation made no change: {old!r}")
+    return changed
+
+
+def swap_step_before(text: str, step: str, before: str) -> str:
+    start = text.index(f"      - name: {step}\n")
+    end = text.find("\n      - ", start + 1)
+    if end == -1:
+        end = len(text)
+    block = text[start:end]
+    without = text[:start] + text[end + 1 :]
+    target = without.index(f"      - name: {before}\n")
+    return without[:target] + block + "\n" + without[target:]
+
+
+class TerraformPrivateAccessTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.main = read(MAIN)
+        self.variables = read(VARIABLES)
+        self.outputs = read(OUTPUTS)
+
+    def errors(
+        self,
+        *,
+        main: Optional[str] = None,
+        variables: Optional[str] = None,
+        outputs: Optional[str] = None,
+    ):
+        return check_private_access.check_terraform_text(
+            self.main if main is None else main,
+            self.variables if variables is None else variables,
+            self.outputs if outputs is None else outputs,
+        )
+
+    def assert_error(self, errors, *needles: str) -> None:
+        self.assertTrue(
+            any(all(needle in error for needle in needles) for error in errors),
+            errors,
+        )
+
+    def test_current_terraform_passes(self) -> None:
+        self.assertEqual([], self.errors())
+
+    def test_current_versions_pass(self) -> None:
+        self.assertEqual([], check_private_access.check_versions_text(read(VERSIONS)))
+
+    def test_versions_require_azurerm_with_agc_support(self) -> None:
+        text = read(VERSIONS).replace(
+            'version = ">= 4.39.0, < 5.0.0"', 'version = "~> 4.0"'
+        )
+        errors = check_private_access.check_versions_text(text)
+        self.assert_error(errors, "azurerm", "4.39.0")
+
+    def test_versions_require_azapi_for_arm_container(self) -> None:
+        text = read(VERSIONS).replace(
+            'version = ">= 2.0.0, < 3.0.0"', 'version = "~> 1.0"'
+        )
+        errors = check_private_access.check_versions_text(text)
+        self.assert_error(errors, "azapi", "2.0.0")
+
+    def test_aks_uses_created_subnet(self) -> None:
+        main = replace_once(
+            self.main,
+            "vnet_subnet_id = azurerm_subnet.aks.id\n",
+            "",
+        )
+        self.assert_error(self.errors(main=main), "AKS", "vnet_subnet_id")
+
+    def test_agc_subnet_is_delegated(self) -> None:
+        main = replace_once(
+            self.main,
+            '"Microsoft.ServiceNetworking/trafficControllers"',
+            '"Microsoft.Network/virtualNetworks"',
+        )
+        self.assert_error(self.errors(main=main), "AGC subnet", "ServiceNetworking")
+
+    def test_postgres_subnet_is_delegated(self) -> None:
+        main = replace_once(
+            self.main,
+            '"Microsoft.DBforPostgreSQL/flexibleServers"',
+            '"Microsoft.Network/virtualNetworks"',
+        )
+        self.assert_error(self.errors(main=main), "PostgreSQL subnet", "DBforPostgreSQL")
+
+    def test_subnet_cidrs_must_not_overlap(self) -> None:
+        main = replace_once(
+            self.main,
+            '"10.20.16.0/24"',
+            '"10.20.0.0/24"',
+        )
+        self.assert_error(self.errors(main=main), "overlap")
+
+    def test_agc_subnet_cidr_must_be_inside_vnet(self) -> None:
+        main = replace_once(
+            self.main,
+            '"10.20.16.0/24"',
+            '"10.99.16.0/24"',
+        )
+        self.assert_error(self.errors(main=main), "inside", "VNet")
+
+    def test_agc_waf_is_prevention(self) -> None:
+        main = replace_once(self.main, '"Prevention"', '"Detection"')
+        self.assert_error(self.errors(main=main), "WAF", "Prevention")
+
+    def test_agc_waf_uses_supported_rule_set(self) -> None:
+        main = replace_once(self.main, 'version = "2.1"', 'version = "2.2"')
+        self.assert_error(self.errors(main=main), "WAF", "2.1")
+
+    def test_agc_waf_rejects_crs_rule_set(self) -> None:
+        main = replace_once(
+            self.main,
+            'type    = "Microsoft_DefaultRuleSet"',
+            'type    = "Microsoft_DefaultRuleSet"\n      # "Microsoft_DefaultRuleSet"',
+        )
+        main = replace_once(
+            main,
+            'version = "2.1"',
+            'version = "2.1"\n    }\n    managed_rule_set {\n      type    = "OWASP"\n      version = "3.2"',
+        )
+        self.assert_error(self.errors(main=main), "WAF", "DefaultRuleSet")
+
+    def test_agc_waf_file_upload_limit_covers_app_upload(self) -> None:
+        main = replace_once(
+            self.main,
+            "file_upload_limit_in_mb          = 40",
+            "file_upload_limit_in_mb          = 20",
+        )
+        self.assert_error(self.errors(main=main), "WAF", "file upload")
+
+    def test_agc_waf_has_ip_allowlist_custom_rule(self) -> None:
+        main = replace_once(
+            self.main,
+            'variable_name = "RemoteAddr"',
+            'variable_name = "RequestUri"',
+        )
+        self.assert_error(self.errors(main=main), "WAF", "RemoteAddr")
+
+    def test_agc_security_policy_binds_waf(self) -> None:
+        main = replace_once(
+            self.main,
+            'resource "azurerm_application_load_balancer_security_policy" "main"',
+            'resource "azurerm_application_load_balancer_security_policy" "old"',
+        )
+        self.assert_error(self.errors(main=main), "security policy")
+
+    def test_alb_identity_federated_subject(self) -> None:
+        main = replace_once(
+            self.main,
+            "system:serviceaccount:azure-alb-system:alb-controller-sa",
+            "system:serviceaccount:default:alb-controller-sa",
+        )
+        self.assert_error(self.errors(main=main), "ALB", "federated")
+
+    def test_alb_identity_roles(self) -> None:
+        mutations = (
+            (
+                "Reader",
+                "azurerm_kubernetes_cluster.main.node_resource_group_id",
+                "ALB node",
+            ),
+            (
+                "AppGw for Containers Configuration Manager",
+                "azurerm_resource_group.main.id",
+                "ALB configuration",
+            ),
+            (
+                "Network Contributor",
+                "azurerm_subnet.agc.id",
+                "ALB subnet",
+            ),
+        )
+        for role, scope, label in mutations:
+            with self.subTest(role=role):
+                main = replace_once(
+                    self.main,
+                    f'role_definition_name = "{role}"',
+                    'role_definition_name = "Reader"'
+                    if role != "Reader"
+                    else 'role_definition_name = "Contributor"',
+                )
+                errors = self.errors(main=main)
+                self.assert_error(errors, label)
+
+    def test_postgres_is_private_with_ha(self) -> None:
+        mutations = (
+            (
+                "public_network_access_enabled = false",
+                "public_network_access_enabled = true",
+                "PostgreSQL public network access",
+            ),
+            (
+                "delegated_subnet_id           = azurerm_subnet.postgres.id",
+                "",
+                "PostgreSQL delegated subnet",
+            ),
+            (
+                "private_dns_zone_id           = azurerm_private_dns_zone.postgres.id",
+                "",
+                "PostgreSQL private DNS",
+            ),
+            ('mode                      = "ZoneRedundant"', 'mode                      = "SameZone"', "PostgreSQL high availability"),
+            (
+                "auto_grow_enabled             = true",
+                "auto_grow_enabled             = false",
+                "PostgreSQL storage auto-grow",
+            ),
+        )
+        for old, new, label in mutations:
+            with self.subTest(label=label):
+                main = replace_once(self.main, old, new)
+                self.assert_error(self.errors(main=main), label)
+
+    def test_postgres_tier_default_is_general_purpose(self) -> None:
+        variables = replace_once(
+            self.variables,
+            'default     = "GP_Standard_D2ds_v5"',
+            'default     = "B_Standard_B1ms"',
+        )
+        self.assert_error(self.errors(variables=variables), "postgres_sku_name", "General Purpose")
+
+    def test_postgres_tier_validation_rejects_burstable(self) -> None:
+        variables = replace_once(
+            self.variables,
+            'condition     = startswith(var.postgres_sku_name, "GP_") || startswith(var.postgres_sku_name, "MO_")',
+            "condition     = true",
+        )
+        self.assert_error(self.errors(variables=variables), "postgres_sku_name", "validation")
+
+    def test_postgres_zones_must_differ(self) -> None:
+        main = replace_once(
+            self.main,
+            "condition     = var.postgres_primary_zone != var.postgres_standby_zone",
+            "condition     = true",
+        )
+        self.assert_error(self.errors(main=main), "PostgreSQL", "zone")
+
+    def test_postgres_zone_defaults_are_distinct(self) -> None:
+        variables = replace_once(
+            self.variables,
+            'default     = "2"',
+            'default     = "1"',
+        )
+        self.assert_error(self.errors(variables=variables), "postgres_standby_zone")
+
+    def test_postgres_backup_retention_validation(self) -> None:
+        variables = replace_once(
+            self.variables,
+            "condition     = var.postgres_backup_retention_days >= 7 && var.postgres_backup_retention_days <= 35",
+            "condition     = var.postgres_backup_retention_days >= 0",
+        )
+        self.assert_error(self.errors(variables=variables), "postgres_backup_retention_days", "validation")
+
+    def test_postgres_private_dns_zone_name_suffix(self) -> None:
+        main = replace_once(
+            self.main,
+            '"${local.base}.private.postgres.database.azure.com"',
+            '"postgres.database.azure.com"',
+        )
+        self.assert_error(self.errors(main=main), "PostgreSQL private DNS zone")
+
+    def test_postgres_private_dns_zone_cannot_match_server(self) -> None:
+        main = replace_once(
+            self.main,
+            '"${local.base}.private.postgres.database.azure.com"',
+            '"pg-${local.base}.postgres.database.azure.com"',
+        )
+        self.assert_error(self.errors(main=main), "PostgreSQL private DNS zone")
+
+    def test_postgres_private_dns_link_before_server(self) -> None:
+        main = replace_once(
+            self.main,
+            "depends_on = [azurerm_private_dns_zone_virtual_network_link.postgres]",
+            "",
+        )
+        self.assert_error(self.errors(main=main), "PostgreSQL", "depends_on")
+
+    def test_postgres_requires_secure_transport(self) -> None:
+        main = replace_once(self.main, 'value     = "ON"', 'value     = "OFF"')
+        self.assert_error(self.errors(main=main), "require_secure_transport", "ON")
+
+    def test_postgres_firewall_rule_is_forbidden(self) -> None:
+        main = self.main + """
+
+resource "azurerm_postgresql_flexible_server_firewall_rule" "azure_services" {
+  name             = "allow-azure-services"
+  server_id        = azurerm_postgresql_flexible_server.main.id
+  start_ip_address = "0.0.0.0"
+  end_ip_address   = "0.0.0.0"
+}
+"""
+        self.assert_error(self.errors(main=main), "firewall")
+
+    def test_storage_public_access_and_shared_key_disabled(self) -> None:
+        for old, new, label in (
+            (
+                "shared_access_key_enabled       = false",
+                "shared_access_key_enabled       = true",
+                "shared-key",
+            ),
+            (
+                "public_network_access_enabled   = false",
+                "public_network_access_enabled   = true",
+                "public network access",
+            ),
+        ):
+            with self.subTest(label=label):
+                main = replace_once(self.main, old, new)
+                self.assert_error(self.errors(main=main), "storage", label)
+
+    def test_storage_container_uses_arm_resource_not_data_plane(self) -> None:
+        main = replace_once(
+            self.main,
+            'resource "azapi_resource" "documents_container"',
+            'resource "azapi_resource" "documents_container_removed"',
+        )
+        self.assert_error(self.errors(main=main), "azapi_resource.documents_container")
+
+    def test_storage_container_arm_resource_is_private(self) -> None:
+        mutations = (
+            (
+                'publicAccess = "None"',
+                'publicAccess = "Blob"',
+                "publicAccess",
+            ),
+            (
+                'name      = "documents"',
+                'name      = "other"',
+                "documents",
+            ),
+            (
+                'parent_id = "${azurerm_storage_account.main.id}/blobServices/default"',
+                'parent_id = "${azurerm_storage_account.main.id}/blobServices/other"',
+                "parent_id",
+            ),
+        )
+        for old, new, label in mutations:
+            with self.subTest(label=label):
+                main = replace_once(self.main, old, new)
+                self.assert_error(self.errors(main=main), "container", label)
+
+    def test_azurerm_storage_container_is_rejected(self) -> None:
+        main = self.main + """
+resource "azurerm_storage_container" "documents" {
+  name                  = "documents"
+  storage_account_id    = azurerm_storage_account.main.id
+  container_access_type = "private"
+}
+"""
+        self.assert_error(self.errors(main=main), "azurerm_storage_container", "data plane")
+
+    def test_blob_private_endpoint_and_dns(self) -> None:
+        mutations = (
+            (
+                'subresource_names              = ["blob"]',
+                'subresource_names              = ["file"]',
+                "private endpoint",
+            ),
+            (
+                "subnet_id           = azurerm_subnet.private_endpoints.id",
+                "subnet_id           = azurerm_subnet.aks.id",
+                "private endpoint subnet",
+            ),
+            (
+                'name                = "privatelink.blob.core.windows.net"',
+                'name                = "privatelink.file.core.windows.net"',
+                "Blob private DNS zone",
+            ),
+            (
+                "private_dns_zone_name = azurerm_private_dns_zone.blob.name",
+                "private_dns_zone_name = azurerm_private_dns_zone.postgres.name",
+                "Blob private DNS link",
+            ),
+        )
+        for old, new, label in mutations:
+            with self.subTest(label=label):
+                main = replace_once(self.main, old, new)
+                self.assert_error(self.errors(main=main), label)
+
+    def test_required_outputs_exist(self) -> None:
+        for name in (
+            "agc_id",
+            "agc_frontend_name",
+            "agc_frontend_fqdn",
+            "agc_subnet_prefix",
+            "waf_policy_id",
+            "alb_controller_identity_client_id",
+            "postgres_private_dns_zone",
+            "vnet_name",
+            "vnet_address_space",
+        ):
+            with self.subTest(name=name):
+                outputs = replace_once(
+                    self.outputs,
+                    f'output "{name}"',
+                    f'output "{name}_removed"',
+                )
+                errors = self.errors(outputs=outputs)
+                self.assertTrue(
+                    any(f"output {name}" in error for error in errors), errors
+                )
+
+    def test_agc_frontend_output_maps_to_frontend_fqdn(self) -> None:
+        outputs = replace_once(
+            self.outputs,
+            "value = azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name",
+            "value = azurerm_application_load_balancer_frontend.main.name",
+        )
+        self.assert_error(self.errors(outputs=outputs), "agc_frontend_fqdn")
+
+
+class WorkflowEdgeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflow = read(WORKFLOW)
+
+    def errors(self, text: Optional[str] = None):
+        return check_private_access.check_workflow_text(
+            self.workflow if text is None else text
+        )
+
+    def assert_error(self, errors, *needles: str) -> None:
+        self.assertTrue(
+            any(all(needle in error for needle in needles) for error in errors),
+            errors,
+        )
+
+    def test_current_workflow_passes(self) -> None:
+        self.assertEqual([], self.errors())
+
+    def test_workflow_requires_ingress_variables(self) -> None:
+        for name in ("API_HOSTNAME", "ACME_EMAIL"):
+            with self.subTest(name=name):
+                text = replace_once(
+                    self.workflow,
+                    f"      {name}: ${{{{ vars.{name} }}}}\n",
+                    "",
+                )
+                self.assert_error(self.errors(text), name, "vars.")
+
+    def test_preflight_requires_ingress_variables(self) -> None:
+        for name in ("API_HOSTNAME", "ACME_EMAIL"):
+            with self.subTest(name=name):
+                text = replace_once(
+                    self.workflow,
+                    f"            {name} ",
+                    "            ",
+                )
+                self.assert_error(self.errors(text), name, "preflight")
+
+    def test_preflight_validates_hostname_and_email(self) -> None:
+        hostname_guard = (
+            '          if [[ ! "$API_HOSTNAME" =~ '
+            '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$ ]]; then\n'
+        )
+        email_guard = (
+            '          if [[ ! "$ACME_EMAIL" =~ '
+            '^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$ ]]; then\n'
+        )
+        for guard, name in (
+            (hostname_guard, "API_HOSTNAME"),
+            (email_guard, "ACME_EMAIL"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(guard, self.workflow)
+                errors = self.errors(replace_once(self.workflow, guard, ""))
+                self.assert_error(errors, name, "preflight")
+
+    def test_alb_controller_is_pinned(self) -> None:
+        for old, new in (
+            ("--version 1.13.1", "--version latest"),
+            (
+                "--set albController.installGatewayApiCRDs=true",
+                "--set albController.installGatewayApiCRDs=false",
+            ),
+            (
+                '--set albController.podIdentity.clientID="$ALB_CLIENT_ID"',
+                "--set albController.podIdentity.clientID=static",
+            ),
+        ):
+            with self.subTest(old=old):
+                errors = self.errors(replace_once(self.workflow, old, new))
+                self.assert_error(errors, "ALB Controller")
+
+    def test_cert_manager_is_pinned_with_gateway_api(self) -> None:
+        for old, new in (
+            ("--version v1.19.3", "--version v1.20.0"),
+            ("--set config.enableGatewayAPI=true", "--set config.enableGatewayAPI=false"),
+            ("--set crds.enabled=true", "--set crds.enabled=false"),
+        ):
+            with self.subTest(old=old):
+                errors = self.errors(replace_once(self.workflow, old, new))
+                self.assert_error(errors, "cert-manager")
+
+    def test_edge_controllers_install_after_aks_and_before_app(self) -> None:
+        text = swap_step_before(
+            self.workflow, "Install cert-manager", "Install AGC ALB Controller"
+        )
+        self.assert_error(
+            self.errors(text), "cert-manager", "ALB Controller"
+        )
+
+    def test_reads_edge_outputs(self) -> None:
+        for output, variable in (
+            ("alb_controller_identity_client_id", "ALB_CLIENT_ID"),
+            ("agc_frontend_fqdn", "AGC_FRONTEND_FQDN"),
+        ):
+            with self.subTest(output=output):
+                line = (
+                    f'            echo "{variable}=$(terraform output -raw {output})"\n'
+                )
+                self.assertIn(line, self.workflow)
+                errors = self.errors(replace_once(self.workflow, line, ""))
+                self.assert_error(errors, variable)
+
+    def test_workflow_verifies_ingress_objects(self) -> None:
+        for resource in (
+            "gateway",
+            "httproute",
+            "certificate",
+            "issuer",
+            "webapplicationfirewallpolicy.alb.networking.azure.io",
+        ):
+            with self.subTest(resource=resource):
+                line = (
+                    f'          kubectl -n "$NAMESPACE" get {resource} '
+                    "--request-timeout=30s\n"
+                )
+                self.assertIn(line, self.workflow)
+                errors = self.errors(replace_once(self.workflow, line, ""))
+                self.assert_error(errors, "Verify ingress", resource)
+
+
+if __name__ == "__main__":
+    unittest.main()
