@@ -116,7 +116,7 @@ These gaps block a first run:
 | PostgreSQL access | Private delegated subnet and private DNS; no public access or firewall rule | Keep the defaults and use a region with availability zones; the connection is direct with `sslmode=require` |
 | Database tier and zones | `GP_Standard_D2ds_v5`, zone-redundant HA in zones 1 and 2, 14-day backups | Accept the cost and zone requirement, or override `postgres_sku_name`, `postgres_primary_zone`, `postgres_standby_zone` and `postgres_backup_retention_days` before first apply; Burstable is rejected |
 | Public API | AGC Gateway API TLS ingress with WAF | Set `API_HOSTNAME` and `ACME_EMAIL`, apply, then create a DNS CNAME to `agc_frontend_fqdn`; no port-forward-only mode in AKS values |
-| WAF client allowlist | Empty (all clients pass through managed rules) | Add `waf_allowed_ip_cidrs` in tfvars before apply if the approved deployment restricts client IPs |
+| WAF client allowlist | Empty (all clients pass through managed rules) | Add `waf_allowed_ip_cidrs` in tfvars before apply if the approved deployment restricts client IPs; the `/.well-known/acme-challenge/` path stays exempt for HTTP-01; the GitHub workflow uses Terraform defaults, not `deploy.local.tfvars` |
 | Observability | `infra/observability` chart; collector URL in `values-aks.yaml` | Install the chart before the app chart (section 7.1) |
 | Worker capacity | KEDA max 10, two nodes | Set a max that fits, or enable node autoscaling |
 | Providers | OpenAI in the AKS values | Use `fake` for the first infrastructure run, or set keys and a cost cap |
@@ -148,7 +148,7 @@ resource.
 | `postgres_primary_zone` | No | `1` | Primary availability zone; the region must support availability zones |
 | `postgres_standby_zone` | No | `2` | Standby zone; must differ from the primary zone |
 | `postgres_backup_retention_days` | No | `14` | Backup retention in days, 7 to 35 |
-| `waf_allowed_ip_cidrs` | No | `[]` | Optional client CIDR allowlist; non-empty adds a negated `RemoteAddr` `IPMatch` block rule; listed clients still pass through managed rules |
+| `waf_allowed_ip_cidrs` | No | `[]` | Optional client CIDR allowlist; non-empty adds a negated `RemoteAddr` `IPMatch` block rule except for `RequestUri` beginning with `/.well-known/acme-challenge/`; listed clients still pass through managed rules |
 | `monthly_budget_amount` | No | `100` | Approved monthly subscription budget amount; minimum 1 |
 | `budget_alert_email` | Yes | none | Approved email mailbox for budget alerts |
 | `tags` | No | project and owner | Add cost and owner tags |
@@ -493,7 +493,9 @@ Check the plan:
   Prevention mode, `Microsoft_DefaultRuleSet` 2.1 only, request body checks,
   a 128 KB request body limit, a 40 MB file upload limit and an optional
   negated `RemoteAddr` `IPMatch` block rule when `waf_allowed_ip_cidrs` is
-  non-empty. AGC has no WAF rate-limit rule.
+  non-empty. The block rule exempts `RequestUri` beginning with
+  `/.well-known/acme-challenge/` for HTTP-01 certificate validation. AGC has
+  no WAF rate-limit rule.
 - The ALB controller identity has a federated credential for
   `system:serviceaccount:azure-alb-system:alb-controller-sa` and three role
   assignments: Reader on the AKS node resource group, AppGw for Containers
@@ -534,6 +536,11 @@ close the open check in [ticket 27](../../.scratch/stratum/issues/27-terraform.m
 
 Do not change `deploy.local.tfvars` between this plan and the apply. A changed
 value needs a new plan and a new approval.
+
+The GitHub deploy workflow does not load `deploy.local.tfvars`; it uses
+Terraform defaults. A later workflow apply reverts an override that exists only
+in this local file. Put settings that a workflow deployment must keep in
+reviewed Terraform defaults or an input the workflow passes.
 
 Stop here for approval. Send the plan summary, the provider version and the
 open decisions to the release owner. Do not apply an unapproved plan.
@@ -1248,7 +1255,8 @@ HTTPS location, and the SQL-injection test request returns `403` from the WAF
 in Prevention mode. AGC has no WAF rate-limit rule and Terraform creates no WAF
 diagnostic log settings; keep the curl outputs and WAF policy settings as
 evidence. If `waf_allowed_ip_cidrs` is non-empty, a request from a client
-outside the list also returns `403`.
+outside the list also returns `403`, except on the exempt
+`/.well-known/acme-challenge/` path.
 
 Check the ingress objects and API NetworkPolicy:
 

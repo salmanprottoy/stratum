@@ -26,7 +26,9 @@ The implementation adds:
   delegated AGC (`/24`), private-endpoint (`/24`) and delegated PostgreSQL
   (`/24`) subnets; AGC subnet association, frontend, WAF policy in Prevention
   mode with DRS 2.1 only, 128 KB body limits, 40 MB upload limit, optional
-  `RemoteAddr` IPMatch allowlist custom rule, and AGC security policy binding;
+  `RemoteAddr` IPMatch allowlist custom rule that exempts `RequestUri`
+  beginning with `/.well-known/acme-challenge/` for HTTP-01, and AGC
+  security policy binding;
   ALB controller user-assigned identity, federated credential and
   least-privilege roles; Blob private endpoint, `privatelink.blob...` zone and
   link, and an ARM-created `azapi_resource.documents_container`
@@ -49,9 +51,16 @@ The implementation adds:
   render guardrails/tests, CI check step, README, security model, deployment
   docs and tickets.
 
-Checked on 2026-12-21:
+Review pass (2026-12-22, PR #27): fixed CodeRabbit findings: the WAF allowlist
+rule now exempts the ACME HTTP-01 challenge path; docs state that the GitHub
+workflow does not load `deploy.local.tfvars`; guardrails now check both
+`for_each` branches, the ACME exemption, all three ALB role principal IDs, HCL
+comments before provider constraints, output `value` assignments, and
+NetworkPolicy rules with omitted or ranged ports and selector peers.
 
-- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 369 tests.
+Checked on 2026-12-22:
+
+- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 381 tests.
 - `helm lint` with `values-kind.yaml` passed; `helm template` with
   `values-aks.yaml` passed `scripts/ci/check_aks_render.py`; the rendered
   observability and app charts passed `scripts/ci/check_observability.py`.

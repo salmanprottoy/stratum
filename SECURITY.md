@@ -114,7 +114,9 @@ endpoint, a reproduction, and the impact.
   multipart overhead). AGC does not support OWASP CRS, DRS 2.2 or WAF
   rate-limit rules; per-tenant request limits are enforced in the application.
   An optional `waf_allowed_ip_cidrs` list adds a negated `RemoteAddr` `IPMatch`
-  block custom rule for client IP allowlisting.
+  block custom rule for client IP allowlisting. The rule exempts only requests
+  whose `RequestUri` begins with `/.well-known/acme-challenge/` so Let's Encrypt
+  HTTP-01 validation can still complete.
 - **AGC controller identity.** Terraform creates a user-assigned identity
   federated to `system:serviceaccount:azure-alb-system:alb-controller-sa` with
   `Reader` on the AKS node resource group, `AppGw for Containers Configuration

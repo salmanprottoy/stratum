@@ -319,18 +319,46 @@ def _check_agc(resources: Dict[str, str], errors: List[str]) -> None:
             )
 
         custom_rules = _child_blocks(waf, 'dynamic "custom_rules"')
-        valid_custom = any(
-            _has_line(block, "for_each", r"length\(var\.waf_allowed_ip_cidrs\)\s*>\s*0.*")
-            and _has_line(block, "variable_name", r'"RemoteAddr"')
-            and _has_line(block, "operator", r'"IPMatch"')
-            and _has_line(block, "negation_condition", r"true")
-            and _has_line(block, "action", r'"Block"')
-            and _has_line(block, "match_values", r"var\.waf_allowed_ip_cidrs")
-            for block in custom_rules
-        )
-        if not valid_custom:
+
+        def _allowlist_rule_ok(block: str) -> bool:
+            if not (
+                _has_line(
+                    block,
+                    "for_each",
+                    r"length\(var\.waf_allowed_ip_cidrs\)\s*>\s*0\s*\?\s*\[1\]\s*:\s*\[\]",
+                )
+                and _has_line(block, "action", r'"Block"')
+            ):
+                return False
+            conditions = _child_blocks(block, "match_conditions")
+            has_ip_condition = any(
+                _has_line(condition, "variable_name", r'"RemoteAddr"')
+                and _has_line(condition, "operator", r'"IPMatch"')
+                and _has_line(condition, "negation_condition", r"true")
+                and _has_line(
+                    condition, "match_values", r"var\.waf_allowed_ip_cidrs"
+                )
+                for condition in conditions
+            )
+            has_challenge_exemption = any(
+                _has_line(condition, "variable_name", r'"RequestUri"')
+                and _has_line(condition, "operator", r'"BeginsWith"')
+                and _has_line(condition, "negation_condition", r"true")
+                and _has_line(
+                    condition,
+                    "match_values",
+                    r'\[\s*"/\.well-known/acme-challenge/"\s*\]',
+                )
+                for condition in conditions
+            )
+            return has_ip_condition and has_challenge_exemption
+
+        if not any(_allowlist_rule_ok(block) for block in custom_rules):
             errors.append(
-                "terraform: AGC WAF must include the RemoteAddr IPMatch allowlist rule gated on var.waf_allowed_ip_cidrs"
+                "terraform: AGC WAF must include a RemoteAddr IPMatch allowlist rule "
+                "gated with for_each = length(var.waf_allowed_ip_cidrs) > 0 ? [1] : [] "
+                "that blocks clients outside var.waf_allowed_ip_cidrs on all paths except "
+                'RequestUri beginning with "/.well-known/acme-challenge/"'
             )
 
     security_policy = resources.get("azurerm_application_load_balancer_security_policy.main")
@@ -394,6 +422,7 @@ def _check_alb_identity(resources: Dict[str, str], errors: List[str]) -> None:
             "terraform: ALB controller federated credential must reference the ALB identity",
         )
 
+    alb_principal = r"azurerm_user_assigned_identity\.alb\.principal_id"
     node_reader = resources.get("azurerm_role_assignment.alb_node_reader")
     if (
         node_reader is None
@@ -403,6 +432,7 @@ def _check_alb_identity(resources: Dict[str, str], errors: List[str]) -> None:
             "scope",
             r"azurerm_kubernetes_cluster\.main\.node_resource_group_id",
         )
+        or not _has_line(node_reader, "principal_id", alb_principal)
     ):
         errors.append(
             "terraform: ALB node Reader role assignment on the AKS node resource group is required"
@@ -417,6 +447,7 @@ def _check_alb_identity(resources: Dict[str, str], errors: List[str]) -> None:
             r'"AppGw for Containers Configuration Manager"',
         )
         or not _has_line(config_manager, "scope", r"azurerm_resource_group\.main\.id")
+        or not _has_line(config_manager, "principal_id", alb_principal)
     ):
         errors.append(
             "terraform: ALB configuration manager role assignment on the resource group is required"
@@ -429,6 +460,7 @@ def _check_alb_identity(resources: Dict[str, str], errors: List[str]) -> None:
             subnet_network, "role_definition_name", r'"Network Contributor"'
         )
         or not _has_line(subnet_network, "scope", r"azurerm_subnet\.agc\.id")
+        or not _has_line(subnet_network, "principal_id", alb_principal)
     ):
         errors.append(
             "terraform: ALB subnet Network Contributor role assignment is required"
@@ -747,6 +779,7 @@ def _check_postgres(
 
 def check_versions_text(text: str) -> List[str]:
     errors: List[str] = []
+    text = _strip_hcl(text)
     if not re.search(
         r'azurerm\s*=\s*\{[^}]*version\s*=\s*">= 4\.39\.0, < 5\.0\.0"',
         text,
@@ -787,7 +820,9 @@ def check_terraform_text(
         block = outputs.get(name)
         if block is None:
             errors.append(f"terraform: output {name} is required")
-        elif expected not in block:
+        elif not re.search(
+            rf"(?m)^\s*value\s*=\s*{re.escape(expected)}\s*$", block
+        ):
             errors.append(f"terraform: output {name} must expose {expected}")
 
     return errors

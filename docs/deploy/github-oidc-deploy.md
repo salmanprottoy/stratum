@@ -302,9 +302,13 @@ preflight fails when it is empty.
 The workflow uses Terraform defaults for the PostgreSQL tier, zones and backups
 (`GP_Standard_D2ds_v5`, zones `1` and `2`, 14-day backups) and for
 `waf_allowed_ip_cidrs` (empty). It does not pass overrides for those Terraform
-variables. Change them in a reviewed Terraform change (or manual
-`deploy.local.tfvars`) before the first apply if the approved deployment needs a
-different SKU, zones, retention or WAF client IP allowlist.
+variables and does not load `deploy.local.tfvars`. A later workflow run would
+plan the defaults and revert a value set only in a local file. If the approved
+deployment needs a different SKU, zones, retention or WAF client IP allowlist,
+make a reviewed change to the Terraform variable defaults (or add a workflow
+input that the deploy workflow passes) before the run. Use
+`deploy.local.tfvars` only for manual Terraform runs, not for settings that a
+workflow deployment must keep.
 
 Set them with `gh variable set`, for example:
 
@@ -500,7 +504,8 @@ injection pattern) and expect HTTP `403`. Terraform does not configure WAF
 diagnostic logs, so use the test request and WAF policy settings as evidence.
 If `waf_allowed_ip_cidrs` is non-empty, requests from outside the allowlist get
 HTTP `403` from the custom `RemoteAddr` `IPMatch` block rule before the managed
-rules run.
+rules run. The rule exempts requests whose URI begins with
+`/.well-known/acme-challenge/` so HTTP-01 certificate validation still works.
 
 Check private data settings:
 
@@ -583,7 +588,9 @@ same checks can use `https://$API_HOSTNAME` after the certificate is Ready.
   `Microsoft_DefaultRuleSet` 2.1, 128 KB request body limits and a 40 MB upload
   limit. AGC does not support OWASP CRS, DRS 2.2 or WAF rate-limit rules; the
   application enforces per-tenant limits. `waf_allowed_ip_cidrs` is optional and
-  empty by default. The cert-manager account key and TLS certificate are
+  empty by default; when set, the block rule exempts only the
+  `/.well-known/acme-challenge/` path so HTTP-01 issuance and renewal work.
+  The cert-manager account key and TLS certificate are
   Kubernetes Secrets in the release namespace. The API NetworkPolicy allows
   port 8080 only from the AGC subnet CIDR (`agc_subnet_prefix`) and port 9090
   from the observability namespace.

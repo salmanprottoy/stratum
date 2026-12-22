@@ -81,6 +81,26 @@ class TerraformPrivateAccessTest(unittest.TestCase):
         errors = check_private_access.check_versions_text(text)
         self.assert_error(errors, "azapi", "2.0.0")
 
+    def test_versions_ignore_commented_constraints(self) -> None:
+        cases = (
+            (
+                'version = ">= 4.39.0, < 5.0.0"',
+                'version = "~> 4.0"\n      # version = ">= 4.39.0, < 5.0.0"',
+                ("azurerm", "4.39.0"),
+            ),
+            (
+                'version = ">= 2.0.0, < 3.0.0"',
+                'version = "~> 1.0"\n      /* version = ">= 2.0.0, < 3.0.0" */',
+                ("azapi", "2.0.0"),
+            ),
+        )
+        for old, new, needles in cases:
+            with self.subTest(needles=needles):
+                text = replace_once(read(VERSIONS), old, new)
+                self.assert_error(
+                    check_private_access.check_versions_text(text), *needles
+                )
+
     def test_aks_uses_created_subnet(self) -> None:
         main = replace_once(
             self.main,
@@ -158,6 +178,37 @@ class TerraformPrivateAccessTest(unittest.TestCase):
         )
         self.assert_error(self.errors(main=main), "WAF", "RemoteAddr")
 
+    def test_agc_waf_allowlist_for_each_branches_are_not_reversed(self) -> None:
+        main = replace_once(
+            self.main,
+            "for_each = length(var.waf_allowed_ip_cidrs) > 0 ? [1] : []",
+            "for_each = length(var.waf_allowed_ip_cidrs) > 0 ? [] : [1]",
+        )
+        self.assert_error(self.errors(main=main), "WAF", "for_each")
+
+    def test_agc_waf_allowlist_exempts_acme_http01_challenge(self) -> None:
+        mutations = (
+            (
+                'variable_name = "RequestUri"',
+                'variable_name = "RequestMethod"',
+            ),
+            (
+                'operator           = "BeginsWith"',
+                'operator           = "Equal"',
+            ),
+            (
+                'operator           = "BeginsWith"\n        negation_condition = true',
+                'operator           = "BeginsWith"\n        negation_condition = false',
+            ),
+            ('"/.well-known/acme-challenge/"', '"/"'),
+        )
+        for old, new in mutations:
+            with self.subTest(old=old):
+                main = replace_once(self.main, old, new)
+                self.assert_error(
+                    self.errors(main=main), "WAF", "acme-challenge"
+                )
+
     def test_agc_security_policy_binds_waf(self) -> None:
         main = replace_once(
             self.main,
@@ -203,6 +254,25 @@ class TerraformPrivateAccessTest(unittest.TestCase):
                 )
                 errors = self.errors(main=main)
                 self.assert_error(errors, label)
+
+    def test_alb_role_assignments_use_alb_identity(self) -> None:
+        for key, label in (
+            ("alb_node_reader", "ALB node"),
+            ("alb_config_manager", "ALB configuration"),
+            ("alb_subnet_network", "ALB subnet"),
+        ):
+            with self.subTest(key=key):
+                header = f'resource "azurerm_role_assignment" "{key}"'
+                start = self.main.index(header)
+                end = self.main.index("\n}\n", start) + 3
+                block = self.main[start:end]
+                mutated = replace_once(
+                    block,
+                    "principal_id         = azurerm_user_assigned_identity.alb.principal_id",
+                    "principal_id         = azurerm_user_assigned_identity.api.principal_id",
+                )
+                main = self.main[:start] + mutated + self.main[end:]
+                self.assert_error(self.errors(main=main), label)
 
     def test_postgres_is_private_with_ha(self) -> None:
         mutations = (
@@ -427,6 +497,32 @@ resource "azurerm_storage_container" "documents" {
             self.outputs,
             "value = azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name",
             "value = azurerm_application_load_balancer_frontend.main.name",
+        )
+        self.assert_error(self.errors(outputs=outputs), "agc_frontend_fqdn")
+
+    def test_output_values_must_use_expected_reference(self) -> None:
+        for name, expected in check_private_access.REQUIRED_OUTPUTS.items():
+            with self.subTest(name=name):
+                outputs = replace_once(
+                    self.outputs,
+                    f"value = {expected}",
+                    'value = "wrong.example.com"',
+                )
+                self.assert_error(self.errors(outputs=outputs), name)
+
+    def test_output_value_ignores_expression_in_description(self) -> None:
+        outputs = replace_once(
+            self.outputs,
+            'output "agc_frontend_fqdn" {\n  value = azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name\n}',
+            'output "agc_frontend_fqdn" {\n  description = "azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name"\n  value = "wrong.example.com"\n}',
+        )
+        self.assert_error(self.errors(outputs=outputs), "agc_frontend_fqdn")
+
+    def test_output_value_rejects_quoted_reference(self) -> None:
+        outputs = replace_once(
+            self.outputs,
+            "value = azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name",
+            'value = "azurerm_application_load_balancer_frontend.main.fully_qualified_domain_name"',
         )
         self.assert_error(self.errors(outputs=outputs), "agc_frontend_fqdn")
 
