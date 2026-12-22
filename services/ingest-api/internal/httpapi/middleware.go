@@ -181,8 +181,11 @@ func (s *Server) authenticate(slots chan struct{}) func(http.Handler) http.Handl
 					return
 				}
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					// The client is gone; do not log or answer a canceled waiter.
-					return
+					if r.Context().Err() != nil {
+						// The client is gone; do not log or answer a canceled waiter.
+						return
+					}
+					// The caller is still waiting; a canceled lookup is an internal error.
 				}
 				s.log().Error("authenticate", "error", err)
 				writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "Authentication could not be checked.")

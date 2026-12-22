@@ -748,6 +748,23 @@ func TestAuthWaitHonorsRequestCancel(t *testing.T) {
 	waitForResult(t, first, "first")
 }
 
+type failingAuth struct {
+	err error
+}
+
+func (f failingAuth) Authenticate(context.Context, string) (uuid.UUID, error) {
+	return uuid.Nil, f.err
+}
+
+func TestAuthUpstreamContextErrorReturns500(t *testing.T) {
+	h := newHarnessWith(t, func(_ *testutil.FakeRepo, server *httpapi.Server) {
+		server.Auth = failingAuth{err: context.DeadlineExceeded}
+	})
+
+	resp := h.getDocument(t, "key-a", uuid.NewString())
+	assertProblem(t, resp, http.StatusInternalServerError, "internal_error")
+}
+
 func assertProblem(t *testing.T, resp *http.Response, wantStatus int, wantCode string) {
 	t.Helper()
 	defer resp.Body.Close()

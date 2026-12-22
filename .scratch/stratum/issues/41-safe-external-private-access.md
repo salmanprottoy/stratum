@@ -94,12 +94,30 @@ cancelled waiters from logging a 500, and completed runbook section 4.1 with
 the Terraform-managed lock handling, out-of-band deletion of the old cluster
 and server, and a new reviewed plan after the state changes.
 
+Fourth review pass (2026-12-22, PR #27, head `ca7e9de`): CodeRabbit reported
+one verified inline finding, two architecture findings and two unverified
+notes. Fixed the PostgreSQL cutover freeze in runbook section 4.1: pause the
+worker ScaledObject before scaling the worker down, wait for all Pods to stop
+and through the 5-minute Service Bus lock window, record the queue counters
+and row counts, and reconcile the restored counts and queue before opening
+writes. Added the stopped-cutover step to restore the resource group
+`CanNotDelete` lock, including when the apply fails before it creates the
+lock, and retired the old `azurerm_role_assignment.aks_acr_pull` before the
+old cluster is deleted because the new kubelet identity replaces it and an
+Azure `CanNotDelete` lock also blocks role-assignment deletion; federated
+credentials update in place. The docs guard checks the cutover fragments
+inside section 4.1 instead of anywhere in the runbook. The HTTP API now
+returns a 500 when the authentication lookup ends by context error while the
+request context is still live, and returns silently only for a canceled
+client. Tests failed first for the guardrail fragments, the section 4.1
+scoping, and the 500 path.
+
 Checked on 2026-12-22:
 
-- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 406 tests.
+- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 410 tests.
 - `make check` passed: Go vet and race tests (including the new
-  `httpapi` authentication overload and waiter tests), 147 pytest passed and
-  21 skipped, and 18 retrieval tests.
+  `httpapi` authentication overload, waiter and upstream context-error tests),
+  147 pytest passed and 21 skipped, and 18 retrieval tests.
 - `helm lint` with `values-kind.yaml` passed; `helm template` with
   `values-aks.yaml` passed `scripts/ci/check_aks_render.py`; the rendered
   observability and app charts passed `scripts/ci/check_observability.py`.
