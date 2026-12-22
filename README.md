@@ -209,15 +209,17 @@ multiple sweepers from taking the same row.
 
 ```bash
 make check             # vet, go test -race, pytest, contract tests
-make test-servicebus   # Service Bus emulator publisher, consumer and busy-retry contract tests
+make test-servicebus   # Service Bus emulator, DLQ admin and replay tests (with PostgreSQL)
 make test-integration  # migrations up/down, repository, real relay, Service Bus and PgBouncer searches
 make test-drill        # PostgreSQL dump/restore, Blob restore and Terraform state version recovery drill
 ```
 
 `make test-servicebus` starts the test-only Service Bus emulator and SQL Edge
 containers from `infra/docker-compose.yml`, waits for the emulator health
-endpoint, and runs the Go publisher test plus the Python consumer and scheduled
-busy-retry tests. The emulator accepts only a static test connection string,
+endpoint, starts PostgreSQL and applies migrations, and runs the Go publisher
+test plus the Python DLQ unit tests, consumer tests and emulator contract tests
+(including native DLQ listing, replay settlement and a real repository/outbox
+replay). The emulator accepts only a static test connection string,
 which the tests read from `TEST_SERVICEBUS_CONNECTION_STRING`; production
 config and the Helm chart still use workload identity and never read a Service
 Bus connection string. The emulator queue mirrors the Terraform queue settings
@@ -237,9 +239,14 @@ compose stack and skip when their `TEST_*` variables are unset.
 
 ## Dead letters and retention
 
-Failed events stay on the Kafka `<topic>.dlq` topic for 30 days. On the local
-stack, list and replay them from the repository root. The targets run a
-one-shot worker container, so the broker name resolves on the compose network:
+Failed events stay on the Kafka `<topic>.dlq` topic for 30 days, or on the
+native Service Bus dead-letter queue for the queue TTL (30 days in production).
+The worker marks the document `FAILED` with the same code before it
+dead-letters the event.
+
+On the local Kafka stack, list and replay them from the repository root. The
+targets run a one-shot worker container, so the broker name resolves on the
+compose network:
 
 ```bash
 make dlq-list
@@ -249,6 +256,8 @@ make dlq-replay ALL=1 DRY=1
 ```
 
 A bare `make dlq-replay` exits with an error; set `DOCUMENT` or `ALL=1`.
+
+### Kafka dead letters
 
 `make dlq-list` reads one page and does not commit an offset. If events
 remain, it prints a cursor on stderr:
@@ -285,8 +294,49 @@ skipped 120: document is not FAILED (already PENDING, INDEXED, in flight or miss
 ```
 
 The relay deletes published outbox rows older than `OUTBOX_RETENTION` (720h by
-default; `0` keeps every row). Unpublished rows are never deleted. Service Bus
-sets a 30-day default message TTL, so its dead letters expire too.
+default; `0` keeps every row). Unpublished rows are never deleted.
+
+### Service Bus dead letters
+
+Run `stratum-dlq` with the Service Bus backend. Production uses
+`DefaultAzureCredential`; the tool does not read a Service Bus connection
+string:
+
+```bash
+export BROKER_BACKEND=servicebus
+export SERVICEBUS_FQDN=<namespace>.servicebus.windows.net
+export SERVICEBUS_QUEUE=documents
+export DATABASE_URL=<postgres-url>
+stratum-dlq list --limit 100 --timeout 5
+stratum-dlq list --after 42
+stratum-dlq replay --all --dry-run
+stratum-dlq replay --document <document_id>
+```
+
+`list` peeks the native dead-letter queue without locking or removing
+messages. It shows `SEQUENCE`, document, error reason, attempt and time.
+`--after` takes a sequence number from the previous page (the first sequence to
+return). A peek can return fewer messages than requested, so the tool probes
+the next sequence number to print a cursor when more messages remain. A dry
+run only peeks and never opens PostgreSQL. Non-dry-run replay consumes from the
+dead-letter head, so it rejects `--after`.
+
+Service Bus replay receives messages with peek-lock. It returns a `FAILED`
+document to `PENDING` and queues a new outbox event in the same transaction,
+then completes the message only when that requeue succeeds. Messages that are
+skipped (not `FAILED`), do not parse, or fail the database call stay in the
+dead-letter queue and are abandoned so they are immediately visible for a later
+run. Redelivered duplicate sequence numbers are ignored and abandoned. The
+command exits nonzero on database failures. If messages remain that the scan
+did not see (for example, a dead letter locked by another receiver), it marks
+the run incomplete and exits nonzero. `--document` processes only matching
+document events and leaves other messages untouched. A second replay prints
+the same skip reasons as Kafka.
+
+The operator identity needs `Azure Service Bus Data Receiver` on the queue; the
+worker identity already has receiver and sender roles. For an AKS operator pod,
+see section 10.2 of
+[`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
 
 ## Known limits (v0.1.0)
 
@@ -304,10 +354,11 @@ sets a 30-day default message TTL, so its dead letters expire too.
   attributes are basic; there is no per-chunk span yet.
 - `document.indexed.v1` is defined but not published yet.
 - The Service Bus adapter has unit tests and local emulator contract tests for
-  the publisher, consumer and scheduled busy retry, but no live Azure namespace
-  test in this repository. The worker identity needs both `Azure Service Bus
-  Data Receiver` and `Azure Service Bus Data Sender` on the queue. The sender
-  role is required for busy reschedules.
+  the publisher, consumer, scheduled busy retry and native DLQ listing/replay,
+  but no live Azure namespace test in this repository. The worker identity
+  needs both `Azure Service Bus Data Receiver` and `Azure Service Bus Data
+  Sender` on the queue. The sender role is required for busy reschedules. The
+  live Service Bus DLQ operator run against Azure remains open in ticket 34.
 - The backup and restore drill proves the local PostgreSQL dump/restore, Blob
   copy/restore and Terraform state version recovery paths in
   [`docs/deploy/backup-restore-drill.md`](docs/deploy/backup-restore-drill.md).
@@ -327,8 +378,6 @@ sets a 30-day default message TTL, so its dead letters expire too.
   zones 1 and 2 and roughly doubles database compute cost. The observability
   stack remains port-forward only. Applying the VNet-based Terraform to a
   cluster from before ticket 41 would replace AKS.
-- `stratum-dlq` supports the Kafka backend. A native Service Bus DLQ is read
-  and replayed from the Azure portal or Service Bus Explorer.
 - The search SLO measures API time. The embedding-provider call is measured
   separately (ADR-009).
 - pgxpool does not expose a live waiter count, so the pool metric is

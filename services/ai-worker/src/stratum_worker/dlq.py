@@ -8,20 +8,29 @@ import os
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from aiokafka import AIOKafkaConsumer
+from azure.identity.aio import DefaultAzureCredential
+from azure.servicebus import ServiceBusReceiveMode, ServiceBusSubQueue
+from azure.servicebus.aio import ServiceBusClient
 
 from .config import ConfigError
+from .consumer import message_body
 from .events import DocumentUploaded, InvalidEvent, parse_document_uploaded
 from .repository import Repository
 
 logger = logging.getLogger(__name__)
 
-RETENTION_NOTE = "Kafka keeps the DLQ topic for 30 days; outbox rows follow OUTBOX_RETENTION."
+RETENTION_NOTE = (
+    "Kafka keeps the DLQ topic for 30 days; Service Bus dead letters expire after "
+    "the queue TTL (30 days in this deployment); outbox rows follow OUTBOX_RETENTION."
+)
+SERVICEBUS_PEEK_LIMIT = 250
 
 
 @dataclass(frozen=True)
@@ -30,6 +39,8 @@ class AdminSettings:
     broker_backend: str = "kafka"
     kafka_brokers: list[str] = field(default_factory=lambda: ["localhost:19092"])
     kafka_topic: str = "documents.uploaded.v1"
+    servicebus_fqdn: str = ""
+    servicebus_queue: str = "documents"
 
     @classmethod
     def from_env(cls) -> AdminSettings:
@@ -43,21 +54,29 @@ class AdminSettings:
             broker_backend=_env("BROKER_BACKEND", "kafka"),
             kafka_brokers=brokers,
             kafka_topic=_env("KAFKA_TOPIC", "documents.uploaded.v1"),
+            servicebus_fqdn=os.getenv("SERVICEBUS_FQDN", "").strip(),
+            servicebus_queue=_env("SERVICEBUS_QUEUE", "documents"),
         )
         settings.validate()
         return settings
 
     def validate(self) -> None:
-        if self.broker_backend != "kafka":
-            raise ConfigError(
-                "stratum-dlq supports BROKER_BACKEND=kafka only; "
-                "use the Service Bus portal or Service Bus Explorer for a native DLQ"
-            )
-        if not self.kafka_brokers:
-            raise ConfigError("KAFKA_BROKERS is required")
-        if not self.kafka_topic:
-            raise ConfigError("KAFKA_TOPIC is required")
-
+        if self.broker_backend not in {"kafka", "servicebus"}:
+            raise ConfigError("BROKER_BACKEND must be kafka or servicebus")
+        if self.broker_backend == "kafka":
+            if not self.kafka_brokers:
+                raise ConfigError("KAFKA_BROKERS is required for the kafka backend")
+            if not self.kafka_topic:
+                raise ConfigError("KAFKA_TOPIC is required for the kafka backend")
+        else:
+            if not self.servicebus_fqdn:
+                raise ConfigError(
+                    "SERVICEBUS_FQDN is required for the servicebus backend"
+                )
+            if not self.servicebus_queue:
+                raise ConfigError(
+                    "SERVICEBUS_QUEUE is required for the servicebus backend"
+                )
     def require_database(self) -> str:
         if not self.database_url:
             raise ConfigError("DATABASE_URL is required to replay events")
@@ -66,14 +85,17 @@ class AdminSettings:
 
 @dataclass(frozen=True)
 class DeadLetter:
-    partition: int
-    offset: int
+    partition: int | None
+    offset: int | None
     timestamp: datetime | None
     key: bytes | None
     value: bytes
     error_code: str
     attempt: int
     event: DocumentUploaded | None
+    broker: str = "kafka"
+    sequence_number: int | None = None
+    message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +104,27 @@ class DeadLetterPage:
     next_cursor: str | None
     remaining: int
     timed_out: bool = False
+
+
+class DeadLetterSource(Protocol):
+    async def list_page(
+        self,
+        limit: int = 100,
+        after: str | None = None,
+        timeout: float = 5.0,
+    ) -> DeadLetterPage: ...
+
+
+def parse_sequence_cursor(raw: str | None) -> int | None:
+    """Parse a Service Bus sequence-number cursor."""
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if not text.isdigit():
+        raise ValueError(
+            f"invalid sequence cursor {raw!r}; use a non-negative sequence number"
+        )
+    return int(text)
 
 
 def parse_cursor(raw: str | None) -> dict[int, int] | None:
@@ -176,33 +219,41 @@ class DeadLetterAdmin:
     def __init__(self, store: ReplayStore) -> None:
         self.store = store
 
+    async def replay_one(self, item: DeadLetter, report: ReplayReport) -> str:
+        """Replay one dead letter and record the outcome in the report."""
+        event = item.event
+        if event is None:
+            report.skipped_invalid += 1
+            logger.warning(
+                "skipping an invalid dead letter at %s",
+                _dead_letter_location(item),
+            )
+            return "invalid"
+        try:
+            queued = await self.store.requeue(
+                event.document_id,
+                event.tenant_id,
+                event.correlation_id,
+                event.traceparent,
+                item.value,
+            )
+        except Exception:
+            logger.exception("replay failed for document %s", event.document_id)
+            report.failed.append(event.document_id)
+            return "failed"
+        if not queued:
+            report.skipped_not_failed.append(event.document_id)
+            logger.info("skipping document %s: not FAILED", event.document_id)
+            return "skipped_not_failed"
+        report.replayed.append(event.document_id)
+        return "replayed"
+
     async def replay(
         self, items: Sequence[DeadLetter], report: ReplayReport | None = None
     ) -> ReplayReport:
         report = report or ReplayReport()
         for item in items:
-            event = item.event
-            if event is None:
-                report.skipped_invalid += 1
-                logger.warning("skipping an invalid dead letter at offset %s", item.offset)
-                continue
-            try:
-                queued = await self.store.requeue(
-                    event.document_id,
-                    event.tenant_id,
-                    event.correlation_id,
-                    event.traceparent,
-                    item.value,
-                )
-            except Exception:
-                logger.exception("replay failed for document %s", event.document_id)
-                report.failed.append(event.document_id)
-                continue
-            if not queued:
-                report.skipped_not_failed.append(event.document_id)
-                logger.info("skipping document %s: not FAILED", event.document_id)
-                continue
-            report.replayed.append(event.document_id)
+            await self.replay_one(item, report)
         return report
 
 
@@ -236,7 +287,7 @@ def format_report(report: ReplayReport, dry_run: bool = False) -> str:
         )
         lines.append(
             "the read did not reach the DLQ end; some events may remain; "
-            f"retry with a larger --timeout{hint}"
+            f"retry with a larger --timeout or later{hint}"
         )
     elif report.next_cursor is not None:
         lines.append(
@@ -246,7 +297,7 @@ def format_report(report: ReplayReport, dry_run: bool = False) -> str:
 
 
 async def replay_all(
-    queue: KafkaDLQ,
+    queue: DeadLetterSource,
     store: ReplayStore | None,
     *,
     page_size: int = 100,
@@ -288,7 +339,7 @@ async def replay_all(
 
 
 async def replay_document(
-    queue: KafkaDLQ,
+    queue: DeadLetterSource,
     store: ReplayStore | None,
     document_id: UUID,
     *,
@@ -332,6 +383,289 @@ async def replay_document(
             report.next_cursor = page.next_cursor
             return report, False
         cursor = page.next_cursor
+
+
+def decode_servicebus_dead_letter(message: Any) -> DeadLetter:
+    """Decode one native Service Bus dead-letter message."""
+    body = getattr(message, "body", None)
+    value = b"" if body is None else message_body(message)
+    reason = getattr(message, "dead_letter_reason", None)
+    code = str(reason) if reason else "unknown"
+    attempt = max(1, int(getattr(message, "delivery_count", None) or 1))
+    timestamp = getattr(message, "enqueued_time_utc", None)
+    if timestamp is not None and timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    try:
+        event = parse_document_uploaded(value)
+    except InvalidEvent:
+        event = None
+    sequence = getattr(message, "sequence_number", None)
+    message_id = getattr(message, "message_id", None)
+    return DeadLetter(
+        partition=None,
+        offset=None,
+        timestamp=timestamp,
+        key=None,
+        value=value,
+        error_code=code,
+        attempt=attempt,
+        event=event,
+        broker="servicebus",
+        sequence_number=int(sequence) if sequence is not None else None,
+        message_id=str(message_id) if message_id is not None else None,
+    )
+
+
+class ServiceBusDLQ:
+    """Read and replay the native Service Bus dead-letter queue."""
+
+    def __init__(
+        self,
+        fqdn: str,
+        queue: str = "documents",
+        *,
+        client: ServiceBusClient | None = None,
+    ) -> None:
+        if not fqdn and client is None:
+            raise ValueError("Service Bus fully qualified namespace is required")
+        if not queue:
+            raise ValueError("Service Bus queue is required")
+        self.fqdn = fqdn
+        self.queue = queue
+        self._client = client
+
+    @asynccontextmanager
+    async def _receiver(self):
+        client = self._client
+        credential = None
+        close_client = False
+        if client is None:
+            credential = DefaultAzureCredential()
+            client = ServiceBusClient(self.fqdn, credential)
+            close_client = True
+        try:
+            async with client.get_queue_receiver(
+                queue_name=self.queue,
+                sub_queue=ServiceBusSubQueue.DEAD_LETTER,
+                receive_mode=ServiceBusReceiveMode.PEEK_LOCK,
+            ) as receiver:
+                yield receiver
+        finally:
+            if close_client:
+                await client.close()
+            if credential is not None:
+                await credential.close()
+
+    async def list(
+        self, limit: int = 100, timeout: float = 5.0
+    ) -> list[DeadLetter]:
+        """Peek one page. Use list_page for the cursor."""
+        page = await self.list_page(limit, timeout=timeout)
+        return page.items
+
+    async def list_page(
+        self,
+        limit: int = 100,
+        after: str | None = None,
+        timeout: float = 5.0,
+    ) -> DeadLetterPage:
+        """Peek the DLQ from a sequence cursor without locking messages."""
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        cursor = parse_sequence_cursor(after)
+        peek_limit = min(limit, SERVICEBUS_PEEK_LIMIT)
+        operation_timeout = max(timeout, 0.1)
+        async with self._receiver() as receiver:
+            options: dict[str, Any] = {
+                "max_message_count": peek_limit,
+                "timeout": operation_timeout,
+            }
+            if cursor is not None and cursor > 0:
+                options["sequence_number"] = cursor
+            messages = await receiver.peek_messages(**options)
+            items = [decode_servicebus_dead_letter(message) for message in messages]
+            next_cursor = None
+            remaining = 0
+            if items:
+                # A peek can return fewer messages than requested. Probe the
+                # next sequence number so the caller still gets a cursor.
+                last = max(item.sequence_number or 0 for item in items)
+                extra = await receiver.peek_messages(
+                    max_message_count=1,
+                    sequence_number=last + 1,
+                    timeout=operation_timeout,
+                )
+                if extra:
+                    extra_sequence = getattr(extra[0], "sequence_number", None)
+                    next_cursor = str(
+                        extra_sequence if extra_sequence is not None else last + 1
+                    )
+                    remaining = 1
+            return DeadLetterPage(items, next_cursor, remaining)
+
+
+async def _has_unseen_dead_letters(
+    receiver: Any, seen: set[int], timeout: float
+) -> bool:
+    """Peek the remaining DLQ and report messages not handled by this scan."""
+    cursor = 1
+    operation_timeout = max(timeout, 0.1)
+    while True:
+        # Pass sequence_number explicitly: after receives, the SDK otherwise
+        # peeks from the last received sequence and misses earlier locked ones.
+        options: dict[str, Any] = {
+            "max_message_count": SERVICEBUS_PEEK_LIMIT,
+            "sequence_number": cursor,
+            "timeout": operation_timeout,
+        }
+        messages = await receiver.peek_messages(**options)
+        if not messages:
+            return False
+        last: int | None = None
+        for message in messages:
+            sequence = getattr(message, "sequence_number", None)
+            if sequence is None:
+                return True
+            number = int(sequence)
+            if number not in seen:
+                return True
+            last = number if last is None else max(last, number)
+        if last is None:
+            return False
+        extra = await receiver.peek_messages(
+            max_message_count=1,
+            sequence_number=last + 1,
+            timeout=operation_timeout,
+        )
+        if not extra:
+            return False
+        extra_sequence = getattr(extra[0], "sequence_number", None)
+        if extra_sequence is None:
+            return True
+        next_number = int(extra_sequence)
+        if next_number not in seen:
+            return True
+        cursor = next_number
+
+
+async def _scan_servicebus(
+    queue: ServiceBusDLQ,
+    store: ReplayStore,
+    *,
+    page_size: int,
+    timeout: float,
+    document_id: UUID | None = None,
+) -> tuple[ReplayReport, bool]:
+    admin = DeadLetterAdmin(store)
+    report = ReplayReport()
+    seen: set[int] = set()
+    found = False
+    async with queue._receiver() as receiver:
+        unsettled: list[Any] = []
+        try:
+            while True:
+                messages = await receiver.receive_messages(
+                    max_message_count=page_size,
+                    max_wait_time=max(timeout, 0.1),
+                )
+                if not messages:
+                    break
+                fresh = []
+                for message in messages:
+                    sequence = getattr(message, "sequence_number", None)
+                    if sequence is not None:
+                        key = int(sequence)
+                        if key in seen:
+                            unsettled.append(message)
+                            continue
+                        seen.add(key)
+                    fresh.append(message)
+                if not fresh:
+                    # A duplicate-only batch usually means a lock expired and
+                    # skipped messages were redelivered. Stop instead of
+                    # spinning; the post-scan peek detects unseen messages.
+                    break
+                report.scanned += len(fresh)
+                candidates: list[tuple[Any, DeadLetter]] = []
+                for message in fresh:
+                    item = decode_servicebus_dead_letter(message)
+                    if document_id is not None:
+                        if (
+                            item.event is not None
+                            and item.event.document_id == document_id
+                        ):
+                            candidates.append((message, item))
+                        else:
+                            unsettled.append(message)
+                    else:
+                        candidates.append((message, item))
+                if not candidates:
+                    continue
+                for message, item in candidates:
+                    outcome = await admin.replay_one(item, report)
+                    if outcome == "replayed":
+                        await receiver.complete_message(message)
+                    else:
+                        unsettled.append(message)
+                if document_id is not None:
+                    found = True
+                    break
+        finally:
+            for message in unsettled:
+                with suppress(Exception):
+                    await receiver.abandon_message(message)
+        if (document_id is None or not found) and await _has_unseen_dead_letters(
+            receiver, seen, timeout
+        ):
+            report.incomplete = True
+    return report, found
+
+
+async def replay_all_servicebus(
+    queue: ServiceBusDLQ,
+    store: ReplayStore | None,
+    *,
+    page_size: int = 100,
+    timeout: float = 5.0,
+) -> ReplayReport:
+    """Receive the native DLQ and complete only messages that were replayed.
+
+    Skipped, invalid and failed messages stay in the DLQ. They stay locked
+    during the scan, then are abandoned before return so they become visible
+    immediately for a later run. If messages remain that this scan did not
+    see (for example, a message locked by another receiver), the report is
+    marked incomplete.
+    """
+    if page_size < 1:
+        raise ValueError("page size must be at least 1")
+    if store is None:
+        raise ValueError("a store is required unless this is a dry run")
+    report, _ = await _scan_servicebus(
+        queue, store, page_size=page_size, timeout=timeout
+    )
+    return report
+
+
+async def replay_document_servicebus(
+    queue: ServiceBusDLQ,
+    store: ReplayStore | None,
+    document_id: UUID,
+    *,
+    page_size: int = 100,
+    timeout: float = 5.0,
+) -> tuple[ReplayReport, bool]:
+    """Receive the native DLQ until one document is found, then replay it."""
+    if page_size < 1:
+        raise ValueError("page size must be at least 1")
+    if store is None:
+        raise ValueError("a store is required unless this is a dry run")
+    return await _scan_servicebus(
+        queue,
+        store,
+        page_size=page_size,
+        timeout=timeout,
+        document_id=document_id,
+    )
 
 
 class KafkaDLQ:
@@ -485,6 +819,29 @@ def decode_dead_letter(
 def format_table(items: Sequence[DeadLetter]) -> str:
     if not items:
         return "no dead-lettered events"
+    if items[0].broker == "servicebus":
+        header = (
+            f"{'SEQUENCE':>14}  {'DOCUMENT':36}  "
+            f"{'ERROR':24}  {'ATTEMPT':>7}  TIME"
+        )
+        rows = [header]
+        for item in items:
+            document = str(item.event.document_id) if item.event else "-"
+            sequence = (
+                str(item.sequence_number)
+                if item.sequence_number is not None
+                else "-"
+            )
+            stamp = (
+                item.timestamp.isoformat(timespec="seconds")
+                if item.timestamp
+                else "-"
+            )
+            rows.append(
+                f"{sequence:>14}  {document:36}  "
+                f"{item.error_code:24}  {item.attempt:>7}  {stamp}"
+            )
+        return "\n".join(rows)
     header = (
         f"{'PARTITION':>9}  {'OFFSET':>8}  {'DOCUMENT':36}  "
         f"{'ERROR':24}  {'ATTEMPT':>7}  TIME"
@@ -501,22 +858,24 @@ def format_table(items: Sequence[DeadLetter]) -> str:
 
 
 def dead_letters_json(items: Sequence[DeadLetter]) -> str:
-    return json.dumps(
-        [
-            {
-                "partition": item.partition,
-                "offset": item.offset,
-                "timestamp": item.timestamp.isoformat() if item.timestamp else None,
-                "document_id": str(item.event.document_id) if item.event else None,
-                "tenant_id": str(item.event.tenant_id) if item.event else None,
-                "event_id": str(item.event.event_id) if item.event else None,
-                "error_code": item.error_code,
-                "attempt": item.attempt,
-            }
-            for item in items
-        ],
-        indent=2,
-    )
+    payload = []
+    for item in items:
+        entry = {
+            "partition": item.partition,
+            "offset": item.offset,
+            "timestamp": item.timestamp.isoformat() if item.timestamp else None,
+            "document_id": str(item.event.document_id) if item.event else None,
+            "tenant_id": str(item.event.tenant_id) if item.event else None,
+            "event_id": str(item.event.event_id) if item.event else None,
+            "error_code": item.error_code,
+            "attempt": item.attempt,
+        }
+        if item.broker == "servicebus":
+            entry["broker"] = item.broker
+            entry["sequence_number"] = item.sequence_number
+            entry["message_id"] = item.message_id
+        payload.append(entry)
+    return json.dumps(payload, indent=2)
 
 
 def _page_size(raw: str) -> int:
@@ -542,15 +901,27 @@ def _seconds(raw: str) -> float:
 def _cursor_argument(raw: str) -> str:
     try:
         parse_cursor(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
+    except ValueError as kafka_error:
+        try:
+            parse_sequence_cursor(raw)
+        except ValueError as sequence_error:
+            raise argparse.ArgumentTypeError(
+                "invalid cursor; use PARTITION:OFFSET,... for Kafka "
+                "or a sequence number for Service Bus"
+            ) from sequence_error
     return raw
+
+
+def build_queue(settings: AdminSettings) -> KafkaDLQ | ServiceBusDLQ:
+    if settings.broker_backend == "servicebus":
+        return ServiceBusDLQ(settings.servicebus_fqdn, settings.servicebus_queue)
+    return KafkaDLQ(settings.kafka_brokers, settings.kafka_topic)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stratum-dlq",
-        description="List and replay Kafka dead-letter events.",
+        description="List and replay Kafka and Service Bus dead-letter events.",
         epilog=RETENTION_NOTE,
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -563,7 +934,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--after",
         type=_cursor_argument,
         default=None,
-        metavar="PARTITION:OFFSET,...",
+        metavar="PARTITION:OFFSET,...|SEQUENCE",
         help="continue after a cursor printed by an earlier page",
     )
     list_parser.add_argument(
@@ -592,8 +963,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--after",
         type=_cursor_argument,
         default=None,
-        metavar="PARTITION:OFFSET,...",
-        help="continue after a cursor printed by an earlier page",
+        metavar="PARTITION:OFFSET,...|SEQUENCE",
+        help=(
+            "continue after a cursor printed by an earlier Kafka page "
+            "(not supported for Service Bus replay)"
+        ),
     )
     replay_parser.add_argument(
         "--timeout",
@@ -608,6 +982,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_cursor(queue: KafkaDLQ | ServiceBusDLQ, after: str | None) -> None:
+    if after is None:
+        return
+    try:
+        if isinstance(queue, ServiceBusDLQ):
+            parse_sequence_cursor(after)
+        else:
+            parse_cursor(after)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 async def _list(
     settings: AdminSettings,
     limit: int,
@@ -615,7 +1001,8 @@ async def _list(
     after: str | None,
     timeout: float,
 ) -> int:
-    queue = KafkaDLQ(settings.kafka_brokers, settings.kafka_topic)
+    queue = build_queue(settings)
+    _validate_cursor(queue, after)
     page = await queue.list_page(limit, after=after, timeout=timeout)
     if as_json:
         print(dead_letters_json(page.items))
@@ -638,30 +1025,65 @@ async def _replay(
     timeout: float,
 ) -> int:
     database_url = None if dry_run else settings.require_database()
-    queue = KafkaDLQ(settings.kafka_brokers, settings.kafka_topic)
+    queue = build_queue(settings)
+    _validate_cursor(queue, after)
+    if isinstance(queue, ServiceBusDLQ) and not dry_run and after is not None:
+        raise ConfigError(
+            "--after is not supported for Service Bus replay; "
+            "replay consumes the dead-letter queue from the head"
+        )
     store = None if dry_run else await Repository.connect(database_url)
     try:
         if document_id is None:
-            report = await replay_all(
-                queue,
-                store,
-                page_size=limit,
-                after=after,
-                dry_run=dry_run,
-                timeout=timeout,
-            )
+            if dry_run:
+                report = await replay_all(
+                    queue,
+                    None,
+                    page_size=limit,
+                    after=after,
+                    dry_run=True,
+                    timeout=timeout,
+                )
+            elif isinstance(queue, ServiceBusDLQ):
+                report = await replay_all_servicebus(
+                    queue, store, page_size=limit, timeout=timeout
+                )
+            else:
+                report = await replay_all(
+                    queue,
+                    store,
+                    page_size=limit,
+                    after=after,
+                    dry_run=False,
+                    timeout=timeout,
+                )
             print(format_report(report, dry_run=dry_run))
             return 1 if report.failed or report.incomplete else 0
 
-        report, found = await replay_document(
-            queue,
-            store,
-            document_id,
-            page_size=limit,
-            after=after,
-            dry_run=dry_run,
-            timeout=timeout,
-        )
+        if dry_run:
+            report, found = await replay_document(
+                queue,
+                None,
+                document_id,
+                page_size=limit,
+                after=after,
+                dry_run=True,
+                timeout=timeout,
+            )
+        elif isinstance(queue, ServiceBusDLQ):
+            report, found = await replay_document_servicebus(
+                queue, store, document_id, page_size=limit, timeout=timeout
+            )
+        else:
+            report, found = await replay_document(
+                queue,
+                store,
+                document_id,
+                page_size=limit,
+                after=after,
+                dry_run=False,
+                timeout=timeout,
+            )
         if not found:
             print(
                 f"no matching dead-lettered events; scanned {report.scanned} events"
@@ -708,6 +1130,12 @@ def run(argv: Sequence[str] | None = None) -> int:
 
 def main() -> None:
     raise SystemExit(run())
+
+
+def _dead_letter_location(item: DeadLetter) -> str:
+    if item.broker == "servicebus":
+        return f"sequence {item.sequence_number}"
+    return f"offset {item.offset}"
 
 
 def _env(name: str, default: str) -> str:

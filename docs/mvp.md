@@ -145,8 +145,8 @@ the verification, not a rebuild.
   PostgreSQL, Blob and Terraform state drill is in
   [`deploy/backup-restore-drill.md`](deploy/backup-restore-drill.md) (ticket
   42); the live run is recorded in ticket 34. Outbox and DLQ retention, the
-  `stratum-dlq` replay command and stale-lease recovery are done (tickets 32
-  and 33).
+  `stratum-dlq` replay command for Kafka and native Service Bus dead letters,
+  and stale-lease recovery are done (tickets 32, 33 and 43).
 - **Quality:** 50-client k6 spike with p95, error rate and queue drain; search
   relevance set and RRF tuning; live OpenAI embeddings and extraction check
   (the monthly AI spend cap is implemented in ticket 40); OCR, malware scanning
