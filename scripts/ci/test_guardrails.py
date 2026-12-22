@@ -719,6 +719,26 @@ seed:
             errors,
         )
 
+    def test_api_network_policy_reports_invalid_peer_once(self):
+        old = (
+            "        - ipBlock:\n"
+            "            cidr: \"10.20.16.0/24\"\n"
+        )
+        render = BASE_RENDER.replace(
+            old,
+            "        - podSelector: {}\n",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertEqual(
+            [
+                "API NetworkPolicy: ingress on port 8080 must use only "
+                "configured ipBlock CIDRs, not selector peers"
+            ],
+            [error for error in errors if "API NetworkPolicy" in error],
+            errors,
+        )
+
     def test_aks_values_require_ingress_configuration(self):
         mutations = (
             ("  enabled: true\n  hostname:", "  enabled: false\n  hostname:", "ingress.enabled"),

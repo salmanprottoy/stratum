@@ -675,9 +675,11 @@ def _check_api_network_policy(
         return
     allowed = values.get("cidrs")
     found_valid = False
+    saw_8080_rule = False
     for rule in _list_items(policy, "ingress"):
         if not _rule_ports_include(rule, 8080):
             continue
+        saw_8080_rule = True
         from_block = _block_after(rule, "from")
         peers = _list_items(rule, "from")
         if not from_block.strip() or not peers:
@@ -727,7 +729,7 @@ def _check_api_network_policy(
                 )
                 continue
             found_valid = True
-    if not found_valid:
+    if not found_valid and not saw_8080_rule:
         errors.append(
             "API NetworkPolicy: ingress on port 8080 must come from configured ipBlock CIDRs"
         )

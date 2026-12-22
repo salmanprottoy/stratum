@@ -60,7 +60,7 @@ NetworkPolicy rules with omitted or ranged ports and selector peers.
 
 Checked on 2026-12-22:
 
-- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 381 tests.
+- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 382 tests.
 - `helm lint` with `values-kind.yaml` passed; `helm template` with
   `values-aks.yaml` passed `scripts/ci/check_aks_render.py`; the rendered
   observability and app charts passed `scripts/ci/check_observability.py`.
