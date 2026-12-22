@@ -47,16 +47,22 @@ The job:
    Purpose zone-redundant PostgreSQL server. It also creates the monthly
    subscription budget alert, the `CanNotDelete` lock on the application
    resource group, and the `prevent_destroy` lifecycles for the data services
-   and the lock. Terraform does not install Kubernetes workloads.
-4. Reads the Terraform outputs, including the AGC/WAF outputs and the ALB
-   controller client ID.
+   and the lock. When `ENABLE_EDGE_DIAGNOSTICS` is true, it also creates a Log
+   Analytics workspace and an AGC diagnostic setting for access and WAF
+   firewall logs; diagnostics are off by default. Terraform does not install
+   Kubernetes workloads.
+4. Reads the Terraform outputs, including the AGC/WAF outputs, the ALB
+   controller client ID and the optional edge diagnostics workspace outputs.
 5. Logs in to Azure with GitHub OIDC, pushes both `linux/amd64` images to ACR
    with the commit SHA as the tag, and connects to AKS with non-interactive
    `kubelogin` Azure CLI authentication. The `azure/setup-helm` action pins
    Helm v3.18.4 so the `helm list --all` release-state lookup stays supported.
 6. Installs the observability stack from `infra/observability` in the
    `observability` namespace: OpenTelemetry collector, Jaeger, Prometheus with
-   the SLO alert rules, Alertmanager and Grafana with the pipeline dashboard.
+   the SLO and public edge alert rules, cert-manager scraping, Alertmanager and
+   Grafana with the pipeline dashboard. When `ALERT_WEBHOOK_URL` is set, it
+   routes alerts to that HTTPS webhook receiver; otherwise the default receiver
+   stays a no-op.
 7. Installs KEDA chart `2.21.1` in `kube-system` with Azure workload identity.
 8. Installs the AGC ALB Controller chart `1.13.1` from
    `oci://mcr.microsoft.com/application-lb/charts/alb-controller` in
@@ -66,7 +72,8 @@ The job:
    `v1.19.3` from `oci://quay.io/jetstack/charts/cert-manager` in
    `cert-manager` with Gateway API support and CRDs, and waits for its
    deployments. ALB Controller runs first so the Gateway API CRDs exist before
-   cert-manager starts.
+   cert-manager starts; Prometheus scrapes its Service on port 9402 for the
+   certificate expiry alert.
 9. Renders a private values overlay from the Terraform outputs and environment
    secrets, including the AGC ALB/frontend/WAF IDs, `API_HOSTNAME`,
    `ACME_EMAIL`, and the AGC subnet CIDR for the API NetworkPolicy. A first
@@ -266,6 +273,24 @@ gh secret set OPENAI_API_KEY --env aks --repo salmanprottoy/stratum
 is `openai`. The providers default to `fake`, so the first infrastructure run
 can avoid provider cost.
 
+`ALERT_WEBHOOK_URL` is an optional `aks` environment secret. Leave it unset to
+keep the Alertmanager default receiver with no external delivery. Set it to an
+HTTPS webhook URL to route alerts to the bundled `webhook` receiver:
+
+```bash
+gh secret set ALERT_WEBHOOK_URL --env aks --repo salmanprottoy/stratum
+```
+
+The workflow rejects values that are not `https://` URLs with no spaces. It
+writes a mode-0600 JSON Helm values file in `$RUNNER_TEMP` (an empty object
+when the secret is unset, or `alertmanager.webhook.url` when set) and removes
+the file in the final cleanup step. The URL is also
+stored in the `stratum-observability` Helm release Secret and in the
+`alertmanager-config` Kubernetes Secret; restrict namespace and Secret access.
+Webhook delivery is not live-tested. Prometheus sends only processed alerts,
+not raw logs, and the NetworkPolicy allows only TCP 443 to public destinations
+when the webhook is enabled.
+
 The PostgreSQL password must have 8 to 128 characters and at least three of:
 uppercase, lowercase, digits and symbols. The render script URL-encodes it.
 
@@ -301,10 +326,30 @@ The workflow reads these repository variables:
 | `LLM_MODEL` | `gpt-4o-mini` | LLM model |
 | `OTEL_ENDPOINT` | `values-aks.yaml` collector URL | Optional OTLP endpoint override; empty keeps `http://otel-collector.observability.svc.cluster.local:4317`. The workflow rejects other values before deploy because post-deploy smoke verifies traces in the bundled Jaeger |
 | `MONTHLY_BUDGET_AMOUNT` | `100` | Monthly subscription budget amount in the subscription billing currency; values below 1 are rejected |
+| `ENABLE_EDGE_DIAGNOSTICS` | `false` | Set to `true` to create the Log Analytics workspace and AGC diagnostic setting for access and WAF firewall logs; off by default to control cost |
+| `EDGE_DIAGNOSTICS_RETENTION_DAYS` | `30` | Log Analytics retention in days, 30 to 730, when edge diagnostics are enabled |
+| `EDGE_DIAGNOSTICS_DAILY_QUOTA_GB` | `1` | Daily Log Analytics ingestion cap in GB when edge diagnostics are enabled; use `-1` for no cap |
 
 `BUDGET_ALERT_EMAIL` is required and has no default. The bootstrap sets it;
 otherwise set it with `gh variable set BUDGET_ALERT_EMAIL`. The workflow
 preflight fails when it is empty.
+
+Opt-in edge diagnostics create a `PerGB2018` Log Analytics workspace with the
+configured retention and daily ingestion cap. The AGC traffic controller
+enables `TrafficControllerAccessLog` and `TrafficControllerFirewallLog`; WAF
+logs come from the AGC resource, identified by the WAF policy ID, because
+Microsoft publishes no diagnostic log categories for the WAF policy resource
+itself. The workflow passes defaults unless these repository variables are set;
+set them with `gh variable set`, for example:
+
+```bash
+gh variable set ENABLE_EDGE_DIAGNOSTICS --body true --repo salmanprottoy/stratum
+```
+
+Enabling diagnostics starts new Terraform resources; disabling them after they
+exist produces a destroy plan, which the workflow's destructive-plan check
+stops before apply. Use the reviewed manual runbook path to remove an enabled
+diagnostics workspace and diagnostic setting.
 
 The workflow uses Terraform defaults for the PostgreSQL tier, zones and backups
 (`GP_Standard_D2ds_v5`, zones `1` and `2`, 14-day backups) and for
@@ -448,17 +493,26 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
   # Log in as admin and open the Stratum folder -> Stratum pipeline.
   kubectl -n observability port-forward svc/jaeger 16686:16686
   ```
-  The app targets are `ingest-api`, `outbox-relay`, `ai-worker` and
-  `otel-collector`. Prometheus discovers the app Pods through the headless
-  `*-metrics` Services, which publish not-ready Pod addresses, so it scrapes
-  every API, relay and worker Pod, including unhealthy Pods. The worker target
-  is down while KEDA keeps it at zero replicas. Prometheus must list the four
-  rules from `alerts.yaml` and send them to Alertmanager. The workflow also
-  runs `promtool check config` and `promtool check rules` inside the Prometheus
-  Pod. It waits up to 60 seconds, with a 5-second timeout per request, until
-  the healthy API and relay target counts match their Deployment replicas; the
-  worker may be absent. The default Alertmanager receiver has no external
-  notification integration.
+  The targets are `ingest-api`, `outbox-relay`, `ai-worker`, `otel-collector`
+  and `cert-manager` (`cert-manager.cert-manager.svc.cluster.local:9402`).
+  Prometheus discovers the app Pods through the headless `*-metrics` Services,
+  which publish not-ready Pod addresses, so it scrapes every API, relay and
+  worker Pod, including unhealthy Pods. The worker target is down while KEDA
+  keeps it at zero replicas. Prometheus must list the seven rules from
+  `alerts.yaml`: the four SLO rules plus `Ingest5xxResponsesHigh`,
+  `AuthOverloadedHigh` and `PublicCertificateExpirySoon`. The certificate rule
+  uses `certmanager_certificate_expiration_timestamp_seconds` collected from
+  cert-manager. The workflow also runs `promtool check config` and `promtool
+  check rules` inside the Prometheus Pod. It waits up to 60 seconds, with a
+  5-second timeout per request, until the healthy API and relay target counts
+  match their Deployment replicas; the worker may be absent. With no webhook
+  URL, the default Alertmanager receiver has no external notification
+  integration. When `ALERT_WEBHOOK_URL` is set, the route receiver is `webhook`
+  and the `alertmanager-config` Kubernetes Secret contains the HTTPS URL and
+  `send_resolved: true`; the Alertmanager config Secret is mounted read-only
+  and its checksum triggers a rollout when it changes. The certificate expiry
+  alert covers every cert-manager Certificate, including the public API
+  certificate, and has no scrape-time `absent` check.
 - KEDA chart version and the `keda-operator` service account annotations.
 - Helm release status and the migrate and seed Job results:
   ```bash
@@ -510,8 +564,14 @@ az resource show --ids "$(terraform output -raw waf_policy_id)" \
 
 AGC does not support WAF rate-limit rules; do not add one. To verify blocking,
 send a request that DRS blocks (for example a query string containing a SQL
-injection pattern) and expect HTTP `403`. Terraform does not configure WAF
-diagnostic logs, so use the test request and WAF policy settings as evidence.
+injection pattern) and expect HTTP `403`. Edge diagnostics are off by default.
+When `enable_edge_diagnostics = true` (or repository variable
+`ENABLE_EDGE_DIAGNOSTICS=true`), Terraform creates a Log Analytics workspace and
+an AGC diagnostic setting for `TrafficControllerAccessLog` and
+`TrafficControllerFirewallLog`; check
+`terraform output -raw edge_diagnostics_workspace_id` and query the
+`AGCAccessLogs` and `AGCFirewallLogs` tables in Log Analytics. Without the
+opt-in, use the test request and WAF policy settings as evidence.
 If `waf_allowed_ip_cidrs` is non-empty, requests from outside the allowlist get
 HTTP `403` from the custom `RemoteAddr` `IPMatch` block rule before the managed
 rules run. The rule exempts requests whose URI begins with
@@ -616,10 +676,13 @@ same checks can use `https://$API_HOSTNAME` after the certificate is Ready.
   at most 4 concurrent API-key lookups by default and waits up to 2 seconds
   for a slot; lookups beyond the bound, including excess unauthenticated
   requests, get `429` with problem code `auth_overloaded` and
-  `Retry-After: 1`. This keeps public unauthenticated traffic from occupying
-  the whole database connection pool. AGC WAF has no
+  `Retry-After: 1`. Each rejection increments the `auth_overloaded_total`
+  counter, and the `AuthOverloadedHigh` alert fires when the 5-minute rate
+  exceeds 0.05 per second for 5 minutes. This keeps public unauthenticated
+  traffic from occupying the whole database connection pool. AGC WAF has no
   rate-limit rule; set `waf_allowed_ip_cidrs` when the client network is known
-  and watch the `4xx` request metric for authentication floods.
+  and watch `auth_overloaded_total` and the `4xx` request metric for
+  authentication floods.
 - **ALB controller identity and private data.** Terraform creates a
   user-assigned identity federated to
   `system:serviceaccount:azure-alb-system:alb-controller-sa` with `Reader` on
@@ -958,7 +1021,10 @@ approval.
 | WAF blocks a legitimate upload | The WAF body limit is 128 KB and the file upload limit is 40 MB while the app accepts up to 32 MiB; inspect `WebApplicationFirewallPolicy` and the AGC WAF policy settings. `waf_allowed_ip_cidrs` only restricts clients; it does not bypass managed rules. AGC cannot add a rate-limit rule |
 | PostgreSQL connection fails | Check the private DNS zone `<BASE>.private.postgres.database.azure.com` is linked to the VNet, the server has public access disabled with no firewall rule, the delegated subnet is correct, and the API connects with `sslmode=require`; resolve the server name from a Pod |
 | Existing public PostgreSQL shows a replacement plan | Azure cannot change the server network mode in place; `prevent_destroy` stops the plan. Back up, cut over and restore with runbook section 4.1; do not remove `prevent_destroy` |
-| API returns 429 `auth_overloaded` | More than 4 API-key lookups per API replica are in flight or waiting past 2 seconds. Check for an authentication flood, inspect the `4xx` request metric, and set `waf_allowed_ip_cidrs` when the client network is known |
+| API returns 429 `auth_overloaded` | More than 4 API-key lookups per API replica are in flight or waiting past 2 seconds. Check `auth_overloaded_total` and the `AuthOverloadedHigh` alert, inspect the `4xx` request metric, and set `waf_allowed_ip_cidrs` when the client network is known |
+| `Ingest5xxResponsesHigh` fires | Check API and relay logs, AGC health, PostgreSQL/pgBouncer saturation and the `ingest_requests_total{status="5xx"}` rate. If edge diagnostics are enabled, query `AGCAccessLogs` in the edge workspace |
+| `PublicCertificateExpirySoon` fires | Check the `cert-manager` scrape target and `kubectl -n <namespace> describe certificate <release>-stratum-api-tls`; confirm the DNS CNAME still points to `agc_frontend_fqdn` and HTTP-01 renewal is not blocked by the WAF allowlist |
+| Alertmanager webhook does not deliver | Confirm the `aks` environment secret `ALERT_WEBHOOK_URL` is an HTTPS URL with no spaces, check the `alertmanager-config` Secret and Alertmanager logs, and confirm the receiver endpoint is reachable on TCP 443; verify the URL in the Helm release Secret and rotate it if it leaked |
 | Blob request returns 403 | Shared-key access is disabled; the workload must use workload identity with the Blob data role. Check the private endpoint connection, `privatelink.blob.core.windows.net` link and `public_network_access_enabled = false` |
 | Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` (at least 1) as repository variables and run the workflow. Check `terraform output -raw budget_name`, the subscription scope and that the deploy identity has subscription budget permission; alert delivery is email only |
 | Delete is denied | The application resource group or state resource group has a `CanNotDelete` lock; use the reviewed teardown path in section 6 |
@@ -983,9 +1049,12 @@ approval.
   before Let's Encrypt can issue the certificate; the deploy workflow does not
   wait for `Certificate Ready`. AGC WAF supports DRS 2.1 only (no OWASP CRS or
   DRS 2.2) and has no rate-limit rule, so per-tenant application limits remain
-  the rate control. Terraform does not create WAF diagnostic log settings.
-  Client IP allowlisting is empty by default. The observability stack still has
-  no Ingress.
+  the rate control. Edge diagnostics are opt-in and off by default; when
+  enabled, the AGC diagnostic setting sends `TrafficControllerAccessLog` and
+  `TrafficControllerFirewallLog` to Log Analytics. Live workspace ingestion and
+  AGC table naming have not run against Azure. Client IP allowlisting is empty
+  by default. The observability stack still has no Ingress and uses
+  emptyDir storage.
 - The module creates the VNet and moves AKS into its AKS subnet and PostgreSQL
   into the VNet. Applying it to an existing cluster or public PostgreSQL server
   from before ticket 41 would replace AKS and PostgreSQL, and `prevent_destroy`
@@ -994,10 +1063,13 @@ approval.
   This is a first-apply-only change.
 - The observability stack uses emptyDir storage. Prometheus metrics and Jaeger
   traces do not survive pod restarts. Alertmanager routes alerts to a default
-  receiver with no external notification integration; add a receiver for
-  paging. Grafana, Prometheus and Alertmanager have no Ingress; use a
-  port-forward. The observability NetworkPolicies limit Pod-to-Pod access;
-  port-forward traffic from the node is still allowed.
+  receiver with no external notification integration by default. Set the
+  optional `ALERT_WEBHOOK_URL` `aks` secret to enable the HTTPS webhook receiver
+  and its restricted public egress; webhook delivery and paging ownership are
+  not live-tested. The URL is stored in the Alertmanager Secret and Helm release
+  Secret, not in git. Grafana, Prometheus and Alertmanager have no
+  Ingress; use a port-forward. The observability NetworkPolicies limit
+  Pod-to-Pod access; port-forward traffic from the node is still allowed.
 - The observability chart has not run against AKS. Live evidence stays open in
   ticket 34 and ticket 39.
 - KEDA can ask for 10 workers, but the cluster has two fixed nodes and no

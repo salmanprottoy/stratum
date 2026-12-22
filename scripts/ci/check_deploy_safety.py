@@ -1795,6 +1795,7 @@ def check_workflow_text(text: str) -> List[str]:
             "stratum.tfplan",
             "stratum-tf-outputs.json",
             "stratum-migrate-logs.txt",
+            "stratum-alertmanager-values.json",
         )
         _require_commands(
             errors,

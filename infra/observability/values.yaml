@@ -58,6 +58,12 @@ prometheus:
       memory: 1Gi
 
 alertmanager:
+  # Optional external receiver. Leave the URL empty to keep the no-op default
+  # receiver and no public egress. When set, alerts route to an HTTPS webhook
+  # and resolved notifications are sent by default.
+  webhook:
+    url: ""
+    sendResolved: true
   resources:
     requests:
       cpu: 25m

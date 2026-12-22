@@ -1,4 +1,5 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $webhookUrl := trim (.Values.alertmanager.webhook.url | default "") }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -170,6 +171,13 @@ spec:
       ports:
         - protocol: TCP
           port: 9093
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cert-manager
+      ports:
+        - protocol: TCP
+          port: 9402
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -204,6 +212,19 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+{{- if $webhookUrl }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
