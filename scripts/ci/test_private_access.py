@@ -109,6 +109,17 @@ class TerraformPrivateAccessTest(unittest.TestCase):
         )
         self.assert_error(self.errors(main=main), "AKS", "vnet_subnet_id")
 
+    def test_aks_network_profile_enforces_network_policy(self) -> None:
+        mutations = (
+            ('network_plugin = "azure"', 'network_plugin = "kubenet"'),
+            ('network_policy = "azure"', 'network_policy = "none"'),
+            ('    network_policy = "azure"\n', ""),
+        )
+        for old, new in mutations:
+            with self.subTest(old=old):
+                main = replace_once(self.main, old, new)
+                self.assert_error(self.errors(main=main), "network_profile")
+
     def test_agc_subnet_is_delegated(self) -> None:
         main = replace_once(
             self.main,
