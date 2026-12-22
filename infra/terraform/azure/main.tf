@@ -258,6 +258,18 @@ resource "azurerm_web_application_firewall_policy" "main" {
         negation_condition = true
         match_values       = var.waf_allowed_ip_cidrs
       }
+
+      # Let's Encrypt HTTP-01 validators are not in the client allowlist.
+      # Block other non-listed clients but exempt the challenge path.
+      match_conditions {
+        match_variables {
+          variable_name = "RequestUri"
+        }
+
+        operator           = "BeginsWith"
+        negation_condition = true
+        match_values       = ["/.well-known/acme-challenge/"]
+      }
     }
   }
 }

@@ -633,6 +633,32 @@ def _check_waf(
         errors.append("WAF policy id must match ingress.waf.policyId")
 
 
+def _rule_ports_include(rule: str, target_port: int) -> bool:
+    port_items = _list_items(rule, "ports")
+    if not port_items:
+        return True
+    for item in port_items:
+        port = _kv(item, "port")
+        if port is None:
+            return True
+        try:
+            start = int(port)
+        except ValueError:
+            return True
+        end_text = _kv(item, "endPort")
+        if end_text is None:
+            if start == target_port:
+                return True
+            continue
+        try:
+            end = int(end_text)
+        except ValueError:
+            return True
+        if start <= target_port <= end:
+            return True
+    return False
+
+
 def _check_api_network_policy(
     policies: List[str],
     target_name: Optional[str],
@@ -650,29 +676,38 @@ def _check_api_network_policy(
     allowed = values.get("cidrs")
     found_valid = False
     for rule in _list_items(policy, "ingress"):
-        if not re.search(r"(?m)^\s*port:\s*8080\s*$", rule):
-            continue
-        from_present = re.search(r"(?m)^\s*from:\s*(.*)$", rule)
-        if from_present is None or _unquote(from_present.group(1)) == "[]":
-            errors.append(
-                "API NetworkPolicy: ingress on port 8080 must not allow every source; use ipBlock CIDRs"
-            )
+        if not _rule_ports_include(rule, 8080):
             continue
         from_block = _block_after(rule, "from")
-        if not from_block.strip() or "- {}" in from_block:
+        peers = _list_items(rule, "from")
+        if not from_block.strip() or not peers:
             errors.append(
                 "API NetworkPolicy: ingress on port 8080 must not allow every source; use ipBlock CIDRs"
             )
             continue
-        cidrs = re.findall(
-            r'(?m)^\s*cidr:\s*["\']?([^"\'\s]+)["\']?\s*$', from_block
-        )
-        if not cidrs:
-            errors.append(
-                "API NetworkPolicy: ingress on port 8080 must come from configured ipBlock CIDRs"
+        for peer in peers:
+            if re.search(
+                r"(?m)^\s*(?:namespaceSelector|podSelector)\s*:", peer
+            ):
+                errors.append(
+                    "API NetworkPolicy: ingress on port 8080 must use only configured ipBlock CIDRs, not selector peers"
+                )
+                continue
+            ip_block = _block_after(peer, "ipBlock")
+            if not ip_block.strip():
+                errors.append(
+                    "API NetworkPolicy: ingress on port 8080 must come from configured ipBlock CIDRs"
+                )
+                continue
+            cidrs = re.findall(
+                r'(?m)^\s*cidr:\s*["\']?([^"\'\s]+)["\']?\s*$', ip_block
             )
-            continue
-        for cidr in cidrs:
+            if len(cidrs) != 1:
+                errors.append(
+                    "API NetworkPolicy: ingress on port 8080 must come from configured ipBlock CIDRs"
+                )
+                continue
+            cidr = cidrs[0]
             try:
                 network = ipaddress.ip_network(cidr, strict=False)
             except ValueError:

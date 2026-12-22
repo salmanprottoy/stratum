@@ -640,6 +640,85 @@ seed:
             errors,
         )
 
+    def test_api_network_policy_checks_rules_that_omit_ports(self):
+        render = BASE_RENDER.replace(
+            "          port: 9090\n  egress:",
+            "          port: 9090\n    - from:\n        - namespaceSelector: {}\n  egress:",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "8080" in error for error in errors),
+            errors,
+        )
+
+    def test_api_network_policy_checks_rules_with_empty_ports(self):
+        render = BASE_RENDER.replace(
+            "          port: 9090\n  egress:",
+            "          port: 9090\n    - ports: []\n  egress:",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "8080" in error for error in errors),
+            errors,
+        )
+
+    def test_api_network_policy_checks_port_ranges_that_include_8080(self):
+        render = BASE_RENDER.replace(
+            "          port: 9090\n  egress:",
+            "          port: 9090\n"
+            "    - from:\n"
+            "        - namespaceSelector: {}\n"
+            "      ports:\n"
+            "        - protocol: TCP\n"
+            "          port: 8000\n"
+            "          endPort: 8100\n"
+            "  egress:",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "8080" in error for error in errors),
+            errors,
+        )
+
+    def test_api_network_policy_accepts_port_range_with_configured_cidr(self):
+        render = BASE_RENDER.replace(
+            "          port: 8080",
+            "          port: 8000\n          endPort: 8100",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertEqual(
+            [], [error for error in errors if "API NetworkPolicy" in error], errors
+        )
+
+    def test_api_network_policy_rejects_selector_peer_with_valid_cidr(self):
+        render = BASE_RENDER.replace(
+            """\
+    - from:
+        - ipBlock:
+            cidr: "10.20.16.0/24"
+      ports:
+        - protocol: TCP
+          port: 8080""",
+            """\
+    - from:
+        - ipBlock:
+            cidr: "10.20.16.0/24"
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080""",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("API NetworkPolicy" in error and "selector" in error for error in errors),
+            errors,
+        )
+
     def test_aks_values_require_ingress_configuration(self):
         mutations = (
             ("  enabled: true\n  hostname:", "  enabled: false\n  hostname:", "ingress.enabled"),
