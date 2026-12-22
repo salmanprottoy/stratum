@@ -124,6 +124,15 @@ endpoint, a reproduction, and the impact.
   block custom rule for client IP allowlisting. The rule exempts only requests
   whose `RequestUri` begins with `/.well-known/acme-challenge/` so Let's Encrypt
   HTTP-01 validation can still complete.
+- **Authentication work bound.** Every `/v1` request resolves its API key in
+  PostgreSQL before the per-tenant rate limiter runs. Each API replica allows
+  at most 4 concurrent API-key lookups by default and waits up to 2 seconds for
+  a slot; lookups beyond the bound, including excess unauthenticated requests,
+  receive HTTP `429` with problem code `auth_overloaded` and
+  `Retry-After: 1`. This keeps public unauthenticated traffic from occupying
+  the whole database connection pool. AGC WAF has no
+  rate-limit rule; set `waf_allowed_ip_cidrs` when the client network is known
+  and watch the `4xx` request metric for authentication floods.
 - **AGC controller identity.** Terraform creates a user-assigned identity
   federated to `system:serviceaccount:azure-alb-system:alb-controller-sa` with
   `Reader` on the AKS node resource group, `AppGw for Containers Configuration
@@ -177,7 +186,9 @@ endpoint, a reproduction, and the impact.
   private endpoints/DNS and zone-redundant failover have not run against
   Azure. Alertmanager has no external notification receiver. AGC WAF has no
   rate-limit rule and Terraform creates no WAF diagnostic logging; client IP
-  allowlisting is empty by default. The API hostname needs a manual DNS CNAME
+  allowlisting is empty by default. The API bounds concurrent API-key lookups
+  per replica, but a distributed authentication flood can still delay
+  legitimate requests. The API hostname needs a manual DNS CNAME
   before a certificate is issued. The deploy principal has broad subscription
   roles; split plan and apply identities and review the role scope for
   production. Resource locks and `prevent_destroy` block accidental deletion,

@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from check_deploy_safety import _find_step, _step_code, _step_condition_errors
+
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = Path(".github/workflows/deploy.yml")
 BOOTSTRAP = Path("scripts/ci/bootstrap_azure_oidc.sh")
@@ -21,6 +23,7 @@ VERSIONS = Path("infra/terraform/azure/versions.tf")
 MAIN = Path("infra/terraform/azure/main.tf")
 OUTPUTS = Path("infra/terraform/azure/outputs.tf")
 TARGET_CHECKER = Path("scripts/ci/check_prometheus_targets.py")
+PLAN_GUARD = Path("scripts/ci/check_terraform_plan.py")
 
 SECRET_NAMES = ("POSTGRES_ADMIN_PASSWORD", "SEED_API_KEY", "OPENAI_API_KEY")
 
@@ -138,14 +141,16 @@ def check_workflow_text(text: str) -> List[str]:
     if re.search(r"terraform apply[^\n]*-auto-approve", text):
         errors.append("workflow: terraform apply must not use -auto-approve")
     plan_guard = "scripts/ci/check_terraform_plan.py"
-    if plan_guard not in text:
+    guard_name = "Check Terraform plan for destructive changes"
+    guard_step = _find_step(text, guard_name)
+    plan_out = text.find('-out="$RUNNER_TEMP/stratum.tfplan"')
+    apply_pos = text.find("terraform apply -input=false")
+    if guard_step is None:
         errors.append(
-            "workflow: destructive-plan guard scripts/ci/check_terraform_plan.py is required before terraform apply"
+            "workflow: destructive-plan guard step is required before terraform apply"
         )
     else:
-        plan_out = text.find('-out="$RUNNER_TEMP/stratum.tfplan"')
-        guard_pos = text.find(plan_guard)
-        apply_pos = text.find("terraform apply -input=false")
+        guard_pos = guard_step.start()
         if plan_out == -1 or guard_pos < plan_out:
             errors.append(
                 "workflow: destructive-plan guard must run after terraform plan saves the plan"
@@ -154,9 +159,21 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: destructive-plan guard must run before terraform apply"
             )
-        if 'terraform show -json "$RUNNER_TEMP/stratum.tfplan"' not in text:
+        errors.extend(_step_condition_errors(guard_name, guard_step.group(0)))
+        expected_guard = [
+            "set -euo pipefail",
+            "umask 077",
+            "trap 'rm -f \"$RUNNER_TEMP/stratum-plan.json\"' EXIT",
+            'terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json"',
+            f'python3 "$GITHUB_WORKSPACE/{plan_guard}" "$RUNNER_TEMP/stratum-plan.json"',
+        ]
+        if _step_code(guard_step).splitlines() != expected_guard:
             errors.append(
-                "workflow: destructive-plan guard must inspect terraform show -json for the saved plan"
+                "workflow: destructive-plan guard step must run exactly these top-level "
+                "commands with errexit active: set -euo pipefail, umask 077, the plan "
+                "cleanup trap, terraform show -json on the saved plan to "
+                "$RUNNER_TEMP/stratum-plan.json, and "
+                f"{plan_guard} on $RUNNER_TEMP/stratum-plan.json"
             )
     if "terraform output -json" not in text:
         errors.append("workflow: terraform output -json is required")
@@ -435,8 +452,9 @@ def check_repo(repo: Path = REPO) -> List[str]:
         (OUTPUTS, check_terraform_outputs_text),
     ]
     errors: List[str] = []
-    if not (repo / TARGET_CHECKER).is_file():
-        errors.append(f"missing {TARGET_CHECKER}")
+    for required in (TARGET_CHECKER, PLAN_GUARD):
+        if not (repo / required).is_file():
+            errors.append(f"missing {required}")
     for relative, checker in checks:
         path = repo / relative
         if not path.exists():

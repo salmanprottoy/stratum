@@ -1031,13 +1031,34 @@ def check_docs_text(runbook_text: str, deploy_text: str) -> List[str]:
     errors: List[str] = []
     for fragment in (
         "terraform state rm azurerm_storage_container.documents",
-        "terraform import azapi_resource.documents_container",
+        "terraform import -var-file=deploy.local.tfvars azapi_resource.documents_container",
     ):
         if fragment not in runbook_text:
             errors.append(
                 "docs: runbook must document the documents container state migration with "
                 f"`{fragment}`"
             )
+    for fragment, message in (
+        (
+            "PostgreSQL replacement",
+            "docs: runbook must document the PostgreSQL migration prerequisite "
+            "(PostgreSQL replacement blocker) for existing deployments",
+        ),
+        (
+            "pg_dump --format=custom",
+            "docs: runbook must document the PostgreSQL migration dump step with pg_dump",
+        ),
+        (
+            "pg_restore --no-owner --no-acl",
+            "docs: runbook must document the PostgreSQL migration restore step with pg_restore",
+        ),
+        (
+            "name-availability gate",
+            "docs: runbook must reconcile existing deployments with the name-availability gate",
+        ),
+    ):
+        if fragment not in runbook_text:
+            errors.append(message)
     for label, text in (("runbook", runbook_text), ("deploy guide", deploy_text)):
         if (
             "https://$API_HOSTNAME/readyz" in text
