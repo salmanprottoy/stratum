@@ -23,10 +23,18 @@ func TestOpenAPISpecLoadsAndValidates(t *testing.T) {
 	if err := doc.Validate(context.Background()); err != nil {
 		t.Fatalf("validate openapi: %v", err)
 	}
-	for _, path := range []string{"/v1/documents", "/v1/documents/{id}", "/v1/search"} {
+	for _, path := range []string{
+		"/v1/documents",
+		"/v1/documents/{id}",
+		"/v1/documents/{id}/retry",
+		"/v1/search",
+	} {
 		if doc.Paths.Find(path) == nil {
 			t.Errorf("missing path %s", path)
 		}
+	}
+	if doc.Paths.Find("/v1/documents").Get == nil {
+		t.Fatal("GET /v1/documents is missing")
 	}
 	if doc.Paths.Find("/v1/documents").Post == nil {
 		t.Fatal("POST /v1/documents is missing")
@@ -34,13 +42,21 @@ func TestOpenAPISpecLoadsAndValidates(t *testing.T) {
 	if doc.Paths.Find("/v1/documents/{id}").Delete == nil {
 		t.Fatal("DELETE /v1/documents/{id} is missing")
 	}
+	if doc.Paths.Find("/v1/documents/{id}/retry").Post == nil {
+		t.Fatal("POST /v1/documents/{id}/retry is missing")
+	}
 	if doc.Paths.Find("/v1/search").Post == nil {
 		t.Fatal("POST /v1/search is missing")
 	}
 	if _, ok := doc.Components.SecuritySchemes["ApiKeyAuth"]; !ok {
 		t.Fatal("ApiKeyAuth security scheme is missing")
 	}
-	for _, path := range []string{"/v1/documents", "/v1/documents/{id}", "/v1/search"} {
+	for _, path := range []string{
+		"/v1/documents",
+		"/v1/documents/{id}",
+		"/v1/documents/{id}/retry",
+		"/v1/search",
+	} {
 		item := doc.Paths.Find(path)
 		if item.Post != nil && item.Post.Responses.Status(429) == nil {
 			t.Errorf("POST %s is missing the 429 response", path)
@@ -50,6 +66,51 @@ func TestOpenAPISpecLoadsAndValidates(t *testing.T) {
 		}
 		if item.Delete != nil && item.Delete.Responses.Status(429) == nil {
 			t.Errorf("DELETE %s is missing the 429 response", path)
+		}
+	}
+}
+
+func TestOpenAPIDocumentsListAndRetryContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile(root + "openapi.yaml")
+	if err != nil {
+		t.Fatalf("load openapi: %v", err)
+	}
+	if err := doc.Validate(context.Background()); err != nil {
+		t.Fatalf("validate openapi: %v", err)
+	}
+
+	list := doc.Paths.Find("/v1/documents").Get
+	if list == nil {
+		t.Fatal("GET /v1/documents is missing")
+	}
+	if list.Responses.Status(200) == nil || list.Responses.Status(400) == nil || list.Responses.Status(401) == nil || list.Responses.Status(429) == nil {
+		t.Fatalf("GET /v1/documents responses are incomplete")
+	}
+	params := map[string]bool{}
+	for _, param := range list.Parameters {
+		if param.Value != nil {
+			params[param.Value.In+":"+param.Value.Name] = true
+		}
+	}
+	for _, want := range []string{"query:status", "query:limit", "query:cursor"} {
+		if !params[want] {
+			t.Errorf("GET /v1/documents is missing parameter %s", want)
+		}
+	}
+
+	retry := doc.Paths.Find("/v1/documents/{id}/retry").Post
+	if retry == nil {
+		t.Fatal("POST /v1/documents/{id}/retry is missing")
+	}
+	for _, status := range []int{202, 400, 401, 404, 409, 429} {
+		if retry.Responses.Status(status) == nil {
+			t.Errorf("POST /v1/documents/{id}/retry is missing the %d response", status)
+		}
+	}
+	for _, schema := range []string{"DocumentList", "RetryAccepted"} {
+		if doc.Components.Schemas[schema] == nil {
+			t.Errorf("schema %s is missing", schema)
 		}
 	}
 }
