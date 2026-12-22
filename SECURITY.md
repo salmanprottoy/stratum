@@ -94,9 +94,16 @@ endpoint, a reproduction, and the impact.
   them.
 - The AKS observability stack uses ClusterIP Services with no Ingress, separate
   from the API ingress below. Its NetworkPolicies allow the app namespace to
-  send OTLP only to the collector, and allow Grafana, Prometheus and
+  send OTLP only to the collector, allow Prometheus to scrape app Pods and
+  cert-manager metrics on port 9402, and allow Grafana, Prometheus and
   Alertmanager to reach only the Services they need. Other namespaces cannot
-  read traces or metrics. Grafana disables anonymous access and sign-up. Its
+  read traces or metrics. Alertmanager keeps a no-op `default` receiver and no
+  public egress unless an operator sets an HTTPS `alertmanager.webhook.url`;
+  then the chart allows TCP 443 to public addresses only, excluding RFC 1918
+  and link-local ranges. The URL is stored in the Alertmanager Secret and Helm
+  release Secret, not in git, and is mounted into Alertmanager as a read-only
+  config volume. Grafana disables anonymous access and
+  sign-up. Its
   admin password is generated into the `grafana-admin` Kubernetes Secret on
   first install unless an operator sets `grafana.adminPassword`; no admin
   password or password hash is in git or Pod annotations.
@@ -123,16 +130,25 @@ endpoint, a reproduction, and the impact.
   An optional `waf_allowed_ip_cidrs` list adds a negated `RemoteAddr` `IPMatch`
   block custom rule for client IP allowlisting. The rule exempts only requests
   whose `RequestUri` begins with `/.well-known/acme-challenge/` so Let's Encrypt
-  HTTP-01 validation can still complete.
+  HTTP-01 validation can still complete. Edge diagnostics are opt-in and off by
+  default; when `enable_edge_diagnostics = true`, Terraform creates a Log
+  Analytics workspace with a daily ingestion quota and enables
+  `TrafficControllerAccessLog` and `TrafficControllerFirewallLog` on the AGC
+  traffic controller. It does not create a diagnostic setting on the WAF policy
+  resource because Microsoft publishes no supported log categories for that
+  resource; the AGC firewall logs carry the WAF policy ID.
 - **Authentication work bound.** Every `/v1` request resolves its API key in
   PostgreSQL before the per-tenant rate limiter runs. Each API replica allows
   at most 4 concurrent API-key lookups by default and waits up to 2 seconds for
   a slot; lookups beyond the bound, including excess unauthenticated requests,
   receive HTTP `429` with problem code `auth_overloaded` and
-  `Retry-After: 1`. This keeps public unauthenticated traffic from occupying
+  `Retry-After: 1`. Each rejection increments `auth_overloaded_total`, which
+  feeds the `AuthOverloadedHigh` alert. This keeps public unauthenticated
+  traffic from occupying
   the whole database connection pool. AGC WAF has no
   rate-limit rule; set `waf_allowed_ip_cidrs` when the client network is known
-  and watch the `4xx` request metric for authentication floods.
+  and watch `auth_overloaded_total` and the `4xx` request metric for
+  authentication floods.
 - **AGC controller identity.** Terraform creates a user-assigned identity
   federated to `system:serviceaccount:azure-alb-system:alb-controller-sa` with
   `Reader` on the AKS node resource group, `AppGw for Containers Configuration
@@ -184,8 +200,11 @@ endpoint, a reproduction, and the impact.
 - The GitHub OIDC deploy workflow, bootstrap, deployment safety guardrails,
   AKS observability stack, AGC TLS ingress/WAF, cert-manager HTTP-01 issuance,
   private endpoints/DNS and zone-redundant failover have not run against
-  Azure. Alertmanager has no external notification receiver. AGC WAF has no
-  rate-limit rule and Terraform creates no WAF diagnostic logging; client IP
+  Azure. Alertmanager has no external notification receiver unless the optional
+  HTTPS webhook is configured, and webhook delivery is not live-tested. AGC WAF
+  has no rate-limit rule. Edge diagnostics are opt-in and off by default; live
+  AGC log ingestion, Log Analytics queries and certificate expiry alerts from
+  the cert-manager scrape are unverified against Azure. Client IP
   allowlisting is empty by default. The API bounds concurrent API-key lookups
   per replica, but a distributed authentication flood can still delay
   legitimate requests. The API hostname needs a manual DNS CNAME

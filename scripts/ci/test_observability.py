@@ -81,6 +81,10 @@ data:
       - job_name: otel-collector
         static_configs:
           - targets: ["otel-collector.observability.svc.cluster.local:8889"]
+      - job_name: cert-manager
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["cert-manager.cert-manager.svc.cluster.local:9402"]
     alerting:
       alertmanagers:
         - static_configs:
@@ -90,15 +94,26 @@ data:
       - name: stratum-slo
         rules:
           - alert: IngestAvailabilityBurnRate
+            expr: sum(rate(ingest_requests_total{status="5xx"}[5m])) > 0.001
           - alert: SearchLatencyHigh
+            expr: search_request_duration_seconds_bucket
           - alert: DlqPoisonRateHigh
+            expr: dlq_messages_total
           - alert: OutboxBacklogStuck
+            expr: outbox_unpublished_count > 100
+          - alert: Ingest5xxResponsesHigh
+            expr: sum(rate(ingest_requests_total{status="5xx"}[5m])) > 0.05
+          - alert: AuthOverloadedHigh
+            expr: sum(rate(auth_overloaded_total[5m])) > 0.05
+          - alert: PublicCertificateExpirySoon
+            expr: (certmanager_certificate_expiration_timestamp_seconds - time()) < 14 * 86400
 ---
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: alertmanager-config
-data:
+type: Opaque
+stringData:
   alertmanager.yml: |
     route:
       receiver: default
@@ -389,6 +404,13 @@ spec:
       ports:
         - protocol: TCP
           port: 9093
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cert-manager
+      ports:
+        - protocol: TCP
+          port: 9402
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -599,7 +621,7 @@ def scrape_job_block(render, job):
     marker = "      - job_name: " + job + "\n"
     start = render.index(marker)
     end = len(render)
-    for other in ("ingest-api", "outbox-relay", "ai-worker", "otel-collector"):
+    for other in ("ingest-api", "outbox-relay", "ai-worker", "otel-collector", "cert-manager"):
         if other == job:
             continue
         position = render.find("      - job_name: " + other + "\n", start + 1)
@@ -617,6 +639,44 @@ def mutate_job(render, job, old, new):
     if changed == block:
         raise AssertionError(f"job fixture text not found in {job}: {old!r}")
     return render.replace(block, changed, 1)
+
+
+def webhook_render():
+    render = BASE_OBS_RENDER.replace(
+        "      receiver: default\n", "      receiver: webhook\n", 1
+    )
+    render = render.replace(
+        "    receivers:\n      - name: default\n",
+        "    receivers:\n"
+        "      - name: default\n"
+        "      - name: webhook\n"
+        "        webhook_configs:\n"
+        '          - url: "https://alerts.example.test/stratum"\n'
+        "            send_resolved: true\n",
+        1,
+    )
+    dns = """\
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+"""
+    public = dns + """\
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+"""
+    return mutate_policy(render, "alertmanager", dns, public)
 
 
 class ObservabilityChartTest(unittest.TestCase):
@@ -661,6 +721,166 @@ metadata:
         )
         self.assertTrue(
             any("SearchLatencyHigh" in error for error in errors), errors
+        )
+
+    def test_public_edge_alert_rules_are_required(self):
+        for alert in (
+            "Ingest5xxResponsesHigh",
+            "AuthOverloadedHigh",
+            "PublicCertificateExpirySoon",
+        ):
+            with self.subTest(alert=alert):
+                errors = check_observability.check_observability_render(
+                    BASE_OBS_RENDER.replace(alert, "RemovedAlert"), BASE_VALUES
+                )
+                self.assertTrue(
+                    any(alert in error and "missing" in error for error in errors),
+                    errors,
+                )
+
+    def test_edge_alert_rules_use_the_edge_metrics(self):
+        cases = (
+            (
+                "AuthOverloadedHigh",
+                "auth_overloaded_total",
+                "other_total",
+            ),
+            (
+                "Ingest5xxResponsesHigh",
+                'expr: sum(rate(ingest_requests_total{status="5xx"}[5m])) > 0.05',
+                'expr: sum(rate(ingest_requests_total{status="4xx"}[5m])) > 0.05',
+            ),
+            (
+                "PublicCertificateExpirySoon",
+                "certmanager_certificate_expiration_timestamp_seconds",
+                "certificate_expired_metric",
+            ),
+        )
+        for alert, old, new in cases:
+            with self.subTest(alert=alert):
+                render = BASE_OBS_RENDER.replace(old, new, 1)
+                self.assertNotEqual(BASE_OBS_RENDER, render)
+                errors = check_observability.check_observability_render(
+                    render, BASE_VALUES
+                )
+                self.assertTrue(
+                    any(alert in error for error in errors), errors
+                )
+
+    def test_cert_manager_scrape_job_is_required(self):
+        render = BASE_OBS_RENDER.replace(
+            "      - job_name: cert-manager\n", "      - job_name: other\n"
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("cert-manager" in error and "job" in error for error in errors),
+            errors,
+        )
+
+    def test_cert_manager_scrape_target_is_required(self):
+        render = BASE_OBS_RENDER.replace(
+            "cert-manager.cert-manager.svc.cluster.local:9402",
+            "cert-manager.other.svc.cluster.local:9402",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("cert-manager" in error and "9402" in error for error in errors),
+            errors,
+        )
+
+    def test_cert_manager_egress_flow_is_required(self):
+        render = BASE_OBS_RENDER.replace("port: 9402", "port: 9403")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any(
+                "prometheus -> cert-manager" in error and "9402" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_alertmanager_webhook_render_passes(self):
+        self.assertEqual(
+            [],
+            check_observability.check_observability_render(
+                webhook_render(), BASE_VALUES, webhook_enabled=True
+            ),
+        )
+
+    def test_default_render_rejects_webhook_receiver(self):
+        errors = check_observability.check_observability_render(
+            webhook_render(), BASE_VALUES
+        )
+        self.assertTrue(
+            any("webhook" in error and "alertmanager-config" in error for error in errors),
+            errors,
+        )
+
+    def test_default_render_rejects_public_alertmanager_egress(self):
+        render = webhook_render().replace(
+            "      receiver: webhook\n", "      receiver: default\n", 1
+        )
+        render = render.replace(
+            "      - name: webhook\n"
+            "        webhook_configs:\n"
+            '          - url: "https://alerts.example.test/stratum"\n'
+            "            send_resolved: true\n",
+            "",
+            1,
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("public" in error and "alertmanager" in error for error in errors),
+            errors,
+        )
+
+    def test_webhook_render_requires_https_url(self):
+        render = webhook_render().replace(
+            "https://alerts.example.test/stratum",
+            "http://alerts.example.test/stratum",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES, webhook_enabled=True
+        )
+        self.assertTrue(
+            any("https" in error and "webhook" in error for error in errors),
+            errors,
+        )
+
+    def test_webhook_render_requires_resolved_notifications(self):
+        render = webhook_render().replace("send_resolved: true", "send_resolved: false")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES, webhook_enabled=True
+        )
+        self.assertTrue(
+            any("send_resolved" in error for error in errors), errors
+        )
+
+    def test_webhook_render_requires_public_egress_exclusions(self):
+        render = webhook_render().replace("              - 169.254.0.0/16\n", "", 1)
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES, webhook_enabled=True
+        )
+        self.assertTrue(
+            any("169.254.0.0/16" in error for error in errors), errors
+        )
+
+    def test_webhook_render_allows_only_https_port(self):
+        render = webhook_render().replace("          port: 443", "          port: 80")
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES, webhook_enabled=True
+        )
+        self.assertTrue(
+            any("443" in error and "alertmanager" in error for error in errors),
+            errors,
         )
 
     def test_missing_dashboard_panel_is_rejected(self):
@@ -1256,6 +1476,66 @@ metadata:
         )
         self.assertTrue(
             any("alertmanager-config" in error for error in errors), errors
+        )
+
+    def test_alertmanager_config_must_be_a_secret(self):
+        render = BASE_OBS_RENDER.replace(
+            "kind: Secret\nmetadata:\n  name: alertmanager-config",
+            "kind: ConfigMap\nmetadata:\n  name: alertmanager-config",
+        )
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("alertmanager-config" in error and "Secret" in error for error in errors),
+            errors,
+        )
+
+    def test_default_render_rejects_peerless_alertmanager_egress(self):
+        dns = """\
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+"""
+        peerless = """\
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 443
+"""
+        render = mutate_policy(BASE_OBS_RENDER, "alertmanager", dns, peerless)
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES
+        )
+        self.assertTrue(
+            any("public" in error and "alertmanager" in error for error in errors),
+            errors,
+        )
+
+    def test_webhook_render_rejects_peerless_alertmanager_egress(self):
+        dns = """\
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+"""
+        peerless = dns + """\
+    - ports:
+        - protocol: TCP
+          port: 443
+"""
+        render = mutate_policy(webhook_render(), "alertmanager", dns, peerless)
+        errors = check_observability.check_observability_render(
+            render, BASE_VALUES, webhook_enabled=True
+        )
+        self.assertTrue(
+            any("public" in error and "alertmanager" in error and "ipBlock" in error for error in errors),
+            errors,
         )
 
     def test_missing_prometheus_alertmanager_target_is_rejected(self):

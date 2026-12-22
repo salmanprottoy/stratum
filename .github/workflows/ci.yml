@@ -163,6 +163,21 @@ jobs:
           helm template stratum-observability infra/observability \
             --namespace observability \
             > /tmp/stratum-observability.yaml
+      - name: Render observability webhook chart
+        run: |
+          helm template stratum-observability infra/observability \
+            --namespace observability \
+            --set alertmanager.webhook.url=https://alerts.example.invalid/stratum \
+            > /tmp/stratum-observability-webhook.yaml
+      - name: Reject non-HTTPS Alertmanager webhook URL
+        run: |
+          if helm template stratum-observability infra/observability \
+            --namespace observability \
+            --set alertmanager.webhook.url=http://alerts.example.invalid/stratum \
+            >/dev/null 2>&1; then
+            echo "::error::Alertmanager webhook URL must require https" >&2
+            exit 1
+          fi
       - name: Validate Prometheus rules
         run: |
           docker run --rm \
@@ -185,6 +200,7 @@ jobs:
         run: |
           python3 scripts/ci/check_observability.py \
             --observability-render /tmp/stratum-observability.yaml \
+            --webhook-render /tmp/stratum-observability-webhook.yaml \
             --app-render /tmp/stratum-aks.yaml
 
   terraform:

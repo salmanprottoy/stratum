@@ -155,7 +155,7 @@ the verification, not a rebuild.
   apply, live Service Bus, HA and multi-region. The AKS and Service Bus plan
   is in [`deploy/aks-servicebus-runbook.md`](deploy/aks-servicebus-runbook.md);
   it has not been run.
-- **Observability:** dashboard review and SLO alert tuning.
+- **Observability:** dashboard review, SLO/edge alert tuning and alert receiver ownership.
 
 The 50-client k6 spike has run and is recorded in
 `docs/benchmarks/2026-12-09-k6-spike.md`; its rollout and tuning remain parked.

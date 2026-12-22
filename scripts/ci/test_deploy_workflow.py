@@ -335,6 +335,51 @@ class DeployWorkflowTest(unittest.TestCase):
             any("observability" in error.lower() for error in errors), errors
         )
 
+    def test_workflow_validates_webhook_url_in_preflight(self):
+        old = 'if [ -n "${ALERT_WEBHOOK_URL:-}" ] && [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then'
+        errors = check_deploy_workflow.check_workflow_text(
+            self.mutate(old, "if false; then")
+        )
+        self.assertTrue(
+            any(
+                "preflight" in error and "ALERT_WEBHOOK_URL" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_requires_alertmanager_webhook_opt_in(self):
+        cases = (
+            (
+                "          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}\n",
+                "",
+                "ALERT_WEBHOOK_URL",
+            ),
+            (
+                'if [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then',
+                "if false; then",
+                "https",
+            ),
+            (
+                'config = {"alertmanager": {"webhook": {"url": url}}}',
+                "config = {}",
+                "alertmanager",
+            ),
+            (
+                '--values "$webhook_file"',
+                "",
+                "webhook_file",
+            ),
+        )
+        for old, new, needle in cases:
+            with self.subTest(needle=needle):
+                errors = check_deploy_workflow.check_workflow_text(
+                    self.mutate(old, new)
+                )
+                self.assertTrue(
+                    any(needle in error for error in errors), errors
+                )
+
     def test_workflow_requires_observability_atomic_release(self):
         text = self.mutate(
             """\

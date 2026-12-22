@@ -42,6 +42,30 @@ SLO_ALERTS = (
     "DlqPoisonRateHigh",
     "OutboxBacklogStuck",
 )
+EDGE_ALERTS = (
+    "Ingest5xxResponsesHigh",
+    "AuthOverloadedHigh",
+    "PublicCertificateExpirySoon",
+)
+REQUIRED_ALERTS = SLO_ALERTS + EDGE_ALERTS
+REQUIRED_ALERT_FRAGMENTS = {
+    "IngestAvailabilityBurnRate": ("ingest_requests_total",),
+    "SearchLatencyHigh": ("search_request_duration_seconds_bucket",),
+    "DlqPoisonRateHigh": ("dlq_messages_total",),
+    "OutboxBacklogStuck": ("outbox_unpublished_count",),
+    "Ingest5xxResponsesHigh": ('ingest_requests_total{status="5xx"}',),
+    "AuthOverloadedHigh": ("auth_overloaded_total",),
+    "PublicCertificateExpirySoon": (
+        "certmanager_certificate_expiration_timestamp_seconds",
+    ),
+}
+CERT_MANAGER_TARGET = "cert-manager.cert-manager.svc.cluster.local:9402"
+WEBHOOK_EXCEPTED_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+)
 DASHBOARD_PANELS = (
     "Ingest requests by status",
     "Outbox backlog",
@@ -52,6 +76,7 @@ DASHBOARD_PANELS = (
 )
 PROMETHEUS_TARGETS = (
     "otel-collector.observability.svc.cluster.local:8889",
+    CERT_MANAGER_TARGET,
 )
 EXPECTED_APP_JOBS = {
     "ingest-api": "stratum-stratum-api-metrics.stratum.svc.cluster.local",
@@ -92,12 +117,14 @@ REQUIRED_FLOWS = (
     RequiredFlow("prometheus", "egress", "prometheus -> app", "stratum", "stratum", None, "TCP", 9090),
     RequiredFlow("prometheus", "egress", "prometheus -> collector", "observability", None, "otel-collector", "TCP", 8889),
     RequiredFlow("prometheus", "egress", "prometheus -> alertmanager", "observability", None, "alertmanager", "TCP", 9093),
+    RequiredFlow("prometheus", "egress", "prometheus -> cert-manager", "cert-manager", None, None, "TCP", 9402),
     RequiredFlow("alertmanager", "ingress", "prometheus -> alertmanager", "observability", None, "prometheus", "TCP", 9093),
     RequiredFlow("grafana", "egress", "grafana -> prometheus", "observability", None, "prometheus", "TCP", 9090),
     RequiredFlow("grafana", "egress", "grafana -> jaeger", "observability", None, "jaeger", "TCP", 16686),
 )
 DNS_PORTS = ("UDP", "TCP")
 DNS_PORT = 53
+DNS_EGRESS_PORTS = {("UDP", DNS_PORT), ("TCP", DNS_PORT)}
 
 CHART_FILES = (
     "infra/observability/Chart.yaml",
@@ -108,6 +135,7 @@ CHART_FILES = (
     "infra/observability/templates/jaeger.yaml",
     "infra/observability/templates/prometheus.yaml",
     "infra/observability/templates/alertmanager.yaml",
+    "infra/observability/templates/alertmanager-secret.yaml",
     "infra/observability/templates/grafana.yaml",
     "infra/observability/templates/grafana-admin-secret.yaml",
     "infra/observability/templates/networkpolicy.yaml",
@@ -231,7 +259,7 @@ def _list_items(lines: List[str]) -> List[str]:
     return items
 
 
-def _parse_peer(peer_text: str) -> Dict[str, Optional[str]]:
+def _parse_peer(peer_text: str) -> Dict[str, Any]:
     namespace = re.search(
         r"(?m)^\s*kubernetes\.io/metadata\.name:\s*(\S+)\s*$", peer_text
     )
@@ -241,17 +269,23 @@ def _parse_peer(peer_text: str) -> Dict[str, Optional[str]]:
     component = re.search(
         r"(?m)^\s*app\.kubernetes\.io/component:\s*(\S+)\s*$", peer_text
     )
+    cidr = re.search(r"(?m)^\s*cidr:\s*(\S+)\s*$", peer_text)
+    except_cidrs = re.findall(
+        r"(?m)^\s*-\s*([0-9a-fA-F:.]+/[0-9]+)\s*$", peer_text
+    )
     return {
         "namespace": namespace.group(1).strip('"') if namespace else None,
         "pod_name": pod_name.group(1).strip('"') if pod_name else None,
         "component": component.group(1).strip('"') if component else None,
+        "cidr": cidr.group(1).strip('"') if cidr else None,
+        "except": except_cidrs,
     }
 
 
 def _parse_rule(rule_text: str, direction: str) -> Dict[str, Any]:
     lines = rule_text.splitlines()
     peer_key = "from" if direction == "ingress" else "to"
-    peers: List[Dict[str, Optional[str]]] = []
+    peers: List[Dict[str, Any]] = []
     all_peers = True
     empty_peer_list = False
     found = _direct_key(lines, peer_key)
@@ -325,7 +359,7 @@ def parse_network_policy(doc: str) -> Dict[str, Any]:
     return result
 
 
-def _peer_matches(peer: Dict[str, Optional[str]], flow: RequiredFlow) -> bool:
+def _peer_matches(peer: Dict[str, Any], flow: RequiredFlow) -> bool:
     if peer.get("namespace") != flow.namespace:
         return False
     if flow.pod_name is not None and peer.get("pod_name") != flow.pod_name:
@@ -418,6 +452,62 @@ def parse_scrape_jobs(prometheus_config: str) -> Dict[str, str]:
     return {}
 
 
+def parse_alert_rules(prometheus_config: str) -> Dict[str, str]:
+    lines = prometheus_config.splitlines()
+    in_alerts = False
+    parent_indent = 0
+    content: List[str] = []
+    for line in lines:
+        if not in_alerts:
+            if re.match(r"^\s*alerts\.yaml:\s*\|\s*$", line):
+                in_alerts = True
+                parent_indent = _indent(line)
+            continue
+        if line.strip() and _indent(line) <= parent_indent:
+            break
+        content.append(line)
+    rules: Dict[str, str] = {}
+    current: Optional[str] = None
+    current_lines: List[str] = []
+    for line in content:
+        match = re.match(r"^\s*-\s*alert:\s*([A-Za-z0-9_]+)\s*$", line)
+        if match:
+            if current is not None:
+                rules[current] = "\n".join(current_lines)
+            current = match.group(1)
+            current_lines = [line]
+        elif current is not None:
+            current_lines.append(line)
+    if current is not None:
+        rules[current] = "\n".join(current_lines)
+    return rules
+
+
+def check_cert_manager_scrape_job(prometheus_config: str) -> List[str]:
+    errors: List[str] = []
+    jobs = parse_scrape_jobs(prometheus_config)
+    block = jobs.get("cert-manager")
+    if block is None:
+        errors.append(
+            "ConfigMap prometheus-config: job cert-manager is missing"
+        )
+    elif CERT_MANAGER_TARGET not in block:
+        errors.append(
+            "ConfigMap prometheus-config: job cert-manager must scrape "
+            f"{CERT_MANAGER_TARGET} (port 9402)"
+        )
+    return errors
+
+
+def _public_egress_peers(policy: Dict[str, Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    found: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for rule in policy.get("egress", []):
+        for peer in rule["peers"]:
+            if peer.get("cidr") == "0.0.0.0/0":
+                found.append((rule, peer))
+    return found
+
+
 def check_app_scrape_jobs(prometheus_config: str) -> List[str]:
     errors: List[str] = []
     jobs = parse_scrape_jobs(prometheus_config)
@@ -461,7 +551,10 @@ def check_app_scrape_jobs(prometheus_config: str) -> List[str]:
 
 
 def check_observability_render(
-    rendered: str, values_text: Optional[str] = None
+    rendered: str,
+    values_text: Optional[str] = None,
+    *,
+    webhook_enabled: bool = False,
 ) -> List[str]:
     errors: List[str] = []
     docs, index = index_documents(rendered)
@@ -531,6 +624,52 @@ def check_observability_render(
                     _flow_error(name, "egress", "DNS", protocol, DNS_PORT)
                 )
 
+    alertmanager_policy = parsed_policies.get("alertmanager")
+    if alertmanager_policy is not None:
+        public_peers = _public_egress_peers(alertmanager_policy)
+        unrestricted = [
+            rule
+            for rule in alertmanager_policy.get("egress", [])
+            if rule["all_peers"]
+            and (
+                not rule["ports"]
+                or not set(rule["ports"]).issubset(DNS_EGRESS_PORTS)
+            )
+        ]
+        if not webhook_enabled:
+            if public_peers or unrestricted:
+                errors.append(
+                    "NetworkPolicy alertmanager: public egress must stay disabled unless the webhook receiver is configured"
+                )
+        else:
+            for _rule in unrestricted:
+                errors.append(
+                    "NetworkPolicy alertmanager: public webhook egress must use an explicit ipBlock 0.0.0.0/0 peer with private and link-local exclusions"
+                )
+            valid_public = False
+            for rule, peer in public_peers:
+                if rule["ports"] != {("TCP", 443)}:
+                    errors.append(
+                        "NetworkPolicy alertmanager: public webhook egress must allow only TCP 443"
+                    )
+                    continue
+                missing = [
+                    cidr
+                    for cidr in WEBHOOK_EXCEPTED_CIDRS
+                    if cidr not in (peer.get("except") or [])
+                ]
+                if missing:
+                    errors.append(
+                        "NetworkPolicy alertmanager: public webhook egress must exclude non-public ranges: "
+                        + ", ".join(missing)
+                    )
+                    continue
+                valid_public = True
+            if not valid_public:
+                errors.append(
+                    "NetworkPolicy alertmanager: missing public webhook egress (TCP 443) with private and link-local exclusions"
+                )
+
     for name, ports in REQUIRED_SERVICES.items():
         doc = index.get(("Service", name))
         if doc is None:
@@ -591,29 +730,71 @@ def check_observability_render(
             errors.append(
                 "ConfigMap prometheus-config: rule file /etc/prometheus/alerts.yaml is missing"
             )
-        for alert in SLO_ALERTS:
-            if alert not in prometheus_config:
+        alert_rules = parse_alert_rules(prometheus_config)
+        for alert in REQUIRED_ALERTS:
+            block = alert_rules.get(alert)
+            if block is None:
                 errors.append(
-                    f"ConfigMap prometheus-config: SLO alert {alert} is missing"
+                    f"ConfigMap prometheus-config: alert {alert} is missing"
                 )
+                continue
+            for fragment in REQUIRED_ALERT_FRAGMENTS.get(alert, ()):
+                if fragment not in block:
+                    errors.append(
+                        f"ConfigMap prometheus-config: alert {alert} must use {fragment}"
+                    )
         for target in PROMETHEUS_TARGETS:
             if target not in prometheus_config:
                 errors.append(
                     f"ConfigMap prometheus-config: scrape target {target} is missing"
                 )
         errors.extend(check_app_scrape_jobs(prometheus_config))
+        errors.extend(check_cert_manager_scrape_job(prometheus_config))
         if "alertmanager.observability.svc.cluster.local:9093" not in prometheus_config:
             errors.append(
                 "ConfigMap prometheus-config: alertmanager target is missing"
             )
 
-    alertmanager_config = index.get(("ConfigMap", "alertmanager-config"), "")
-    if not alertmanager_config:
-        errors.append("ConfigMap alertmanager-config is missing")
-    elif "receiver: default" not in alertmanager_config:
+    if index.get(("ConfigMap", "alertmanager-config")):
         errors.append(
-            "ConfigMap alertmanager-config: default receiver is missing"
+            "Secret alertmanager-config: Alertmanager config must be stored in a Secret, not a ConfigMap"
         )
+    alertmanager_config = index.get(("Secret", "alertmanager-config"), "")
+    if not alertmanager_config:
+        errors.append("Secret alertmanager-config is missing")
+    elif webhook_enabled:
+        if not re.search(r"(?m)^\s*receiver:\s*webhook\s*$", alertmanager_config):
+            errors.append(
+                "Secret alertmanager-config: route receiver must be webhook when alertmanager.webhook.url is set"
+            )
+        if not re.search(r"(?m)^\s*-\s*name:\s*webhook\s*$", alertmanager_config):
+            errors.append(
+                "Secret alertmanager-config: webhook receiver is missing"
+            )
+        if "webhook_configs:" not in alertmanager_config:
+            errors.append(
+                "Secret alertmanager-config: webhook_configs is missing"
+            )
+        if not re.search(
+            r'(?m)^\s*(?:-\s*)?url:\s*["\']?https://[^\s"\']+["\']?\s*$',
+            alertmanager_config,
+        ):
+            errors.append(
+                "Secret alertmanager-config: webhook receiver url must be an https URL"
+            )
+        if not re.search(r"(?m)^\s*send_resolved:\s*true\s*$", alertmanager_config):
+            errors.append(
+                "Secret alertmanager-config: webhook receiver must set send_resolved: true"
+            )
+    else:
+        if not re.search(r"(?m)^\s*receiver:\s*default\s*$", alertmanager_config):
+            errors.append(
+                "Secret alertmanager-config: default receiver is missing"
+            )
+        if "webhook_configs:" in alertmanager_config:
+            errors.append(
+                "Secret alertmanager-config: webhook receiver must stay disabled unless alertmanager.webhook.url is set"
+            )
 
     datasources = index.get(("ConfigMap", "grafana-datasources"), "")
     if not datasources:
@@ -778,6 +959,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="path to `helm template` output for infra/helm/stratum",
     )
     parser.add_argument(
+        "--webhook-render",
+        help="path to `helm template` output for infra/observability with a webhook receiver configured",
+    )
+    parser.add_argument(
         "--values",
         default=str(DEFAULT_VALUES),
         help="path to the AKS values file",
@@ -791,11 +976,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     values_text = Path(args.values).read_text() if Path(args.values).is_file() else None
     errors: List[str] = []
-    if args.observability_render or args.app_render:
+    if args.observability_render or args.app_render or args.webhook_render:
         if args.observability_render:
             errors.extend(
                 check_observability_render(
                     Path(args.observability_render).read_text(), values_text
+                )
+            )
+        if args.webhook_render:
+            errors.extend(
+                check_observability_render(
+                    Path(args.webhook_render).read_text(),
+                    values_text,
+                    webhook_enabled=True,
                 )
             )
         if args.app_render:
