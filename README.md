@@ -211,6 +211,7 @@ multiple sweepers from taking the same row.
 make check             # vet, go test -race, pytest, contract tests
 make test-servicebus   # Service Bus emulator publisher, consumer and busy-retry contract tests
 make test-integration  # migrations up/down, repository, real relay, Service Bus and PgBouncer searches
+make test-drill        # PostgreSQL dump/restore, Blob restore and Terraform state version recovery drill
 ```
 
 `make test-servicebus` starts the test-only Service Bus emulator and SQL Edge
@@ -223,6 +224,12 @@ Bus connection string. The emulator queue mirrors the Terraform queue settings
 except `DefaultMessageTimeToLive`: the emulator caps it at `PT1H` while
 production uses `P30D`. The emulator is for development and test use only and
 accepts the Microsoft EULA in the `test` profile.
+
+`make test-drill` runs the automated backup and restore drill in
+[`docs/deploy/backup-restore-drill.md`](docs/deploy/backup-restore-drill.md)
+against throwaway PostgreSQL 17 and Azurite containers plus a local Terraform
+state fixture. It needs Docker, Go, `uv` and the Terraform version pinned in
+`.terraform-version`; it needs no Azure credentials.
 
 The unit suites use real Go code with in-memory adapters. Mocks are limited to
 the LLM/embedding provider and the broker. Integration tests run against the
@@ -301,6 +308,12 @@ sets a 30-day default message TTL, so its dead letters expire too.
   test in this repository. The worker identity needs both `Azure Service Bus
   Data Receiver` and `Azure Service Bus Data Sender` on the queue. The sender
   role is required for busy reschedules.
+- The backup and restore drill proves the local PostgreSQL dump/restore, Blob
+  copy/restore and Terraform state version recovery paths in
+  [`docs/deploy/backup-restore-drill.md`](docs/deploy/backup-restore-drill.md).
+  The live Azure cutover and recovery run (state rm/import migration, lock
+  lifecycle, Service Bus freeze, live Blob backup target) remains open in
+  ticket 34.
 - The GitHub OIDC deploy workflow, bootstrap and AKS observability stack have
   not run against Azure. Live AKS evidence remains open in ticket 34.
   Prometheus and Jaeger use emptyDir storage, and Alertmanager has no external

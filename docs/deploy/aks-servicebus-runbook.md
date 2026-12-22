@@ -653,7 +653,10 @@ existing deployment, migrate the PostgreSQL data before the cutover:
    Check that the throwaway restore succeeds and the row counts match. Keep
    the dump in the approved secret store. The old server's automated backups
    are deleted with the server, so keep the verified dump until the new server
-   has its own backups.
+   has its own backups. Before a live run, `make test-drill` in
+   [`backup-restore-drill.md`](backup-restore-drill.md) exercises these exact
+   flags against throwaway PostgreSQL 17 and Azurite containers, together with
+   Blob restore consistency and Terraform state version recovery.
 3. Prepare the reviewed migration change. Keep `prevent_destroy` in the module
    and keep the container state migration from the plan review list. With
    release-owner approval:
