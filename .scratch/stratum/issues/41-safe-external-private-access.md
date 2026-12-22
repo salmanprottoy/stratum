@@ -56,11 +56,14 @@ rule now exempts the ACME HTTP-01 challenge path; docs state that the GitHub
 workflow does not load `deploy.local.tfvars`; guardrails now check both
 `for_each` branches, the ACME exemption, all three ALB role principal IDs, HCL
 comments before provider constraints, output `value` assignments, and
-NetworkPolicy rules with omitted or ranged ports and selector peers.
+NetworkPolicy rules with omitted or ranged ports and selector peers. A
+follow-up guardrail also requires the AKS network profile to keep Azure CNI and
+NetworkPolicy enforcement so the API NetworkPolicy is active and AGC can reach
+Pod IPs.
 
 Checked on 2026-12-22:
 
-- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 382 tests.
+- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 383 tests.
 - `helm lint` with `values-kind.yaml` passed; `helm template` with
   `values-aks.yaml` passed `scripts/ci/check_aks_render.py`; the rendered
   observability and app charts passed `scripts/ci/check_observability.py`.

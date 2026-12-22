@@ -208,6 +208,17 @@ def _check_network(
             errors.append(
                 "terraform: AKS default node pool must use vnet_subnet_id = azurerm_subnet.aks.id"
             )
+        network_profiles = _child_blocks(aks, "network_profile")
+        if not any(
+            _has_line(profile, "network_plugin", r'"azure"')
+            and _has_line(profile, "network_policy", r'"(?:azure|calico)"')
+            for profile in network_profiles
+        ):
+            errors.append(
+                'terraform: AKS network_profile must use network_plugin = "azure" '
+                "and a NetworkPolicy engine (network_policy = \"azure\" or "
+                '"calico") so the API NetworkPolicy is enforced and AGC can reach Pod IPs'
+            )
 
 
 def _check_agc(resources: Dict[str, str], errors: List[str]) -> None:
