@@ -58,5 +58,30 @@ tenant's `FAILED` documents. Update the OpenAPI contract and tests.
 - Guardrail scripts `check_deploy_workflow.py`, `check_deploy_safety.py`,
   `check_private_access.py`, `check_backup_restore.py` and
   `check_terraform_policy.py` passed. `git diff --check` passed.
-- Not run: full `make test-integration`, worker E2E, and a live API curl smoke
-  test against a rebuilt compose stack.
+- `make test-integration` passed: Go integration suites (`-race -count=1 -p 1
+  -tags=integration ./...`) including broker, outbox, HTTP API, migration and
+  store packages; Python `tests/test_repository.py` and
+  `tests/test_servicebus_emulator.py` (22 passed); compose `worker-test`
+  retry end-to-end suite (5 passed).
+- `make test-e2e` passed: the compose `worker-test` suite ran against local
+  PostgreSQL and Redpanda with in-process fake blob storage/providers (5
+  passed).
+- Live retry pipeline verified on a rebuilt compose stack with real `api`,
+  `relay`, `worker`, `migrate`, `seed`, PostgreSQL, Redpanda and Azurite:
+  uploaded a valid text document (`af9a2fbe-95d9-4e38-909b-967630599301`) and
+  waited for `INDEXED`; staged it as `FAILED` with
+  `error_code=blob_unavailable` and removed its chunk; called
+  `POST /v1/documents/{id}/retry`, which returned `202` and `PENDING`; the new
+  `document.uploaded.v1` outbox row (`0bc0e147-88e1-41b7-84b1-3a5b39b2c372`,
+  correlation `retry-proof-retryref179797337984392`) was published by the
+  relay and processed by the worker from Azurite. The document returned to
+  `INDEXED` with `error_code` cleared, its chunk restored with the original
+  reference, and hybrid search returned the document.
+- `make check` passed after verification: Go vet and `go test -race ./...`,
+  AI worker 172 passed and 27 skipped, retrieval 18 tests, guardrail 459
+  tests.
+- Limitation: the automated `worker-test` suite exercises retry processing
+  through direct Kafka publication/DLQ replay, not through the Go API and
+  relay processes; the API-to-relay-to-worker path was verified by the live
+  compose run above. A malformed document cannot succeed on retry with the
+  same blob, so the live proof staged the `FAILED` state with a valid blob.
