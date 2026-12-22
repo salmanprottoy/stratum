@@ -104,8 +104,8 @@ reservation never calls the provider.
   usage. The actual charge is capped at the reservation. A cap failure marks the
   document `FAILED` with `ai_spend_cap_exceeded` and dead-letters the event
   without calling the provider. After the budget is restored or a new month
-  starts, resubmit the dead-lettered message (Service Bus) or replay the DLQ
-  (Kafka); the worker can reclaim a `FAILED` document with error code
+  starts, replay the dead letter with `stratum-dlq replay` (Kafka or Service
+  Bus); the worker can reclaim a `FAILED` document with error code
   `ai_spend_cap_exceeded`. Other `FAILED` codes remain final. Zero-priced
   providers skip the ledger.
 - **Provider failures**: a transient failure releases the reservation when no

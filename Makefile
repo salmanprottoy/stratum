@@ -14,7 +14,7 @@ help:
 	@echo "  make migrate          apply SQL migrations"
 	@echo "  make seed             create the demo tenant and dev API key"
 	@echo "  make test             go test -race and pytest (unit only)"
-	@echo "  make test-servicebus  run the Service Bus emulator contract tests"
+	@echo "  make test-servicebus  run the Service Bus emulator and DLQ replay tests"
 	@echo "  make test-integration go/pytest integration suites against compose"
 	@echo "  make test-drill      run the PostgreSQL, Blob and Terraform state backup/restore drill"
 	@echo "  make test-e2e        run the worker retry end-to-end test in Docker"
@@ -70,10 +70,18 @@ servicebus-up:
 	exit 1
 
 test-servicebus: servicebus-up
+	$(COMPOSE) --profile test up -d postgres
+	@deadline=$$((SECONDS + 60)); \
+	until $(COMPOSE) exec -T postgres pg_isready -U stratum >/dev/null 2>&1; do \
+		if [ "$$SECONDS" -ge "$$deadline" ]; then echo "postgres did not become ready"; exit 1; fi; \
+		sleep 1; \
+	done
+	@$(COMPOSE) exec -T postgres psql -U stratum -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='stratum_test'" | grep -q 1 || $(COMPOSE) exec -T postgres createdb -U stratum stratum_test
+	$(COMPOSE) run --rm -e DATABASE_URL="$(TEST_DB_DOCKER)" migrate
 	cd services/ingest-api && $(TEST_SB_ENV) \
 		go test -race -count=1 -tags=integration ./internal/broker -run TestServiceBusPublisherContract
-	cd services/ai-worker && $(TEST_SB_ENV) \
-		uv run pytest -q tests/test_servicebus_emulator.py
+	cd services/ai-worker && TEST_DATABASE_URL="$(TEST_DB)" $(TEST_SB_ENV) \
+		uv run pytest -q tests/test_servicebus_dlq.py tests/test_servicebus_emulator.py
 
 test-integration: servicebus-up
 	# Recreate the test PgBouncer for a clean pool. The store test also resets

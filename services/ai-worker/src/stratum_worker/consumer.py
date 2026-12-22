@@ -306,7 +306,8 @@ async def run(broker, worker: WorkerLoop) -> None:
         await broker.stop()
 
 
-def _message_body(message) -> bytes:
+def message_body(message) -> bytes:
+    """Return a Service Bus message body as bytes."""
     body = message.body
     if isinstance(body, bytes):
         return body
@@ -325,6 +326,10 @@ def _message_body(message) -> bytes:
                 raise TypeError("Service Bus body chunks must be bytes or str")
         return b"".join(chunks)
     return bytes(body)
+
+
+# Backwards-compatible private alias used by older tests and helpers.
+_message_body = message_body
 
 
 def _retry_copy(message) -> ServiceBusMessage:
