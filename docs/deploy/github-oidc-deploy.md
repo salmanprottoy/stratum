@@ -1004,7 +1004,10 @@ approval.
   cluster autoscaler.
 - The state account, its blob versioning and 30-day delete retention, the
   OIDC app and the state resource group lock are bootstrap resources, not
-  managed by the application Terraform.
+  managed by the application Terraform. The local drill in
+  [`backup-restore-drill.md`](backup-restore-drill.md) proves the version
+  selection and restore steps against Azurite; the live Azure restore is still
+  unverified.
 - The budget is scoped to the whole subscription. A shared subscription
   includes unrelated spend, and email alerts do not stop spending. The amount
   uses the subscription billing currency.
