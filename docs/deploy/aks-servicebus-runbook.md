@@ -18,8 +18,10 @@ to end, and roll back.
 **Do not use this runbook to:** publish a release, claim production readiness,
 or bypass the AGC WAF/API NetworkPolicy. The API is exposed only through the
 AGC Gateway API HTTPS listener; the observability stack remains port-forward
-only. Do not apply this module over an AKS cluster from before ticket 41
-without accepting that the plan replaces AKS.
+only. Do not apply this module over an AKS cluster or public PostgreSQL server
+from before ticket 41 without the migration procedure in section 4.1. The plan
+replaces AKS and PostgreSQL; `prevent_destroy` stops the PostgreSQL replacement
+until that migration is approved.
 
 ## 1. Current state
 
@@ -98,9 +100,10 @@ These gaps block a first run:
   `ingress.enabled` is true (as in `values-aks.yaml`). The certificate needs a
   manual DNS CNAME to the AGC frontend before cert-manager can issue it. The
   observability stack still has no Ingress, and smoke still uses port-forwards.
-- The module creates the VNet and moves AKS into the AKS subnet. Applying it to
-  a cluster from before ticket 41 would replace AKS; this is a first-apply-only
-  change.
+- The module creates the VNet and moves AKS into the AKS subnet and PostgreSQL
+  into the VNet. Applying it to an existing cluster or public PostgreSQL server
+  from before ticket 41 would replace AKS and PostgreSQL; this is a
+  first-apply-only change (section 4.1).
 - The Service Bus adapter has unit tests and local emulator contract tests only. This run is its first live Azure test.
 - `stratum-dlq` supports Kafka only. Read and replay Service Bus dead letters
   in the Azure portal or Service Bus Explorer.
@@ -187,7 +190,8 @@ Network CIDRs are locals in `infra/terraform/azure/main.tf`: VNet
 `10.20.17.0/24` and PostgreSQL `10.20.18.0/24` (delegated to
 `Microsoft.DBforPostgreSQL/flexibleServers`). Change them only before the first
 apply and never overlap the AKS service CIDR or each other. The module creates
-the VNet; applying it to a cluster from before ticket 41 would replace AKS.
+the VNet; applying it to resources from before ticket 41 would replace AKS and
+the public PostgreSQL server (section 4.1).
 
 Run these commands from the repository root. Put the values in a local file.
 The file name matches the ignored `*.local.tfvars` pattern:
@@ -366,8 +370,12 @@ az acr check-name --name "$ACR_NAME" --query nameAvailable -o tsv
 az storage account check-name --name "$STORAGE_ACCOUNT" --query nameAvailable -o tsv
 ```
 
-Both must print `true`. If one prints `false`, choose a different
-`name_prefix` or `environment` before the apply.
+Both must print `true` for a fresh deployment. If one prints `false`, choose a
+different `name_prefix` or `environment` before the apply. An existing
+deployment that reuses its own `name_prefix` and `environment` skips the
+name-availability gate and must confirm ownership of both names instead
+(section 4.1). A `false` result for names owned by another deployment still
+stops the run.
 
 Set the API hostname and ACME email for the chart values and DNS record:
 
@@ -389,7 +397,8 @@ Exit criteria:
 - All tools meet the minimum version.
 - The account and tenant are the intended ones.
 - All ten providers are registered.
-- Both names are available.
+- Both names are available (fresh deployment), or an existing deployment
+  confirms it owns both names.
 - `API_HOSTNAME` and `ACME_EMAIL` are set and valid.
 - The release owner approved the decision table.
 
@@ -458,6 +467,13 @@ Check the plan:
 - AKS is in the module VNet (`vnet_subnet_id` is the AKS subnet). Applying this
   module to a cluster created before ticket 41 shows an AKS replacement in the
   plan; stop and plan a migration or accept a recreated cluster.
+- PostgreSQL is VNet-integrated from ticket 41 (`delegated_subnet_id` set,
+  private DNS and no public access). Azure cannot change an existing public
+  server's network mode in place, so applying this module to a public server
+  from before ticket 41 shows a PostgreSQL replacement in the plan. The server
+  has `prevent_destroy = true`, so the plan stops before any change. Do not
+  remove `prevent_destroy` to force replacement; use the data-migration
+  procedure in section 4.1.
 - The plan includes one `azurerm_consumption_budget_subscription` with three
   enabled notifications to the approved `budget_alert_email`, and one
   `azurerm_management_lock` with `lock_level = "CanNotDelete"`. A plan that
@@ -502,12 +518,14 @@ Check the plan:
 
   ```bash
   terraform state rm azurerm_storage_container.documents
-  terraform import azapi_resource.documents_container \
+  terraform import -var-file=deploy.local.tfvars azapi_resource.documents_container \
     "/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/rg-${BASE}/providers/Microsoft.Storage/storageAccounts/${STORAGE_ACCOUNT}/blobServices/default/containers/documents"
   ```
 
   Fresh deployments skip this migration. Do not apply while the old address is
-  still in state.
+  still in state. `terraform import` reads the approved variables from
+  `deploy.local.tfvars`; keep the exported `TF_VAR_postgres_admin_password` in
+  the shell, because the configuration reads that variable too.
 - The AGC frontend, security policy and WAF policy are created with
   Prevention mode, `Microsoft_DefaultRuleSet` 2.1 only, request body checks,
   a 128 KB request body limit, a 40 MB file upload limit and an optional
@@ -562,6 +580,114 @@ in this local file. Put settings that a workflow deployment must keep in
 reviewed Terraform defaults or an input the workflow passes. The workflow also
 stops before apply if the saved plan has any delete or replacement action, so
 an approved replacement or migration uses this manual runbook path.
+
+### 4.1 Existing deployments from before ticket 41
+
+An existing deployment that reuses its own `name_prefix` and `environment` owns
+the `base` names, so the section 3 name check prints `false` for the ACR and
+the storage account. For an existing deployment this is expected: it skips the
+name-availability gate and confirms ownership instead:
+
+```bash
+az acr show --name "$ACR_NAME" --query id -o tsv
+az storage account show --name "$STORAGE_ACCOUNT" \
+  --query "{id:id,resourceGroup:resourceGroup}" -o json
+```
+
+The ACR and storage account must belong to the existing deployment in the
+approved subscription. Stop if another owner holds either name. A fresh
+deployment must still pass the `nameAvailable` check.
+
+The module moves AKS into the module VNet and changes PostgreSQL from public
+access to VNet integration. Terraform cannot apply either change in place:
+
+- **AKS:** the cluster moves into the module VNet, so Terraform replaces it.
+  The old cluster's in-cluster data and Helm release history are lost with it;
+  the new cluster gets a first install.
+- **PostgreSQL:** the existing public server cannot become VNet-integrated in
+  place, so the plan shows a PostgreSQL replacement. Because
+  `azurerm_postgresql_flexible_server.main` has `prevent_destroy = true`, the
+  plan fails before it can change anything.
+
+Do not remove `prevent_destroy` to force either replacement. For an approved
+existing deployment, migrate the PostgreSQL data before the cutover:
+
+1. Freeze writes: stop new uploads and scale the API, relay and worker
+   workloads to zero on the old cluster. Record row counts for `tenants`,
+   `documents` and `document_chunks`.
+2. Take a logical backup from a host that can reach the old public server and
+   verify it restores into a throwaway PostgreSQL 17 server with `pgvector`:
+
+   ```bash
+   pg_dump --format=custom --no-owner --no-acl \
+     --dbname="postgresql://<login>:<encoded-password>@<old-fqdn>:5432/stratum?sslmode=require" \
+     --file=stratum-before-private.dump
+   ```
+
+   Check that the throwaway restore succeeds and the row counts match. Keep
+   the dump in the approved secret store. The old server's automated backups
+   are deleted with the server, so keep the verified dump until the new server
+   has its own backups.
+3. Prepare the reviewed migration change. Keep `prevent_destroy` in the module
+   and keep the container state migration from the plan review list. With
+   release-owner approval:
+   - Back up the application resource group `CanNotDelete` lock, then remove
+     only that lock for the cutover window. The lock covers the old AKS cluster
+     and the old PostgreSQL server, so neither can be deleted while it exists:
+
+     ```bash
+     az lock show --name "lock-${BASE}-rg" --resource-group "rg-${BASE}" \
+       > /tmp/stratum-lock-backup.json
+     az lock delete --name "lock-${BASE}-rg" --resource-group "rg-${BASE}"
+     ```
+
+   - Remove the old `azurerm_kubernetes_cluster.main`,
+     `azurerm_postgresql_flexible_server.main`,
+     `azurerm_postgresql_flexible_server_database.stratum`,
+     `azurerm_postgresql_flexible_server_configuration.pgvector` and
+     `azurerm_postgresql_flexible_server_configuration.require_secure_transport`
+     resources from Terraform state, then delete the old AKS cluster and the old
+     public PostgreSQL server out of band. The old cluster's Helm releases are
+     deleted with it.
+   - Retire and import the `documents` container state address as shown in the
+     plan review list so the existing Blob data stays in place.
+
+   The recreated `azurerm_management_lock.resource_group` cannot block the old
+   resources because they are already deleted before the apply. If the
+   deployment cannot accept this downtime, create the replacement server first
+   under a temporary distinct name in a separately reviewed configuration,
+   switch to it, and retire the old server afterwards.
+4. Run a new plan and get approval for it; do not apply the earlier plan that
+   stopped at `prevent_destroy`:
+
+   ```bash
+   terraform plan -var-file=deploy.local.tfvars -out=/tmp/stratum.tfplan
+   terraform show -no-color /tmp/stratum.tfplan > /tmp/stratum-tfplan.txt
+   ```
+
+   The reviewed plan creates the new VNet, AKS cluster, private PostgreSQL
+   server, AGC/WAF edge and identities, recreates the missing application
+   resource group lock, and shows no destroy for the removed resources. Apply
+   it only after approval with section 5.
+5. After the approved manual apply creates the private server, restore the
+   dump from a host inside the VNet or from a Job in the cluster, because the
+   new server has no public endpoint:
+
+   ```bash
+   pg_restore --no-owner --no-acl \
+     --dbname="postgresql://<login>:<encoded-password>@<new-fqdn>:5432/stratum?sslmode=require" \
+     stratum-before-private.dump
+   ```
+
+   Run the migrate Job and verify the row counts, the `VECTOR` extension and
+   that `document_chunks` has embeddings.
+6. Update `database.url` to the new `postgres_fqdn` output, deploy the chart
+   and run the section 10 smoke checks. Verify `az lock list` shows
+   `CanNotDelete` on the application resource group again. Resume writes, then
+   retire the dump copies with approval.
+
+Record the backup verification, the cutover window, the lock timeline, the new
+plan approval and the post-restore row counts in ticket 34.
 
 Stop here for approval. Send the plan summary, the provider version and the
 open decisions to the release owner. Do not apply an unapproved plan.

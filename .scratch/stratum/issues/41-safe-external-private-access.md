@@ -72,9 +72,34 @@ with `terraform state rm` and `terraform import`; and added
 stops on any delete or replacement action and approved migrations use the
 reviewed manual runbook path. Greptile still reports out of review credits.
 
+Third review pass (2026-12-22, PR #27, head `0b37bc9`): CodeRabbit reported
+five inline findings and one architecture finding. Fixed the deploy workflow
+guard so it requires executable, unsuppressed `terraform show -json` and
+`scripts/ci/check_terraform_plan.py` commands inside the guard step with
+`set -euo pipefail`, instead of checking filename text, with regression tests
+for commented-out and `|| true` commands. Updated the runbook to pass
+`-var-file=deploy.local.tfvars` and keep the exported password for the
+container import, to reconcile the section 3 name-availability gate with an
+existing deployment's ownership check, and to document the PostgreSQL
+replacement blocker plus a dump, verify, cutover and restore migration
+procedure that keeps `prevent_destroy`. Added a per-replica concurrency gate
+for API-key lookups in the HTTP API (default 4 concurrent lookups, 2-second
+wait, then `429 auth_overloaded` with `Retry-After: 1`) so unauthenticated
+public traffic cannot occupy the whole PostgreSQL pool, and documented the
+remaining WAF and authentication-flood limits. A follow-up audit pass then
+reused the shared deploy-safety shell parser so the plan guard rejects
+`set +e` and commands wrapped in dead code or step conditions, added the
+`auth_overloaded` response and headers to `contracts/openapi.yaml`, stopped
+cancelled waiters from logging a 500, and completed runbook section 4.1 with
+the Terraform-managed lock handling, out-of-band deletion of the old cluster
+and server, and a new reviewed plan after the state changes.
+
 Checked on 2026-12-22:
 
-- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 395 tests.
+- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 406 tests.
+- `make check` passed: Go vet and race tests (including the new
+  `httpapi` authentication overload and waiter tests), 147 pytest passed and
+  21 skipped, and 18 retrieval tests.
 - `helm lint` with `values-kind.yaml` passed; `helm template` with
   `values-aks.yaml` passed `scripts/ci/check_aks_render.py`; the rendered
   observability and app charts passed `scripts/ci/check_observability.py`.
@@ -88,9 +113,9 @@ Not checked: no Azure credentials or `az` CLI are available on this host, so
 there was no Terraform plan/apply, DNS CNAME, certificate issuance, WAF
 enforcement, private DNS/endpoint resolution, zone-redundant failover or
 live deployment. The deploy workflow was not run. Ticket 34 holds the live
-evidence. The module now creates the VNet and moves AKS into the AKS subnet;
-applying it to a pre-ticket-41 cluster would replace AKS. This is a first-apply
-change only.
+evidence. The module now creates the VNet and moves AKS and PostgreSQL into
+the VNet; applying it to a pre-ticket-41 cluster or public database would
+replace AKS and PostgreSQL. This is a first-apply change only.
 
 - [x] A TLS ingress on AGC with WAF, HTTP-to-HTTPS redirect, cert-manager
       HTTP-01 issuance and an API NetworkPolicy restricted to the AGC subnet

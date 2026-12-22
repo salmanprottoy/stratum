@@ -13,12 +13,15 @@ identity, configure the `aks` environment, run the deploy workflow, verify the
 release and roll back.
 
 **Do not use this document to:** claim production readiness or deploy over an
-AKS cluster created before ticket 41. The module now creates the VNet and moves
-AKS into its AKS subnet, so the plan for an existing cluster shows an AKS
-replacement. The API is exposed through the AGC Gateway API HTTPS listener with
-WAF; the observability stack remains port-forward only. Do not bypass the AGC
-WAF or the API NetworkPolicy with a broad NetworkPolicy rule. The manual
-break-glass path remains in
+AKS cluster or public PostgreSQL server created before ticket 41. The module
+now creates the VNet and moves AKS into its AKS subnet and PostgreSQL from
+public access to private VNet integration, so the plan for an existing cluster
+or public database shows AKS and PostgreSQL replacements. Stop and use the
+migration procedure in runbook section 4.1; do not remove `prevent_destroy` to
+force replacement. The API is exposed through the AGC Gateway API HTTPS
+listener with WAF; the observability stack remains port-forward only. Do not
+bypass the AGC WAF or the API NetworkPolicy with a broad NetworkPolicy rule.
+The manual break-glass path remains in
 [`aks-servicebus-runbook.md`](aks-servicebus-runbook.md).
 
 ## 1. What the workflow does
@@ -608,6 +611,15 @@ same checks can use `https://$API_HOSTNAME` after the certificate is Ready.
   use it internally. The API NetworkPolicy allows
   port 8080 only from the AGC subnet CIDR (`agc_subnet_prefix`) and port 9090
   from the observability namespace.
+- **Authentication work bound.** Every `/v1` request checks its API key in
+  PostgreSQL before the per-tenant rate limiter runs. Each API replica allows
+  at most 4 concurrent API-key lookups by default and waits up to 2 seconds
+  for a slot; lookups beyond the bound, including excess unauthenticated
+  requests, get `429` with problem code `auth_overloaded` and
+  `Retry-After: 1`. This keeps public unauthenticated traffic from occupying
+  the whole database connection pool. AGC WAF has no
+  rate-limit rule; set `waf_allowed_ip_cidrs` when the client network is known
+  and watch the `4xx` request metric for authentication floods.
 - **ALB controller identity and private data.** Terraform creates a
   user-assigned identity federated to
   `system:serviceaccount:azure-alb-system:alb-controller-sa` with `Reader` on
@@ -945,6 +957,8 @@ approval.
 | AGC returns 502 or 504 | Check the Gateway backend Service name/port, API Pod readiness, and that the API NetworkPolicy allows port 8080 from the AGC subnet (`networkPolicy.apiIngressCidrs` from `terraform output -raw agc_subnet_prefix`) |
 | WAF blocks a legitimate upload | The WAF body limit is 128 KB and the file upload limit is 40 MB while the app accepts up to 32 MiB; inspect `WebApplicationFirewallPolicy` and the AGC WAF policy settings. `waf_allowed_ip_cidrs` only restricts clients; it does not bypass managed rules. AGC cannot add a rate-limit rule |
 | PostgreSQL connection fails | Check the private DNS zone `<BASE>.private.postgres.database.azure.com` is linked to the VNet, the server has public access disabled with no firewall rule, the delegated subnet is correct, and the API connects with `sslmode=require`; resolve the server name from a Pod |
+| Existing public PostgreSQL shows a replacement plan | Azure cannot change the server network mode in place; `prevent_destroy` stops the plan. Back up, cut over and restore with runbook section 4.1; do not remove `prevent_destroy` |
+| API returns 429 `auth_overloaded` | More than 4 API-key lookups per API replica are in flight or waiting past 2 seconds. Check for an authentication flood, inspect the `4xx` request metric, and set `waf_allowed_ip_cidrs` when the client network is known |
 | Blob request returns 403 | Shared-key access is disabled; the workload must use workload identity with the Blob data role. Check the private endpoint connection, `privatelink.blob.core.windows.net` link and `public_network_access_enabled = false` |
 | Budget alert is missing | Set `BUDGET_ALERT_EMAIL` and `MONTHLY_BUDGET_AMOUNT` (at least 1) as repository variables and run the workflow. Check `terraform output -raw budget_name`, the subscription scope and that the deploy identity has subscription budget permission; alert delivery is email only |
 | Delete is denied | The application resource group or state resource group has a `CanNotDelete` lock; use the reviewed teardown path in section 6 |
@@ -972,9 +986,12 @@ approval.
   the rate control. Terraform does not create WAF diagnostic log settings.
   Client IP allowlisting is empty by default. The observability stack still has
   no Ingress.
-- The module creates the VNet and moves AKS into its AKS subnet. Applying it to
-  a cluster from before ticket 41 would replace AKS; reselect the VNet before a
-  plan. This is a first-apply-only change.
+- The module creates the VNet and moves AKS into its AKS subnet and PostgreSQL
+  into the VNet. Applying it to an existing cluster or public PostgreSQL server
+  from before ticket 41 would replace AKS and PostgreSQL, and `prevent_destroy`
+  stops the PostgreSQL replacement plan. Use the data-migration procedure in
+  runbook section 4.1; do not remove `prevent_destroy` to force replacement.
+  This is a first-apply-only change.
 - The observability stack uses emptyDir storage. Prometheus metrics and Jaeger
   traces do not survive pod restarts. Alertmanager routes alerts to a default
   receiver with no external notification integration; add a receiver for

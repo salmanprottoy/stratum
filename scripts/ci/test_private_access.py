@@ -681,7 +681,7 @@ class PrivateAccessDocsTest(unittest.TestCase):
     def test_docs_require_container_state_migration(self) -> None:
         for fragment in (
             "terraform state rm azurerm_storage_container.documents",
-            "terraform import azapi_resource.documents_container",
+            "terraform import -var-file=deploy.local.tfvars azapi_resource.documents_container",
         ):
             with self.subTest(fragment=fragment):
                 runbook = replace_once(self.runbook, fragment, "")
@@ -689,6 +689,36 @@ class PrivateAccessDocsTest(unittest.TestCase):
                     runbook, self.deploy
                 )
                 self.assert_error(errors, "container state migration")
+
+    def test_docs_require_var_file_for_container_import(self) -> None:
+        runbook = replace_once(
+            self.runbook,
+            "terraform import -var-file=deploy.local.tfvars azapi_resource.documents_container",
+            "terraform import azapi_resource.documents_container",
+        )
+        errors = check_private_access.check_docs_text(runbook, self.deploy)
+        self.assert_error(errors, "container state migration")
+
+    def test_docs_require_postgresql_migration_prerequisite(self) -> None:
+        for fragment in (
+            "PostgreSQL replacement",
+            "pg_dump --format=custom",
+            "pg_restore --no-owner --no-acl",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, self.runbook)
+                runbook = self.runbook.replace(fragment, "")
+                errors = check_private_access.check_docs_text(
+                    runbook, self.deploy
+                )
+                self.assert_error(errors, "PostgreSQL migration")
+
+    def test_docs_reconcile_existing_deployment_name_gate(self) -> None:
+        self.assertIn("name-availability gate", self.runbook)
+        runbook = self.runbook.replace("name-availability gate", "name check")
+        self.assertNotEqual(self.runbook, runbook)
+        errors = check_private_access.check_docs_text(runbook, self.deploy)
+        self.assert_error(errors, "name-availability")
 
     def test_docs_public_edge_uses_healthz_not_readyz(self) -> None:
         runbook = replace_once(

@@ -144,6 +144,120 @@ class DeployWorkflowTest(unittest.TestCase):
             any("destructive-plan guard" in error for error in errors), errors
         )
 
+    def test_workflow_requires_live_plan_guard_invocation(self) -> None:
+        text = self.mutate(
+            '          python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" "$RUNNER_TEMP/stratum-plan.json"',
+            '          # python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" "$RUNNER_TEMP/stratum-plan.json"',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "destructive-plan guard" in error and "check_terraform_plan.py" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_requires_executable_plan_show(self) -> None:
+        text = self.mutate(
+            '          terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json"',
+            '          # terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json"',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "destructive-plan guard" in error and "terraform show -json" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_rejects_suppressed_plan_guard_failure(self) -> None:
+        text = self.mutate(
+            '          python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" "$RUNNER_TEMP/stratum-plan.json"',
+            '          python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" "$RUNNER_TEMP/stratum-plan.json" || true',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "destructive-plan guard" in error and "check_terraform_plan.py" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_rejects_suppressed_plan_show_failure(self) -> None:
+        text = self.mutate(
+            '          terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json"',
+            '          terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json" || true',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "destructive-plan guard" in error and "terraform show -json" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_requires_plan_guard_error_exit(self) -> None:
+        original = read(WORKFLOW)
+        start = original.index(
+            "      - name: Check Terraform plan for destructive changes\n"
+        )
+        end = original.index("      - name: Terraform apply\n")
+        block = original[start:end]
+        text = original[:start] + block.replace(
+            "          set -euo pipefail\n", ""
+        ) + original[end:]
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any(
+                "destructive-plan guard" in error and "set -euo pipefail" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_workflow_rejects_plan_guard_errexit_disable(self) -> None:
+        line = (
+            '          terraform show -json "$RUNNER_TEMP/stratum.tfplan" '
+            '> "$RUNNER_TEMP/stratum-plan.json"\n'
+        )
+        text = self.mutate(line, "          set +e\n" + line)
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("destructive-plan guard" in error for error in errors), errors
+        )
+
+    def test_workflow_rejects_plan_guard_wrapped_in_dead_code(self) -> None:
+        line = (
+            '          python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" '
+            '"$RUNNER_TEMP/stratum-plan.json"\n'
+        )
+        text = self.mutate(
+            line,
+            "          if false; then\n"
+            "            python3 \"$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py\" "
+            "\"$RUNNER_TEMP/stratum-plan.json\"\n"
+            "          fi\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("destructive-plan guard" in error for error in errors), errors
+        )
+
+    def test_workflow_rejects_plan_guard_step_condition(self) -> None:
+        text = self.mutate(
+            "      - name: Check Terraform plan for destructive changes\n",
+            "      - name: Check Terraform plan for destructive changes\n"
+            "        if: false\n",
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("step condition" in error for error in errors), errors
+        )
+
     def test_workflow_rejects_auto_approve_apply(self) -> None:
         text = self.mutate(
             "terraform apply -input=false",

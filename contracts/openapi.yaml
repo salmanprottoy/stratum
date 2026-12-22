@@ -12,7 +12,9 @@ info:
     Per-tenant request rate limits return 429 with code rate_limited,
     Retry-After and RateLimit-Limit, RateLimit-Remaining and RateLimit-Reset
     headers. Upload quota failures use 429 with code upload_quota_exceeded.
-    AI spend cap failures use 429 with code ai_spend_cap_exceeded.
+    AI spend cap failures use 429 with code ai_spend_cap_exceeded. Concurrent
+    API-key lookups per API replica are bounded; excess lookups return 429
+    with code auth_overloaded and Retry-After.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -216,13 +218,15 @@ components:
   responses:
     TooManyRequests:
       description: |
-        A per-tenant limit rejected the request. The Problem code is
-        rate_limited, upload_quota_exceeded or ai_spend_cap_exceeded.
-        Rate-limited responses include Retry-After. When rate limiting is
-        enabled, /v1 responses include the RateLimit-* headers.
+        A limit rejected the request. The Problem code is rate_limited,
+        upload_quota_exceeded, ai_spend_cap_exceeded or auth_overloaded.
+        rate_limited and auth_overloaded responses include Retry-After. When
+        rate limiting is enabled, authenticated requests include the
+        RateLimit-* headers. auth_overloaded responses have no RateLimit-*
+        headers because no tenant is resolved.
       headers:
         Retry-After:
-          description: Seconds until the rate-limit window resets.
+          description: Seconds until the rate-limit window resets, or 1 for auth_overloaded.
           schema:
             type: integer
             minimum: 1
