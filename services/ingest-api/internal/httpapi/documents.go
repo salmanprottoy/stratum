@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,16 @@ type documentResponse struct {
 	ExtractedMeta json.RawMessage `json:"extracted_meta"`
 	CreatedAt     time.Time       `json:"created_at"`
 	UpdatedAt     time.Time       `json:"updated_at"`
+}
+
+type documentListResponse struct {
+	Documents  []documentResponse `json:"documents"`
+	NextCursor *string            `json:"next_cursor"`
+}
+
+type retryResponse struct {
+	DocumentID uuid.UUID     `json:"document_id"`
+	Status     domain.Status `json:"status"`
 }
 
 func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +127,64 @@ func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, uploadResponse{DocumentID: doc.ID, Status: doc.Status, Replayed: replayed})
 }
 
+func (s *Server) listDocuments(w http.ResponseWriter, r *http.Request) {
+	tenantID, _ := tenant.IDFrom(r.Context())
+	query := r.URL.Query()
+	req := app.ListDocumentsRequest{
+		Status: domain.Status(strings.TrimSpace(query.Get("status"))),
+		Cursor: strings.TrimSpace(query.Get("cursor")),
+	}
+	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit < 1 || limit > 100 {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request", "limit must be an integer between 1 and 100.")
+			return
+		}
+		req.Limit = limit
+	}
+	page, err := s.Docs.List(r.Context(), tenantID, req)
+	if err != nil {
+		if errors.Is(err, domain.ErrInvalid) {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request", err.Error())
+			return
+		}
+		s.log().Error("list documents", "error", err)
+		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "The documents could not be listed.")
+		return
+	}
+	out := documentListResponse{Documents: make([]documentResponse, 0, len(page.Documents))}
+	for _, doc := range page.Documents {
+		out.Documents = append(out.Documents, documentResponseFrom(doc))
+	}
+	if page.NextCursor != "" {
+		next := page.NextCursor
+		out.NextCursor = &next
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) retryDocument(w http.ResponseWriter, r *http.Request) {
+	tenantID, _ := tenant.IDFrom(r.Context())
+	documentID, ok := parseDocumentID(w, r)
+	if !ok {
+		return
+	}
+	doc, err := s.Docs.Retry(r.Context(), tenantID, documentID, correlationFrom(r.Context()), traceparentFrom(r.Context()))
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrNotFound):
+			writeDocumentNotFound(w)
+		case errors.Is(err, domain.ErrNotFailed):
+			writeProblem(w, http.StatusConflict, "document_not_failed", "Document not failed", "Only a FAILED document can be retried.")
+		default:
+			s.log().Error("retry document", "error", err)
+			writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "The document could not be retried.")
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, retryResponse{DocumentID: doc.ID, Status: doc.Status})
+}
+
 func (s *Server) getDocument(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := tenant.IDFrom(r.Context())
 	documentID, ok := parseDocumentID(w, r)
@@ -132,11 +201,15 @@ func (s *Server) getDocument(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "The document could not be loaded.")
 		return
 	}
+	writeJSON(w, http.StatusOK, documentResponseFrom(doc))
+}
+
+func documentResponseFrom(doc domain.Document) documentResponse {
 	meta := json.RawMessage(`{}`)
 	if len(doc.ExtractedMeta) > 0 && json.Valid(doc.ExtractedMeta) {
 		meta = json.RawMessage(doc.ExtractedMeta)
 	}
-	writeJSON(w, http.StatusOK, documentResponse{
+	return documentResponse{
 		DocumentID:    doc.ID,
 		Filename:      doc.Filename,
 		ContentType:   doc.ContentType,
@@ -146,7 +219,7 @@ func (s *Server) getDocument(w http.ResponseWriter, r *http.Request) {
 		ExtractedMeta: meta,
 		CreatedAt:     doc.CreatedAt,
 		UpdatedAt:     doc.UpdatedAt,
-	})
+	}
 }
 
 func (s *Server) deleteDocument(w http.ResponseWriter, r *http.Request) {

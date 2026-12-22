@@ -136,11 +136,19 @@ Analytics. Both are off by default and have not run against Azure.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/v1/documents` | List tenant documents (`status`, `limit`, `cursor`; newest first) |
 | POST | `/v1/documents` | Upload (multipart `file`, `Idempotency-Key` required) |
 | GET | `/v1/documents/{id}` | Tenant-scoped document state |
 | DELETE | `/v1/documents/{id}` | Delete the row, chunks and blob |
+| POST | `/v1/documents/{id}/retry` | Retry a tenant's `FAILED` document |
 | POST | `/v1/search` | Hybrid search (`hybrid`, `vector`, `text`) |
 | GET | `/healthz`, `/readyz` | Liveness and readiness |
+
+`GET /v1/documents` returns `{"documents": [...], "next_cursor": ...}`.
+Pass `next_cursor` as `cursor` with optional `status` and `limit` (1 to 100,
+default 20). `POST /v1/documents/{id}/retry` returns `202` with `PENDING` for
+a `FAILED` document and queues a new `document.uploaded.v1` outbox event in one
+transaction; other states return `409` with `document_not_failed`.
 
 The contract is [`contracts/openapi.yaml`](contracts/openapi.yaml). Event
 envelopes are in [`contracts/events/`](contracts/events). Per-tenant limits

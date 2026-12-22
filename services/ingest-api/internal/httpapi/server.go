@@ -71,9 +71,11 @@ func (s *Server) Routes() http.Handler {
 	authSlots := make(chan struct{}, s.authConcurrency())
 	router.Route("/v1", func(r chi.Router) {
 		r.Use(s.authenticate(authSlots), s.rateLimit)
+		r.Get("/documents", s.listDocuments)
 		r.Post("/documents", s.createDocument)
 		r.Get("/documents/{id}", s.getDocument)
 		r.Delete("/documents/{id}", s.deleteDocument)
+		r.Post("/documents/{id}/retry", s.retryDocument)
 		r.Post("/search", s.search)
 	})
 	return router

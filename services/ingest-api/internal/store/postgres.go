@@ -94,6 +94,45 @@ func (s *Store) GetDocument(ctx context.Context, tenantID, documentID uuid.UUID)
 	return doc, err
 }
 
+// ListDocuments returns one tenant-scoped page ordered by (created_at, id)
+// descending. The optional keyset cursor keeps pages stable across inserts.
+func (s *Store) ListDocuments(ctx context.Context, tenantID uuid.UUID, filter domain.DocumentListFilter) ([]domain.Document, error) {
+	if filter.Limit < 1 {
+		return nil, fmt.Errorf("%w: limit must be at least 1", domain.ErrInvalid)
+	}
+	if (filter.BeforeCreatedAt == nil) != (filter.BeforeID == nil) {
+		return nil, fmt.Errorf("%w: cursor must include both time and ID", domain.ErrInvalid)
+	}
+	var query strings.Builder
+	query.WriteString(`SELECT ` + documentColumns + ` FROM documents WHERE tenant_id = $1`)
+	args := []any{tenantID}
+	if filter.Status != "" {
+		args = append(args, string(filter.Status))
+		fmt.Fprintf(&query, ` AND status = $%d`, len(args))
+	}
+	if filter.BeforeCreatedAt != nil {
+		args = append(args, *filter.BeforeCreatedAt, *filter.BeforeID)
+		fmt.Fprintf(&query, ` AND (created_at, id) < ($%d, $%d)`, len(args)-1, len(args))
+	}
+	args = append(args, filter.Limit)
+	fmt.Fprintf(&query, ` ORDER BY created_at DESC, id DESC LIMIT $%d`, len(args))
+
+	rows, err := s.pool.Query(ctx, query.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	docs := make([]domain.Document, 0, filter.Limit)
+	for rows.Next() {
+		doc, err := scanDocument(rows)
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, doc)
+	}
+	return docs, rows.Err()
+}
+
 // DeleteDocument removes the row and, through the foreign key, its chunks.
 func (s *Store) DeleteDocument(ctx context.Context, tenantID, documentID uuid.UUID) error {
 	tag, err := s.pool.Exec(ctx,
@@ -174,6 +213,58 @@ func (s *Store) InsertDocumentWithOutbox(ctx context.Context, doc domain.Documen
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// RetryDocumentWithOutbox returns a tenant's FAILED document to PENDING and
+// inserts its new outbox event in one transaction. A lock on the row makes
+// concurrent retries queue at most one event.
+func (s *Store) RetryDocumentWithOutbox(ctx context.Context, tenantID, documentID uuid.UUID, ev domain.OutboxEvent) (domain.Document, error) {
+	if ev.TenantID != tenantID {
+		return domain.Document{}, fmt.Errorf("%w: event tenant does not match document tenant", domain.ErrInvalid)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.Document{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	err = tx.QueryRow(ctx,
+		`SELECT status FROM documents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+		tenantID, documentID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Document{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.Document{}, err
+	}
+	if domain.Status(status) != domain.StatusFailed {
+		return domain.Document{}, domain.ErrNotFailed
+	}
+
+	row := tx.QueryRow(ctx, `
+		UPDATE documents
+		   SET status = 'PENDING',
+		       processing_started_at = NULL,
+		       error_code = NULL
+		 WHERE tenant_id = $1 AND id = $2
+		RETURNING `+documentColumns,
+		tenantID, documentID)
+	doc, err := scanDocument(row)
+	if err != nil {
+		return domain.Document{}, err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO outbox_events (id, tenant_id, event_type, correlation_id, trace_parent, payload)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+		ev.ID, tenantID, ev.EventType, ev.CorrelationID, ev.TraceParent, string(ev.Payload))
+	if err != nil {
+		return domain.Document{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Document{}, err
+	}
+	return doc, nil
 }
 
 // HitRateLimit atomically counts one request in a fixed tenant window. It
