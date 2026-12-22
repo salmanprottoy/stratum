@@ -457,6 +457,9 @@ def _check_gateway(
     return name or None, hostname, cert_ref, None
 
 
+HTTPS_ROUTE_PATHS = (("PathPrefix", "/v1"), ("Exact", "/healthz"))
+
+
 def _check_routes(
     routes: List[str],
     gateway_name: Optional[str],
@@ -505,8 +508,36 @@ def _check_routes(
             errors.append(
                 "HTTPRoute: HTTPS route backend must target the API Service on port 8080"
             )
-        if "value: /" not in https_route:
-            errors.append("HTTPRoute: HTTPS route must match path prefix /")
+        rules = _list_items(https_route, "rules")
+        if len(rules) != 1:
+            errors.append(
+                "HTTPRoute: HTTPS route must have exactly one rule, "
+                f"found {len(rules)}"
+            )
+        else:
+            found_paths = set()
+            for match in _list_items(rules[0], "matches"):
+                path = _block_after(match, "path")
+                match_type = _kv(path, "type") if path else None
+                match_value = _kv(path, "value") if path else None
+                if not match_type or not match_value:
+                    errors.append(
+                        "HTTPRoute: HTTPS route matches must use explicit path rules"
+                    )
+                    continue
+                found_paths.add((match_type, match_value))
+                if (match_type, match_value) not in HTTPS_ROUTE_PATHS:
+                    errors.append(
+                        "HTTPRoute: HTTPS route must expose only PathPrefix /v1 "
+                        "and Exact /healthz, not "
+                        f"{match_type} {match_value}"
+                    )
+            for match_type, match_value in HTTPS_ROUTE_PATHS:
+                if (match_type, match_value) not in found_paths:
+                    errors.append(
+                        "HTTPRoute: HTTPS route must expose "
+                        f"{match_type} {match_value}"
+                    )
 
     redirect_route = by_section.get("http")
     if redirect_route is None:

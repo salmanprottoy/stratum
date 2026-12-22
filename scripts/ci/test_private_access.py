@@ -10,6 +10,8 @@ VARIABLES = REPO / "infra/terraform/azure/variables.tf"
 OUTPUTS = REPO / "infra/terraform/azure/outputs.tf"
 VERSIONS = REPO / "infra/terraform/azure/versions.tf"
 WORKFLOW = REPO / ".github/workflows/deploy.yml"
+RUNBOOK = REPO / "docs/deploy/aks-servicebus-runbook.md"
+DEPLOY_DOC = REPO / "docs/deploy/github-oidc-deploy.md"
 
 
 def read(path: Path) -> str:
@@ -657,6 +659,45 @@ class WorkflowEdgeTest(unittest.TestCase):
                 self.assertIn(line, self.workflow)
                 errors = self.errors(replace_once(self.workflow, line, ""))
                 self.assert_error(errors, "Verify ingress", resource)
+
+
+class PrivateAccessDocsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.runbook = read(RUNBOOK)
+        self.deploy = read(DEPLOY_DOC)
+
+    def assert_error(self, errors, *needles: str) -> None:
+        self.assertTrue(
+            any(all(needle in error for needle in needles) for error in errors),
+            errors,
+        )
+
+    def test_current_docs_pass(self) -> None:
+        self.assertEqual(
+            [],
+            check_private_access.check_docs_text(self.runbook, self.deploy),
+        )
+
+    def test_docs_require_container_state_migration(self) -> None:
+        for fragment in (
+            "terraform state rm azurerm_storage_container.documents",
+            "terraform import azapi_resource.documents_container",
+        ):
+            with self.subTest(fragment=fragment):
+                runbook = replace_once(self.runbook, fragment, "")
+                errors = check_private_access.check_docs_text(
+                    runbook, self.deploy
+                )
+                self.assert_error(errors, "container state migration")
+
+    def test_docs_public_edge_uses_healthz_not_readyz(self) -> None:
+        runbook = replace_once(
+            self.runbook,
+            "https://$API_HOSTNAME/healthz",
+            "https://$API_HOSTNAME/readyz",
+        )
+        errors = check_private_access.check_docs_text(runbook, self.deploy)
+        self.assert_error(errors, "/healthz", "/readyz")
 
 
 if __name__ == "__main__":

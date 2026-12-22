@@ -33,8 +33,12 @@ The job:
    includes `API_HOSTNAME` and `ACME_EMAIL` and validates their formats.
 2. Reads the pinned Terraform version from `.terraform-version`.
 3. Runs `terraform fmt -check`, `terraform init` with remote backend config,
-   `terraform validate`, a saved `terraform plan`, and `terraform apply` of that
-   saved plan. Terraform creates the VNet and AKS/AGC/private-endpoint/PostgreSQL
+   `terraform validate`, a saved `terraform plan`, a destructive-plan check on
+   that saved plan, and `terraform apply` of the saved plan if the check passes.
+   The check runs `terraform show -json` and stops before apply when any
+   resource action deletes or replaces a resource; use the reviewed manual
+   runbook path for an approved migration or replacement. Terraform creates
+   the VNet and AKS/AGC/private-endpoint/PostgreSQL
    subnets, the AGC frontend and WAF policy, the ALB controller identity and
    roles, the Blob private endpoint and DNS zones/links, and the General
    Purpose zone-redundant PostgreSQL server. It also creates the monthly
@@ -326,14 +330,17 @@ gh variable set LLM_PROVIDER --body openai --repo salmanprottoy/stratum
    several minutes.
 
 The workflow builds both images with the commit SHA as the tag. It does not
-push `latest`. The Terraform plan is saved and the same plan is applied; there
-is no `-auto-approve` path. The preflight rejects missing or invalid
-`API_HOSTNAME` and `ACME_EMAIL` and a missing `BUDGET_ALERT_EMAIL`. The
-Terraform plan contains the VNet/subnets, AGC/WAF edge, ALB controller
-identity, private endpoints/DNS and zone-redundant PostgreSQL server, plus the
-budget alert, resource group lock and destroy protections. Review the plan for
-unexpected destroys or replacements: applying this version to a pre-ticket-41
-cluster would replace AKS because the cluster moves into the module VNet.
+push `latest`. The Terraform plan is saved, checked for destructive actions
+and applied only if no resource is deleted or replaced; there is no
+`-auto-approve` path. The preflight rejects missing or invalid `API_HOSTNAME`
+and `ACME_EMAIL` and a missing `BUDGET_ALERT_EMAIL`. The Terraform plan
+contains the VNet/subnets, AGC/WAF edge, ALB controller identity, private
+endpoints/DNS and zone-redundant PostgreSQL server, plus the budget alert,
+resource group lock and destroy protections. The plan check stops the job
+before apply on any delete or replacement, including an AKS replacement for a
+pre-ticket-41 cluster because the cluster moves into the module VNet. The job
+does not wait for plan approval; for a destructive or migration plan, stop and
+use the manual runbook path, which has a documented plan approval stop.
 
 After the Helm deploy, the workflow runs the post-deploy smoke test
 immediately. Smoke uses port-forwards and does not depend on DNS or
@@ -406,7 +413,7 @@ Record these items in [ticket 34](../../.scratch/stratum/issues/34-aks-deploymen
   and `az lock list --resource-group ...`.
 - AGC/WAF edge: `agc_id`, `agc_frontend_name`, `agc_frontend_fqdn`, `waf_policy_id`,
   `alb_controller_identity_client_id`, ALB controller and cert-manager chart
-  versions, DNS CNAME, Certificate Ready status, HTTPS `/readyz`, HTTP 301
+  versions, DNS CNAME, Certificate Ready status, HTTPS `/healthz`, HTTP 301
   redirect, WAF block result and API NetworkPolicy AGC CIDR. Use the commands
   in section 4.1.
 - Private data: PostgreSQL private DNS zone, delegated subnet, `Disabled`
@@ -484,10 +491,10 @@ Wait until the Certificate is `Ready=True` and the challenge is valid. Then
 check TLS and the HTTP redirect:
 
 ```bash
-curl -fsS --max-time 10 "https://$API_HOSTNAME/readyz"
+curl -fsS --max-time 10 "https://$API_HOSTNAME/healthz"
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 \
-  "http://$API_HOSTNAME/readyz"
-# Expected redirect: 301 https://$API_HOSTNAME/readyz
+  "http://$API_HOSTNAME/healthz"
+# Expected redirect: 301 https://$API_HOSTNAME/healthz
 ```
 
 Check the WAF policy settings (Prevention, DRS 2.1, request body and file upload
@@ -573,7 +580,10 @@ same checks can use `https://$API_HOSTNAME` after the certificate is Ready.
   `DEPLOY_SCOPE` is narrower; grant it separately or keep budget ownership with
   an operator. A `CanNotDelete` Azure lock protects the
   application resource group, and the bootstrap adds a separate
-  `CanNotDelete` lock to the state resource group. Lifecycle
+  `CanNotDelete` lock to the state resource group. The GitHub deploy workflow
+  checks the saved plan with `terraform show -json` and stops before apply if
+  any resource action deletes or replaces a resource; approved destructive
+  changes use the reviewed manual runbook path. Lifecycle
   `prevent_destroy = true` protects the PostgreSQL server and database, the
   storage account and container, the Service Bus namespace and queue, and the
   resource group lock. The budget sends email only and does not stop spending.
@@ -591,7 +601,11 @@ same checks can use `https://$API_HOSTNAME` after the certificate is Ready.
   empty by default; when set, the block rule exempts only the
   `/.well-known/acme-challenge/` path so HTTP-01 issuance and renewal work.
   The cert-manager account key and TLS certificate are
-  Kubernetes Secrets in the release namespace. The API NetworkPolicy allows
+  Kubernetes Secrets in the release namespace. The public HTTPS HTTPRoute
+  exposes only PathPrefix `/v1` (authenticated and per-tenant rate-limited)
+  and Exact `/healthz` (static liveness). `/readyz` performs a database ping
+  and is not routed through AGC; Kubernetes probes and operator port-forwards
+  use it internally. The API NetworkPolicy allows
   port 8080 only from the AGC subnet CIDR (`agc_subnet_prefix`) and port 9090
   from the observability namespace.
 - **ALB controller identity and private data.** Terraform creates a

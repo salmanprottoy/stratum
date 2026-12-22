@@ -275,7 +275,10 @@ spec:
     - matches:
         - path:
             type: PathPrefix
-            value: /
+            value: /v1
+        - path:
+            type: Exact
+            value: /healthz
       backendRefs:
         - name: stratum-stratum-api
           port: 8080
@@ -570,6 +573,63 @@ seed:
         errors = check_aks_render.check_aks_render(render, BASE_VALUES)
         self.assertTrue(any("backend" in error for error in errors), errors)
 
+    def test_https_route_must_not_expose_root_path(self):
+        render = BASE_RENDER.replace(
+            """\
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+        - path:
+            type: Exact
+            value: /healthz""",
+            """\
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /""",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("HTTPS route" in error and "/v1" in error for error in errors),
+            errors,
+        )
+
+    def test_https_route_rejects_readiness_path(self):
+        render = BASE_RENDER.replace(
+            "            value: /healthz\n",
+            "            value: /readyz\n",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("HTTPS route" in error and "/healthz" in error for error in errors),
+            errors,
+        )
+
+    def test_https_route_rejects_extra_rule(self):
+        render = BASE_RENDER.replace(
+            """\
+      backendRefs:
+        - name: stratum-stratum-api
+          port: 8080""",
+            """\
+      backendRefs:
+        - name: stratum-stratum-api
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /""",
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("HTTPS route" in error and "one rule" in error for error in errors),
+            errors,
+        )
+
     def test_issuer_solver_uses_gateway_http_route(self):
         render = BASE_RENDER.replace(
             """\
@@ -719,7 +779,7 @@ seed:
             errors,
         )
 
-    def test_api_network_policy_reports_invalid_peer_once(self):
+    def test_api_network_policy_reports_invalid_peer_once(self) -> None:
         old = (
             "        - ipBlock:\n"
             "            cidr: \"10.20.16.0/24\"\n"

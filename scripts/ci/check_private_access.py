@@ -33,6 +33,8 @@ VARIABLES = Path("infra/terraform/azure/variables.tf")
 OUTPUTS = Path("infra/terraform/azure/outputs.tf")
 VERSIONS = Path("infra/terraform/azure/versions.tf")
 WORKFLOW = Path(".github/workflows/deploy.yml")
+RUNBOOK = Path("docs/deploy/aks-servicebus-runbook.md")
+DEPLOY_DOC = Path("docs/deploy/github-oidc-deploy.md")
 
 AZURERM_CONSTRAINT = ">= 4.39.0, < 5.0.0"
 AZAPI_CONSTRAINT = ">= 2.0.0, < 3.0.0"
@@ -1025,6 +1027,32 @@ def check_workflow_text(text: str) -> List[str]:
     return errors
 
 
+def check_docs_text(runbook_text: str, deploy_text: str) -> List[str]:
+    errors: List[str] = []
+    for fragment in (
+        "terraform state rm azurerm_storage_container.documents",
+        "terraform import azapi_resource.documents_container",
+    ):
+        if fragment not in runbook_text:
+            errors.append(
+                "docs: runbook must document the documents container state migration with "
+                f"`{fragment}`"
+            )
+    for label, text in (("runbook", runbook_text), ("deploy guide", deploy_text)):
+        if (
+            "https://$API_HOSTNAME/readyz" in text
+            or "http://$API_HOSTNAME/readyz" in text
+        ):
+            errors.append(
+                f"docs: {label} public edge checks must use /healthz, not /readyz; /readyz is internal"
+            )
+        if "https://$API_HOSTNAME/healthz" not in text:
+            errors.append(
+                f"docs: {label} public edge checks must use https://$API_HOSTNAME/healthz"
+            )
+    return errors
+
+
 def check_repo(repo: Path = REPO) -> List[str]:
     errors: List[str] = []
     paths = {
@@ -1033,6 +1061,8 @@ def check_repo(repo: Path = REPO) -> List[str]:
         "outputs": repo / OUTPUTS,
         "versions": repo / VERSIONS,
         "workflow": repo / WORKFLOW,
+        "runbook": repo / RUNBOOK,
+        "deploy_doc": repo / DEPLOY_DOC,
     }
     missing = False
     for label, path in paths.items():
@@ -1052,6 +1082,11 @@ def check_repo(repo: Path = REPO) -> List[str]:
         )
     )
     errors.extend(check_workflow_text(paths["workflow"].read_text()))
+    errors.extend(
+        check_docs_text(
+            paths["runbook"].read_text(), paths["deploy_doc"].read_text()
+        )
+    )
     return errors
 
 
