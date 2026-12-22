@@ -612,9 +612,35 @@ access to VNet integration. Terraform cannot apply either change in place:
 Do not remove `prevent_destroy` to force either replacement. For an approved
 existing deployment, migrate the PostgreSQL data before the cutover:
 
-1. Freeze writes: stop new uploads and scale the API, relay and worker
-   workloads to zero on the old cluster. Record row counts for `tenants`,
-   `documents` and `document_chunks`.
+1. Freeze writes and verify a quiet queue. Scale the API to zero to stop new
+   uploads, then pause the worker ScaledObject with the section 11.2 pause
+   annotation before you scale the worker down; KEDA can start workers again
+   while messages remain queued:
+
+   ```bash
+   kubectl -n stratum scale deployment/stratum-stratum-api --replicas=0
+   kubectl -n stratum annotate scaledobject stratum-stratum-worker \
+     autoscaling.keda.sh/paused=true --overwrite
+   kubectl -n stratum scale deployment/stratum-stratum-worker --replicas=0
+   kubectl -n stratum scale deployment/stratum-stratum-relay --replicas=0
+   ```
+
+   Wait until `kubectl -n stratum get pods` shows no API, relay or worker Pods.
+   Wait at least 5 minutes after the last worker Pod stops so any Service Bus
+   lock it held expires; no Pod remains to renew a lock or acknowledge a
+   delivery after that. Record the queue counters:
+
+   ```bash
+   az servicebus queue show -g "rg-${BASE}" --namespace-name "sb-${BASE}" \
+     --name documents \
+     --query "countDetails.{active:activeMessageCount,deadLetter:deadLetterMessageCount,scheduled:scheduledMessageCount}" \
+     -o json
+   ```
+
+   Record the queue counts and the row counts for `tenants`, `documents`,
+   `document_chunks` and `outbox`. Active messages stay in Service Bus for the
+   new worker. No old worker can finish a delivery and acknowledge it after
+   the dump.
 2. Take a logical backup from a host that can reach the old public server and
    verify it restores into a throwaway PostgreSQL 17 server with `pgvector`:
 
@@ -641,6 +667,25 @@ existing deployment, migrate the PostgreSQL data before the cutover:
      az lock delete --name "lock-${BASE}-rg" --resource-group "rg-${BASE}"
      ```
 
+   - Retire the old AKS AcrPull assignment while the lock is absent and the old
+     cluster still exists. `azurerm_role_assignment.aks_acr_pull` replaces
+     because the new cluster has a new kubelet identity, and an Azure
+     resource-group `CanNotDelete` lock also blocks deletion of role
+     assignments. Remove it from state and delete it out of band:
+
+     ```bash
+     export OLD_KUBELET_ID="$(az aks show -g "rg-${BASE}" -n "aks-${BASE}" \
+       --query identityProfile.kubeletidentity.objectId -o tsv)"
+     terraform state rm azurerm_role_assignment.aks_acr_pull
+     az role assignment delete --assignee "$OLD_KUBELET_ID" --role AcrPull \
+       --scope "$(az acr show -g "rg-${BASE}" -n "$ACR_NAME" --query id -o tsv)"
+     ```
+
+     Delete the assignment before the old cluster because its kubelet identity
+     is removed with the cluster. The new plan recreates the assignment for
+     the new kubelet identity. The `azurerm_federated_identity_credential`
+     resources update in place to the new OIDC issuer; the recreated lock
+     allows creates and updates but not deletes.
    - Remove the old `azurerm_kubernetes_cluster.main`,
      `azurerm_postgresql_flexible_server.main`,
      `azurerm_postgresql_flexible_server_database.stratum`,
@@ -651,12 +696,27 @@ existing deployment, migrate the PostgreSQL data before the cutover:
      deleted with it.
    - Retire and import the `documents` container state address as shown in the
      plan review list so the existing Blob data stays in place.
+   - If the cutover stops after the lock is removed and before the approved
+     apply recreates it (approval is withheld, the plan fails, the apply fails
+     before it creates the lock, or the work is interrupted), restore the
+     resource group lock before you leave:
+
+     ```bash
+     az lock create --name "lock-${BASE}-rg" --resource-group "rg-${BASE}" \
+       --lock-type CanNotDelete \
+       --notes "Stratum deployment guardrail (ticket 34): remove only through a reviewed teardown."
+     az lock show --name "lock-${BASE}-rg" --resource-group "rg-${BASE}" \
+       --query "properties.level" -o tsv
+     ```
+
+     Expected: `CanNotDelete`. Record the stopped cutover and the restored lock
+     in ticket 34.
 
    The recreated `azurerm_management_lock.resource_group` cannot block the old
-   resources because they are already deleted before the apply. If the
-   deployment cannot accept this downtime, create the replacement server first
-   under a temporary distinct name in a separately reviewed configuration,
-   switch to it, and retire the old server afterwards.
+   resources or the old AcrPull assignment because they are already deleted
+   before the apply. If the deployment cannot accept this downtime, create the
+   replacement server first under a temporary distinct name in a separately
+   reviewed configuration, switch to it, and retire the old server afterwards.
 4. Run a new plan and get approval for it; do not apply the earlier plan that
    stopped at `prevent_destroy`:
 
@@ -667,8 +727,10 @@ existing deployment, migrate the PostgreSQL data before the cutover:
 
    The reviewed plan creates the new VNet, AKS cluster, private PostgreSQL
    server, AGC/WAF edge and identities, recreates the missing application
-   resource group lock, and shows no destroy for the removed resources. Apply
-   it only after approval with section 5.
+   resource group lock and the AcrPull assignment, and shows no destroy for
+   the removed resources. It must also show no replacement of a role
+   assignment or other resource that the recreated lock would block. Apply it
+   only after approval with section 5.
 5. After the approved manual apply creates the private server, restore the
    dump from a host inside the VNet or from a Job in the cluster, because the
    new server has no public endpoint:
@@ -679,12 +741,18 @@ existing deployment, migrate the PostgreSQL data before the cutover:
      stratum-before-private.dump
    ```
 
-   Run the migrate Job and verify the row counts, the `VECTOR` extension and
-   that `document_chunks` has embeddings.
+   Verify the restored row counts match the freeze counts, then run the migrate
+   Job and verify the `VECTOR` extension and that `document_chunks` has
+   embeddings. Before you deploy the chart, compare the queue with the freeze
+   record: `active`, `deadLetter` and `scheduled` must match the recorded counts
+   unless messages reached the 30-day queue TTL. If `active` is lower, stop
+   and reconcile the missing messages before you open writes.
 6. Update `database.url` to the new `postgres_fqdn` output, deploy the chart
    and run the section 10 smoke checks. Verify `az lock list` shows
-   `CanNotDelete` on the application resource group again. Resume writes, then
-   retire the dump copies with approval.
+   `CanNotDelete` on the application resource group again. On the new cluster
+   KEDA is not paused; it scales the worker for queued messages and the relay
+   publishes the restored outbox rows. Resume writes after the smoke checks
+   pass, then retire the dump copies with approval.
 
 Record the backup verification, the cutover window, the lock timeline, the new
 plan approval and the post-restore row counts in ticket 34.

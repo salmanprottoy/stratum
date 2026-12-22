@@ -1038,6 +1038,17 @@ def check_docs_text(runbook_text: str, deploy_text: str) -> List[str]:
                 "docs: runbook must document the documents container state migration with "
                 f"`{fragment}`"
             )
+    start = runbook_text.find("### 4.1 Existing deployments")
+    end = runbook_text.find("\n## ", start) if start != -1 else -1
+    cutover = runbook_text[start:end if end != -1 else None] if start != -1 else ""
+    if not cutover:
+        errors.append(
+            "docs: runbook must include the section 4.1 existing-deployment cutover"
+        )
+    if "name-availability gate" not in runbook_text:
+        errors.append(
+            "docs: runbook must reconcile existing deployments with the name-availability gate"
+        )
     for fragment, message in (
         (
             "PostgreSQL replacement",
@@ -1053,11 +1064,27 @@ def check_docs_text(runbook_text: str, deploy_text: str) -> List[str]:
             "docs: runbook must document the PostgreSQL migration restore step with pg_restore",
         ),
         (
-            "name-availability gate",
-            "docs: runbook must reconcile existing deployments with the name-availability gate",
+            "autoscaling.keda.sh/paused=true",
+            "docs: runbook must pause KEDA before scaling the worker down for the PostgreSQL cutover",
+        ),
+        (
+            "Wait at least 5 minutes",
+            "docs: runbook must wait for the Service Bus queue lock window before the PostgreSQL cutover dump",
+        ),
+        (
+            "activeMessageCount",
+            "docs: runbook must record the Service Bus queue counters before the PostgreSQL cutover dump",
+        ),
+        (
+            "az lock create",
+            "docs: runbook must restore the resource group lock if the cutover stops before the approved apply",
+        ),
+        (
+            "azurerm_role_assignment.aks_acr_pull",
+            "docs: runbook must retire the old AKS AcrPull role assignment while the resource group lock is absent",
         ),
     ):
-        if fragment not in runbook_text:
+        if fragment not in cutover:
             errors.append(message)
     for label, text in (("runbook", runbook_text), ("deploy guide", deploy_text)):
         if (

@@ -661,6 +661,12 @@ class WorkflowEdgeTest(unittest.TestCase):
                 self.assert_error(errors, "Verify ingress", resource)
 
 
+def split_section_41(runbook: str):
+    start = runbook.index("### 4.1 ")
+    end = runbook.index("\n## ", start)
+    return runbook[:start], runbook[start:end], runbook[end:]
+
+
 class PrivateAccessDocsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.runbook = read(RUNBOOK)
@@ -712,6 +718,39 @@ class PrivateAccessDocsTest(unittest.TestCase):
                     runbook, self.deploy
                 )
                 self.assert_error(errors, "PostgreSQL migration")
+
+    def test_docs_require_keda_pause_in_postgresql_cutover(self) -> None:
+        fragment = "autoscaling.keda.sh/paused=true"
+        head, section, tail = split_section_41(self.runbook)
+        self.assertIn(fragment, section)
+        runbook = head + section.replace(fragment, "", 1) + tail
+        self.assertIn(fragment, tail)
+        errors = check_private_access.check_docs_text(runbook, self.deploy)
+        self.assert_error(errors, "KEDA")
+
+    def test_docs_require_verified_queue_freeze_before_dump(self) -> None:
+        for fragment in ("Wait at least 5 minutes", "activeMessageCount"):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, self.runbook)
+                runbook = self.runbook.replace(fragment, "")
+                errors = check_private_access.check_docs_text(
+                    runbook, self.deploy
+                )
+                self.assert_error(errors, "Service Bus queue")
+
+    def test_docs_require_relock_for_stopped_cutover(self) -> None:
+        fragment = "az lock create"
+        self.assertIn(fragment, self.runbook)
+        runbook = self.runbook.replace(fragment, "")
+        errors = check_private_access.check_docs_text(runbook, self.deploy)
+        self.assert_error(errors, "resource group lock")
+
+    def test_docs_require_old_aks_acrpull_assignment_retirement(self) -> None:
+        fragment = "azurerm_role_assignment.aks_acr_pull"
+        self.assertIn(fragment, self.runbook)
+        runbook = self.runbook.replace(fragment, "")
+        errors = check_private_access.check_docs_text(runbook, self.deploy)
+        self.assert_error(errors, "AcrPull")
 
     def test_docs_reconcile_existing_deployment_name_gate(self) -> None:
         self.assertIn("name-availability gate", self.runbook)
