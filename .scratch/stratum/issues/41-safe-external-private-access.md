@@ -61,9 +61,20 @@ follow-up guardrail also requires the AKS network profile to keep Azure CNI and
 NetworkPolicy enforcement so the API NetworkPolicy is active and AGC can reach
 Pod IPs.
 
+Fresh review pass (2026-12-22, PR #27, head `280fba3`): CodeRabbit reported one
+missing return type annotation and three architecture findings. Fixed the
+annotation; restricted the public HTTPS HTTPRoute to PathPrefix `/v1` and Exact
+`/healthz` so the database-backed `/readyz` stays internal for Kubernetes
+probes and operator port-forwards; documented the state migration from
+`azurerm_storage_container.documents` to `azapi_resource.documents_container`
+with `terraform state rm` and `terraform import`; and added
+`scripts/ci/check_terraform_plan.py` between plan and apply so the workflow
+stops on any delete or replacement action and approved migrations use the
+reviewed manual runbook path. Greptile still reports out of review credits.
+
 Checked on 2026-12-22:
 
-- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 383 tests.
+- `python3 -m unittest discover -s scripts/ci -p 'test_*.py'` passed: 395 tests.
 - `helm lint` with `values-kind.yaml` passed; `helm template` with
   `values-aks.yaml` passed `scripts/ci/check_aks_render.py`; the rendered
   observability and app charts passed `scripts/ci/check_observability.py`.

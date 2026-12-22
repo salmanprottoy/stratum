@@ -124,6 +124,26 @@ class DeployWorkflowTest(unittest.TestCase):
         errors = check_deploy_workflow.check_workflow_text(text)
         self.assertTrue(any("terraform apply" in error for error in errors), errors)
 
+    def test_workflow_requires_destructive_plan_guard(self) -> None:
+        original = read(WORKFLOW)
+        start = original.index("      - name: Check Terraform plan for destructive changes\n")
+        end = original.index("      - name: Terraform apply\n")
+        text = original[:start] + original[end:]
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("destructive-plan guard" in error for error in errors), errors
+        )
+
+    def test_workflow_requires_plan_guard_to_inspect_saved_plan(self) -> None:
+        text = self.mutate(
+            'terraform show -json "$RUNNER_TEMP/stratum.tfplan"',
+            'cat "$RUNNER_TEMP/stratum.tfplan"',
+        )
+        errors = check_deploy_workflow.check_workflow_text(text)
+        self.assertTrue(
+            any("destructive-plan guard" in error for error in errors), errors
+        )
+
     def test_workflow_rejects_auto_approve_apply(self) -> None:
         text = self.mutate(
             "terraform apply -input=false",

@@ -461,10 +461,13 @@ Check the plan:
 - The plan includes one `azurerm_consumption_budget_subscription` with three
   enabled notifications to the approved `budget_alert_email`, and one
   `azurerm_management_lock` with `lock_level = "CanNotDelete"`. A plan that
-  destroys or replaces a data service fails because of `prevent_destroy`.
-  Stop, correct or revert the Terraform change, and review a new plan; a Helm
-  rollback does not change the Terraform configuration. If replacement is
-  intentional, require a separately approved data migration or teardown.
+  destroys or replaces a configured data service fails because of
+  `prevent_destroy`. The removed legacy `azurerm_storage_container.documents`
+  address is not protected after removal from configuration; handle an existing
+  state with the container migration step below before apply. Stop, correct or
+  revert any other Terraform change, and review a new plan; a Helm rollback
+  does not change the Terraform configuration. If replacement is intentional,
+  require a separately approved data migration or teardown.
 - AKS shows `oidc_issuer_enabled = true`,
   `workload_identity_enabled = true` and Azure RBAC enabled.
 - The Service Bus queue shows `max_delivery_count = 3`,
@@ -489,6 +492,22 @@ Check the plan:
   `azapi_resource.documents_container` (`publicAccess = "None"`), not
   `azurerm_storage_container`, so the Terraform runner does not call the
   disabled Blob data-plane endpoint.
+- The documents container moved from `azurerm_storage_container.documents`
+  (Blob data plane) to `azapi_resource.documents_container` (ARM). If an
+  existing state still holds the old address, the plan shows a destroy for that
+  address and a create for the new one. Stop. On an existing deployment that is
+  approved to continue, retire the old address without deleting the Azure
+  container, then import the container into the new address and review a new
+  plan:
+
+  ```bash
+  terraform state rm azurerm_storage_container.documents
+  terraform import azapi_resource.documents_container \
+    "/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/rg-${BASE}/providers/Microsoft.Storage/storageAccounts/${STORAGE_ACCOUNT}/blobServices/default/containers/documents"
+  ```
+
+  Fresh deployments skip this migration. Do not apply while the old address is
+  still in state.
 - The AGC frontend, security policy and WAF policy are created with
   Prevention mode, `Microsoft_DefaultRuleSet` 2.1 only, request body checks,
   a 128 KB request body limit, a 40 MB file upload limit and an optional
@@ -540,7 +559,9 @@ value needs a new plan and a new approval.
 The GitHub deploy workflow does not load `deploy.local.tfvars`; it uses
 Terraform defaults. A later workflow apply reverts an override that exists only
 in this local file. Put settings that a workflow deployment must keep in
-reviewed Terraform defaults or an input the workflow passes.
+reviewed Terraform defaults or an input the workflow passes. The workflow also
+stops before apply if the saved plan has any delete or replacement action, so
+an approved replacement or migration uses this manual runbook path.
 
 Stop here for approval. Send the plan summary, the provider version and the
 open decisions to the release owner. Do not apply an unapproved plan.
@@ -1037,10 +1058,10 @@ Certificate `Ready` becomes `True` only after the HTTP-01 challenge succeeds.
 Then check HTTPS and the redirect:
 
 ```bash
-curl -fsS --max-time 10 "https://$API_HOSTNAME/readyz"
+curl -fsS --max-time 10 "https://$API_HOSTNAME/healthz"
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 \
-  "http://$API_HOSTNAME/readyz"
-# Expected: 301 https://$API_HOSTNAME/readyz
+  "http://$API_HOSTNAME/healthz"
+# Expected: 301 https://$API_HOSTNAME/healthz
 ```
 
 ## 10. Verify live
@@ -1243,16 +1264,18 @@ the kind/KEDA run and is not the AKS record.
 Run these checks against the public hostname after Certificate Ready:
 
 ```bash
-curl -fsS --max-time 10 "https://$API_HOSTNAME/readyz"
+curl -fsS --max-time 10 "https://$API_HOSTNAME/healthz"
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 \
-  "http://$API_HOSTNAME/readyz"
+  "http://$API_HOSTNAME/healthz"
 curl -sS -o /dev/null -w '%{http_code}\n' --max-time 10 \
-  "https://$API_HOSTNAME/?id=1%20or%201=1"
+  "https://$API_HOSTNAME/healthz?id=1%20or%201=1"
 ```
 
-Expected: `/readyz` succeeds over HTTPS, the HTTP request returns `301` with an
+Expected: `/healthz` succeeds over HTTPS, the HTTP request returns `301` with an
 HTTPS location, and the SQL-injection test request returns `403` from the WAF
-in Prevention mode. AGC has no WAF rate-limit rule and Terraform creates no WAF
+in Prevention mode. The public HTTPS HTTPRoute exposes only `/v1` paths and
+Exact `/healthz`; `/readyz` stays internal for Kubernetes probes and the
+port-forward. AGC has no WAF rate-limit rule and Terraform creates no WAF
 diagnostic log settings; keep the curl outputs and WAF policy settings as
 evidence. If `waf_allowed_ip_cidrs` is non-empty, a request from a client
 outside the list also returns `403`, except on the exempt

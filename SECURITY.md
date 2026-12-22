@@ -47,7 +47,10 @@ endpoint, a reproduction, and the impact.
   puts a `CanNotDelete` Azure lock on the state resource group, enables blob
   versioning and 30-day blob delete retention on the state account, and
   Terraform puts a `CanNotDelete` lock on the application resource group and
-  `prevent_destroy` lifecycles on the data services and lock.
+  `prevent_destroy` lifecycles on the data services and lock. The deploy
+  workflow checks the saved plan with `terraform show -json` and stops before
+  apply if any resource action deletes or replaces a resource; approved
+  destructive changes use the reviewed manual runbook path.
 - Terraform requires a `budget_alert_email` and a `monthly_budget_amount` of at
   least 1, and creates a monthly subscription budget alert at 80% actual, 100%
   forecasted and 100% actual spend. The budget sends email only and does not
@@ -107,7 +110,11 @@ endpoint, a reproduction, and the impact.
   `301` redirect to HTTPS. Let's Encrypt production issues the certificate via
   HTTP-01 on the Gateway HTTP listener. The `Issuer` account key and
   certificate are Kubernetes Secrets in the release namespace; no certificate
-  or account key is committed.
+  or account key is committed. The public HTTPS HTTPRoute exposes only
+  PathPrefix `/v1` (authenticated and per-tenant rate-limited) and Exact
+  `/healthz` (static liveness). `/readyz` performs a database ping and remains
+  internal for Kubernetes probes and operator port-forwards; it is not routed
+  through AGC.
 - **WAF.** The AGC security policy binds an Azure WAF policy in `Prevention`
   mode with `Microsoft_DefaultRuleSet` 2.1, request body checks, 128 KB request
   body limits and a 40 MB file upload limit (the API accepts up to 32 MiB plus

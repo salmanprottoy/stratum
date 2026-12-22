@@ -143,6 +143,15 @@ jobs:
           terraform plan -input=false -lock-timeout=5m \
             -out="$RUNNER_TEMP/stratum.tfplan"
 
+      - name: Check Terraform plan for destructive changes
+        working-directory: infra/terraform/azure
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/stratum-plan.json"' EXIT
+          terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" "$RUNNER_TEMP/stratum-plan.json"
+
       - name: Terraform apply
         working-directory: infra/terraform/azure
         env:

@@ -137,6 +137,27 @@ def check_workflow_text(text: str) -> List[str]:
         )
     if re.search(r"terraform apply[^\n]*-auto-approve", text):
         errors.append("workflow: terraform apply must not use -auto-approve")
+    plan_guard = "scripts/ci/check_terraform_plan.py"
+    if plan_guard not in text:
+        errors.append(
+            "workflow: destructive-plan guard scripts/ci/check_terraform_plan.py is required before terraform apply"
+        )
+    else:
+        plan_out = text.find('-out="$RUNNER_TEMP/stratum.tfplan"')
+        guard_pos = text.find(plan_guard)
+        apply_pos = text.find("terraform apply -input=false")
+        if plan_out == -1 or guard_pos < plan_out:
+            errors.append(
+                "workflow: destructive-plan guard must run after terraform plan saves the plan"
+            )
+        if apply_pos == -1 or guard_pos > apply_pos:
+            errors.append(
+                "workflow: destructive-plan guard must run before terraform apply"
+            )
+        if 'terraform show -json "$RUNNER_TEMP/stratum.tfplan"' not in text:
+            errors.append(
+                "workflow: destructive-plan guard must inspect terraform show -json for the saved plan"
+            )
     if "terraform output -json" not in text:
         errors.append("workflow: terraform output -json is required")
 

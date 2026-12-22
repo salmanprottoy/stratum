@@ -95,7 +95,10 @@ spec:
     - matches:
         - path:
             type: PathPrefix
-            value: /
+            value: /v1
+        - path:
+            type: Exact
+            value: /healthz
       backendRefs:
         - name: {{ $fullname }}-api
           port: 8080
