@@ -43,9 +43,13 @@ AGC Gateway API TLS ingress with WAF and private PostgreSQL/Blob access
 (ticket 47) have not been run against Azure yet.
 See [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
 
-**Release:** [v0.1.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
-is a source-only release. It does not publish container images or deploy Azure
-resources.
+**Release:** [v0.2.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.2.0)
+publishes multi-arch (`linux/amd64`, `linux/arm64`), Trivy-scanned, attested
+container images to GHCR:
+`ghcr.io/salmanprottoy/stratum-ingest-api:v0.2.0` and
+`ghcr.io/salmanprottoy/stratum-ai-worker:v0.2.0`. See
+[`docs/releases/v0.2.0-notes.md`](docs/releases/v0.2.0-notes.md) (prior
+source-only release: [v0.1.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)).
 
 The MVP scope and acceptance criteria are in [`docs/mvp.md`](docs/mvp.md).
 
