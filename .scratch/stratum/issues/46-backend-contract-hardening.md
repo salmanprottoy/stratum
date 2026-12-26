@@ -1,6 +1,6 @@
 # 46 — Backend and contract hardening
 
-**Status:** ready-for-review
+**Status:** done
 **Depends on:** 45-document-list-retry
 
 ## Context
@@ -73,3 +73,6 @@ and `contracts/openapi.yaml`.
   and passes afterwards.
 - `make check` is green (`go vet`, `go test -race ./...`, `uv run pytest -q`,
   retrieval tests, and CI guardrail tests).
+
+**Merged:** PR #32 (`a5d6fd0`) on 2026-12-26; 15/15 CI checks passed (incl.
+`integration`, `drill`, `smoke`, and `CodeQL`).

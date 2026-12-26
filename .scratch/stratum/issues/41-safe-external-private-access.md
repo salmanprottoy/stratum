@@ -6,7 +6,7 @@ changes with guardrail tests and update the deployment docs. Do not deploy.
 
 **Blocked by:** 27
 
-**Status:** ready-for-human
+**Status:** done-unverified
 
 **Verification:** Tests were written before the implementation and failed
 first. `test_private_access.py` failed with
@@ -151,3 +151,7 @@ replace AKS and PostgreSQL. This is a first-apply change only.
 - [x] Guardrail tests and docs are updated; `make check` is green.
 - [ ] Deploy and record live TLS, WAF, private DNS/endpoint and HA evidence in
       ticket 34.
+
+**Merged:** PR #27 (`29bc09e`) on 2026-12-26; all CI and `CodeQL` checks
+passed. Live Azure TLS, WAF, private DNS/endpoint, and zone-redundant HA
+verification remains in ticket 34.

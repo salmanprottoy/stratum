@@ -7,7 +7,7 @@ certificate expiry, and an optional Alertmanager webhook receiver.
 
 **Blocked by:** 39, 41
 
-**Status:** ready-for-human
+**Status:** done-unverified
 
 **Acceptance criteria:**
 
@@ -57,3 +57,7 @@ certificate expiry, and an optional Alertmanager webhook receiver.
 - Not verified live: Azure AGC diagnostic setting and Log Analytics ingestion
   and table names, in-cluster cert-manager scrape, alert firing and delivery,
   and Alertmanager webhook delivery.
+
+**Merged:** PR #30 (`990883c`) on 2026-12-26; all CI jobs (incl. `terraform`,
+`helm`, `drill`, `integration`, `smoke`) and `CodeQL` passed. Live Azure
+diagnostics, scrape, and webhook delivery verification remains in ticket 34.

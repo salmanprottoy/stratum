@@ -6,7 +6,7 @@ failed documents from the Kafka-only tool.
 
 **Blocked by:** 28, 32
 
-**Status:** ready-for-human
+**Status:** done
 
 **Acceptance criteria:**
 
@@ -39,3 +39,6 @@ integration tests plus 5 worker retry end-to-end tests), and
 `check_deploy_workflow.py`, `check_deploy_safety.py`,
 `check_private_access.py` and `check_backup_restore.py` passed. A live Azure
 Service Bus namespace was not tested (ticket 34).
+
+**Merged:** PR #29 (`ffc2ada`) on 2026-12-26; CI `integration` (incl. Service
+Bus emulator DLQ tests), `drill`, all other CI jobs, and `CodeQL` passed.
