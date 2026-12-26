@@ -4,6 +4,8 @@ package testutil
 import (
 	"context"
 	"fmt"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,6 +25,8 @@ type FakeRepo struct {
 	FindCalls    int
 	DeleteErr    error
 	DeleteCalls  int
+	RetryErr     error
+	mu           sync.Mutex
 
 	VectorHits []domain.SearchHit
 	TextHits   []domain.SearchHit
@@ -97,6 +101,60 @@ func (f *FakeRepo) GetDocument(_ context.Context, tenantID, documentID uuid.UUID
 	if !ok || doc.TenantID != tenantID {
 		return domain.Document{}, domain.ErrNotFound
 	}
+	return doc, nil
+}
+
+func (f *FakeRepo) ListDocuments(_ context.Context, tenantID uuid.UUID, filter domain.DocumentListFilter) ([]domain.Document, error) {
+	docs := make([]domain.Document, 0)
+	for _, doc := range f.Documents {
+		if doc.TenantID != tenantID {
+			continue
+		}
+		if filter.Status != "" && doc.Status != filter.Status {
+			continue
+		}
+		if filter.BeforeCreatedAt != nil && filter.BeforeID != nil {
+			beforeAt := *filter.BeforeCreatedAt
+			beforeID := *filter.BeforeID
+			if !doc.CreatedAt.Before(beforeAt) && !(doc.CreatedAt.Equal(beforeAt) && doc.ID.String() < beforeID.String()) {
+				continue
+			}
+		}
+		docs = append(docs, doc)
+	}
+	sort.Slice(docs, func(i, j int) bool {
+		if !docs[i].CreatedAt.Equal(docs[j].CreatedAt) {
+			return docs[i].CreatedAt.After(docs[j].CreatedAt)
+		}
+		return docs[i].ID.String() > docs[j].ID.String()
+	})
+	if filter.Limit > 0 && len(docs) > filter.Limit {
+		docs = docs[:filter.Limit]
+	}
+	return docs, nil
+}
+
+func (f *FakeRepo) RetryDocumentWithOutbox(_ context.Context, tenantID, documentID uuid.UUID, ev domain.OutboxEvent) (domain.Document, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.RetryErr != nil {
+		return domain.Document{}, f.RetryErr
+	}
+	if ev.TenantID != tenantID {
+		return domain.Document{}, domain.ErrInvalid
+	}
+	doc, ok := f.Documents[documentID]
+	if !ok || doc.TenantID != tenantID {
+		return domain.Document{}, domain.ErrNotFound
+	}
+	if doc.Status != domain.StatusFailed {
+		return domain.Document{}, domain.ErrNotFailed
+	}
+	doc.Status = domain.StatusPending
+	doc.ErrorCode = nil
+	doc.UpdatedAt = ev.CreatedAt
+	f.Documents[documentID] = doc
+	f.Outbox = append(f.Outbox, ev)
 	return doc, nil
 }
 

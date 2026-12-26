@@ -288,8 +288,9 @@ services:
         condition: service_started
     restart: unless-stopped
 
-  # Runs the worker retry end-to-end test inside the compose network, where
-  # the broker's advertised name (redpanda:9092) resolves.
+  # Runs the retry end-to-end tests inside the compose network, where the
+  # broker's advertised name (redpanda:9092) resolves. The API-retry test
+  # starts the built API and relay binaries and the worker process.
   worker-test:
     profiles: ["test"]
     build:
@@ -298,11 +299,14 @@ services:
     environment:
       TEST_DATABASE_URL: postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
       TEST_KAFKA_BROKERS: redpanda:9092
+      TEST_STORAGE_CONNECTION_STRING: *azurite-connection
     depends_on:
       migrate:
         condition: service_completed_successfully
       redpanda-init:
         condition: service_completed_successfully
+      azurite:
+        condition: service_started
     restart: "no"
 
   jaeger:
