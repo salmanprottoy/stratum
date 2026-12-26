@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -34,11 +33,16 @@ _REQUIRED_ENV = (
 )
 _API_BIN = "/usr/local/bin/stratum-api"
 _RELAY_BIN = "/usr/local/bin/stratum-relay"
+_SEED_BIN = "/usr/local/bin/stratum-seed"
 
 
 def _missing_settings() -> list[str]:
     missing = [name for name in _REQUIRED_ENV if not os.getenv(name)]
-    for name, default in (("TEST_API_BIN", _API_BIN), ("TEST_RELAY_BIN", _RELAY_BIN)):
+    for name, default in (
+        ("TEST_API_BIN", _API_BIN),
+        ("TEST_RELAY_BIN", _RELAY_BIN),
+        ("TEST_SEED_BIN", _SEED_BIN),
+    ):
         path = os.getenv(name) or default
         if not Path(path).is_file():
             missing.append(f"{name} ({path})")
@@ -153,26 +157,29 @@ async def _wait_for_tcp(host: str, port: int, timeout: float = 30.0) -> None:
     raise AssertionError(f"{host}:{port} did not accept connections: {last_error}")
 
 
-async def _seed_tenant(dsn: str) -> tuple[UUID, str]:
-    tenant_id = uuid4()
-    api_key = f"sk_stratum_e2e_{uuid4().hex}"
-    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
-    connection = await asyncpg.connect(dsn)
-    try:
-        async with connection.transaction():
-            await connection.execute(
-                "INSERT INTO tenants (id, slug) VALUES ($1, $2)",
-                tenant_id,
-                f"retry-api-e2e-{tenant_id}",
-            )
-            await connection.execute(
-                "INSERT INTO tenant_api_keys (key_hash, tenant_id) VALUES ($1, $2)",
-                key_hash,
-                tenant_id,
-            )
-    finally:
-        await connection.close()
-    return tenant_id, api_key
+def _seed_tenant(dsn: str, seed_bin: str) -> tuple[UUID, str]:
+    slug = f"retry-api-e2e-{uuid4()}"
+    result = subprocess.run(
+        [seed_bin, "-slug", slug],
+        env=_child_env(DATABASE_URL=dsn),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"stratum-seed failed with exit {result.returncode}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    values = dict(
+        line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
+    )
+    if "tenant_id" not in values or "api_key" not in values:
+        raise AssertionError(
+            f"stratum-seed output missing tenant_id/api_key:\n{result.stdout}"
+        )
+    return UUID(values["tenant_id"]), values["api_key"]
 
 
 def _ensure_running(services: list[Service]) -> None:
@@ -298,10 +305,11 @@ async def test_retry_endpoint_reindexes_failed_document_through_api_relay_and_wo
     storage_connection = os.environ["TEST_STORAGE_CONNECTION_STRING"]
     api_bin = os.getenv("TEST_API_BIN") or _API_BIN
     relay_bin = os.getenv("TEST_RELAY_BIN") or _RELAY_BIN
+    seed_bin = os.getenv("TEST_SEED_BIN") or _SEED_BIN
 
     await _wait_for_tcp(*_blob_endpoint(storage_connection))
 
-    tenant_id, api_key = await _seed_tenant(dsn)
+    tenant_id, api_key = await asyncio.to_thread(_seed_tenant, dsn, seed_bin)
     document_id: UUID | None = None
     client: httpx.AsyncClient | None = None
     db: asyncpg.Connection | None = None
