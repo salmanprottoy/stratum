@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/salmanprottoy/stratum/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanprottoy/stratum/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/salmanprottoy/stratum/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/salmanprottoy/stratum/security/code-scanning)
-[![Release](https://img.shields.io/github/v/release/salmanprottoy/stratum)](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/salmanprottoy/stratum)](https://github.com/salmanprottoy/stratum/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 ![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
@@ -387,13 +387,14 @@ worker identity already has receiver and sender roles. For an AKS operator pod,
 see section 10.2 of
 [`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
 
-## Known limits (v0.1.0)
+## Known limits (v0.2.0)
 
 - Uploads are buffered in memory up to `MAX_UPLOAD_BYTES` so the checksum can
   be computed before the blob write. Streaming with a tee is future work.
 - Kafka retry delay is a worker-side wait (capped at 30 s), not a broker delay
-  queue. Service Bus uses `abandon` for an ordinary transient failure and its
-  native delivery count.
+  queue. Service Bus waits the retry delay before `abandon` for ordinary
+  transient failures and uses its native delivery count, with
+  `AutoLockRenewer` covering long processing runs.
 - A delivery that finds another live lease is rescheduled after at least 30 s
   and never marks the document FAILED. On Service Bus the worker schedules a
   fresh copy and completes the current message. The copy starts at delivery
