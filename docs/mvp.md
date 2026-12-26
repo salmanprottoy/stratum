@@ -139,8 +139,8 @@ or create one if none exists. Do not add them to an MVP pull request.
 Some of these assets already exist on `main`; the parked item is the rollout or
 the verification, not a rebuild.
 
-- **Product:** list documents with pagination; key rotation and revocation;
-  per-tenant limit overrides; `document.indexed.v1` event and webhooks.
+- **Product:** key rotation and revocation; per-tenant limit overrides;
+  `document.indexed.v1` event and webhooks.
 - **Reliability:** live Azure backup and restore drill. The automated local
   PostgreSQL, Blob and Terraform state drill is in
   [`deploy/backup-restore-drill.md`](deploy/backup-restore-drill.md) (ticket
@@ -162,7 +162,8 @@ The 50-client k6 spike has run and is recorded in
 
 Ticket 30 called the delete endpoint a post-MVP follow-up. The user explicitly
 brought it into MVP scope on 2026-12-09; the ticket and this scope now match.
-Ticket 33 brings stale-lease recovery into MVP scope on 2026-12-10.
+Ticket 33 brings stale-lease recovery into MVP scope on 2026-12-10. Ticket 45
+adds cursor-paginated document listing and tenant retry for `FAILED` documents.
 
 ## Rules
 

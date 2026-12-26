@@ -27,6 +27,8 @@ var (
 	ErrAISpendCap = errors.New("ai spend cap exceeded")
 	// ErrInvalid means the request failed validation.
 	ErrInvalid = errors.New("invalid request")
+	// ErrNotFailed means a document is not in the FAILED state that retry requires.
+	ErrNotFailed = errors.New("document is not FAILED")
 )
 
 // UploadQuota limits the documents and bytes one tenant may store. A zero
@@ -45,6 +47,16 @@ const (
 	StatusIndexed    Status = "INDEXED"
 	StatusFailed     Status = "FAILED"
 )
+
+// DocumentListFilter selects one tenant's document page. Limit is required.
+// When BeforeCreatedAt and BeforeID are set, the query returns rows after that
+// keyset cursor in descending (created_at, id) order.
+type DocumentListFilter struct {
+	Status          Status
+	Limit           int
+	BeforeCreatedAt *time.Time
+	BeforeID        *uuid.UUID
+}
 
 // Document is one uploaded file owned by exactly one tenant.
 type Document struct {

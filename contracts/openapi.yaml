@@ -15,6 +15,9 @@ info:
     AI spend cap failures use 429 with code ai_spend_cap_exceeded. Concurrent
     API-key lookups per API replica are bounded; excess lookups return 429
     with code auth_overloaded and Retry-After.
+    GET /v1/documents lists one tenant's documents with a keyset cursor.
+    POST /v1/documents/{id}/retry returns a FAILED document to PENDING and
+    queues a new document.uploaded.v1 event.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -43,6 +46,62 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
   /v1/documents:
+    get:
+      operationId: listDocuments
+      summary: List the calling tenant's documents.
+      description: |
+        Returns documents for the calling tenant, newest first by created_at
+        and ID descending. Pass next_cursor from a previous page as cursor to
+        read the next page. Optional status filters by lifecycle state.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Filter by document lifecycle state.
+          schema:
+            $ref: '#/components/schemas/DocumentStatus'
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from next_cursor on the previous page; it must use the same status filter.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: One page of documents, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentList'
+        '400':
+          description: Invalid status, limit or cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid API key.
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
     post:
       operationId: uploadDocument
       summary: Upload a document.
@@ -185,6 +244,60 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /v1/documents/{id}/retry:
+    post:
+      operationId: retryDocument
+      summary: Retry a FAILED document for the calling tenant.
+      description: |
+        Returns a FAILED document to PENDING and queues a new
+        document.uploaded.v1 outbox event in one PostgreSQL transaction. Other
+        document states return 409 and do not queue an event.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: Document returned to PENDING and queued for processing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryAccepted'
+        '400':
+          description: The document ID is not a UUID.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid API key.
+        '404':
+          description: No document with that ID exists for this tenant.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The document is not in the FAILED state.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          description: Internal error; the transaction rolled back and the document is unchanged.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /v1/search:
     post:
       operationId: search
@@ -263,6 +376,30 @@ components:
       in: header
       name: X-API-Key
   schemas:
+    DocumentStatus:
+      type: string
+      enum: [PENDING, PROCESSING, INDEXED, FAILED]
+    RetryAccepted:
+      type: object
+      required: [document_id, status]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING]
+    DocumentList:
+      type: object
+      required: [documents, next_cursor]
+      properties:
+        documents:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+        next_cursor:
+          type: [string, 'null']
+          description: Opaque cursor for the next page; null on the last page.
     UploadAccepted:
       type: object
       required: [document_id, status, replayed]
@@ -271,8 +408,7 @@ components:
           type: string
           format: uuid
         status:
-          type: string
-          enum: [PENDING, PROCESSING, INDEXED, FAILED]
+          $ref: '#/components/schemas/DocumentStatus'
         replayed:
           type: boolean
     Document:
@@ -290,8 +426,7 @@ components:
           type: integer
           minimum: 0
         status:
-          type: string
-          enum: [PENDING, PROCESSING, INDEXED, FAILED]
+          $ref: '#/components/schemas/DocumentStatus'
         error_code:
           type: string
         extracted_meta:
