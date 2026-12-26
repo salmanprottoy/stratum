@@ -11,12 +11,19 @@ follow-up. `make check`, `make test-integration`, `make test-e2e` and
 `make smoke` pass. The GitHub
 `smoke` job is green on `main`. The 50-client k6 spike passed and is
 recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
-The kind/KEDA run, Terraform apply, a live Service Bus run and AKS deployment
-are parked after the MVP. A manual GitHub OIDC deploy workflow now exists; it
-also deploys the AKS observability stack. The chart adds an Application Gateway
-for Containers (AGC) Gateway API TLS ingress with WAF, and Terraform uses
-private PostgreSQL and Blob access with a General Purpose, zone-redundant
-PostgreSQL server. The external and private-access changes are not deployed or
+The local kind/KEDA run (ticket 25: 1 to 5 to 1 worker pods across a
+42,559-iteration k6 spike with 0.00% failed requests) and retrieval quality
+tuning and baseline (ticket 35:
+[`docs/benchmarks/2026-12-11-retrieval-quality.md`](docs/benchmarks/2026-12-11-retrieval-quality.md),
+hybrid Hit@1 90.0%, MRR@10 0.950, nDCG@10 0.857; rerun after post-baseline
+text-search fixes) are done. Terraform apply, a live Service Bus run and AKS
+deployment remain open and gated on Azure credentials (ticket 34). Pre-cloud
+backend and AKS preflight hardening landed in tickets 46 and 47 (PR #32 and
+PR #33). A manual GitHub OIDC deploy workflow now exists; it also
+deploys the AKS observability stack. The chart adds an Application Gateway for
+Containers (AGC) Gateway API TLS ingress with WAF, and Terraform uses private
+PostgreSQL and Blob access with a General Purpose, zone-redundant PostgreSQL
+server. The external and private-access changes are not deployed or
 live-verified; see tickets 34 and 41. The workflow has not run against Azure.
 See [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
 
