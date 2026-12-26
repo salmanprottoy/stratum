@@ -21,7 +21,7 @@ PR #25 was merged into `main` on 2026-12-19 (`e2f076f`); every acceptance check 
 
 - [x] A tenant gets `429 rate_limited` with `Retry-After` and rate-limit headers after the configured request limit; other tenants are unaffected and the window resets.
 - [x] A new upload gets `429 upload_quota_exceeded` when the tenant reaches its document or stored-byte quota; an idempotent replay still returns 200 and deleting a document frees quota. Other tenants are unaffected.
-- [x] Worker AI calls reserve against the tenant's monthly spend cap; reserved spend is settled to actual token usage, a cap failure marks the document `FAILED` with `ai_spend_cap_exceeded` without calling the provider, and a provider error releases the reservation.
+- [x] Worker AI calls reserve against the tenant's monthly spend cap; reserved spend is settled to actual token usage, a cap failure marks the document `FAILED` with `ai_spend_cap_exceeded` without calling the provider, and provider failures release the reservation for a `TransientError` with no usage, settle to reported usage when known (unless conservative charging is required), or retain the full reservation on permanent, unexpected, or unknown-usage errors (lines 16–17 above).
 - [x] API search embedding reserves and settles against the same cap and returns `429 ai_spend_cap_exceeded` when the cap is reached.
 - [x] Configuration, OpenAPI, Helm values, compose defaults and operator docs describe the defaults and codes.
 - [x] `make check` is green.
