@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Literal, Protocol, TypeVar
+from uuid import UUID
 
 from opentelemetry import trace
 from opentelemetry.propagate import extract
@@ -37,6 +38,7 @@ tracer = trace.get_tracer("stratum-ai-worker")
 class Outcome:
     action: Literal["ack", "retry", "dead_letter"]
     error_code: str | None = None
+    claim_token: UUID | None = None
 
 
 ACK = Outcome("ack")
@@ -89,16 +91,20 @@ class Pipeline:
         self.pricing = pricing or Pricing()
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
-    async def handle(self, event: DocumentUploaded) -> Outcome:
+    async def handle(
+        self, event: DocumentUploaded, *, final_attempt: bool = False
+    ) -> Outcome:
         # Continue the W3C trace that the API stored on the outbox event.
         parent = extract({"traceparent": event.traceparent}) if event.traceparent else None
         with tracer.start_as_current_span("document.process", context=parent) as span:
             span.set_attribute("document.id", str(event.document_id))
             span.set_attribute("tenant.id", str(event.tenant_id))
             span.set_attribute("event.id", str(event.event_id))
-            return await self._handle(event)
+            return await self._handle(event, final_attempt=final_attempt)
 
-    async def _handle(self, event: DocumentUploaded) -> Outcome:
+    async def _handle(
+        self, event: DocumentUploaded, *, final_attempt: bool = False
+    ) -> Outcome:
         claim = await self.repo.claim(event.document_id, event.tenant_id)
         if claim.kind == "skip":
             logger.info("document already final", extra={"document_id": str(event.document_id)})
@@ -107,6 +113,9 @@ class Pipeline:
             return Outcome("dead_letter", "document_not_found")
         if claim.kind == "in_progress":
             return Outcome("retry", "document_busy")
+        if claim.token is None:
+            raise RuntimeError("claimed document missing claim token")
+        claim_token = claim.token
 
         try:
             data = await self.blobs.get(event.blob_uri)
@@ -128,12 +137,22 @@ class Pipeline:
                 raise TransientError("embedding_count_mismatch")
 
             metadata = await self._extract_metadata(event, text)
-            await self.repo.complete(
+            completed = await self.repo.complete(
                 event.document_id,
                 event.tenant_id,
                 [(c.index, c.text, vector) for c, vector in zip(chunks, embeddings, strict=True)],
                 metadata.model_dump(),
+                claim_token,
             )
+            if not completed:
+                logger.warning(
+                    "claim lost before completion; ignoring stale write",
+                    extra={
+                        "document_id": str(event.document_id),
+                        "tenant_id": str(event.tenant_id),
+                    },
+                )
+                return ACK
             if self.metrics:
                 self.metrics.indexed()
             logger.info(
@@ -147,18 +166,38 @@ class Pipeline:
             return ACK
         except PipelineError as exc:
             if exc.retryable:
+                if final_attempt:
+                    return await self._fail_final(event, exc.code, claim_token)
                 logger.warning("transient failure", extra={"code": exc.code, "document_id": str(event.document_id)})
-                await self._release(event)
-                return Outcome("retry", exc.code)
+                released = await self._release(event, claim_token)
+                if not released:
+                    return ACK
+                return Outcome("retry", exc.code, claim_token=claim_token)
             logger.warning("permanent failure", extra={"code": exc.code, "document_id": str(event.document_id)})
+            failed = await self._mark_failed(event, exc.code, claim_token)
+            if not failed:
+                return ACK
             if self.metrics:
                 self.metrics.failed(exc.code)
-            await self._mark_failed(event, exc.code)
             return Outcome("dead_letter", exc.code)
         except Exception:
             logger.exception("unexpected pipeline failure", extra={"document_id": str(event.document_id)})
-            await self._release(event)
-            return Outcome("retry", "internal_error")
+            if final_attempt:
+                return await self._fail_final(event, "internal_error", claim_token)
+            released = await self._release(event, claim_token)
+            if not released:
+                return ACK
+            return Outcome("retry", "internal_error", claim_token=claim_token)
+
+    async def _fail_final(
+        self, event: DocumentUploaded, code: str, claim_token: UUID
+    ) -> Outcome:
+        failed = await self._mark_failed(event, code, claim_token)
+        if not failed:
+            return ACK
+        if self.metrics:
+            self.metrics.failed(code)
+        return Outcome("dead_letter", code)
 
     async def _reserve(
         self, event: DocumentUploaded, amount_micros: int
@@ -306,17 +345,37 @@ class Pipeline:
             ),
         )
 
-    async def _mark_failed(self, event: DocumentUploaded, code: str) -> None:
+    async def _mark_failed(
+        self, event: DocumentUploaded, code: str, claim_token: UUID
+    ) -> bool:
         try:
-            await self.repo.fail(event.document_id, event.tenant_id, code)
+            failed = await self.repo.fail(
+                event.document_id, event.tenant_id, code, claim_token
+            )
+            if not failed:
+                logger.warning(
+                    "claim lost before failing document; ignoring stale write",
+                    extra={"document_id": str(event.document_id), "code": code},
+                )
+            return failed
         except Exception:
             logger.exception("could not mark document failed", extra={"document_id": str(event.document_id)})
+            return True
 
-    async def _release(self, event: DocumentUploaded) -> None:
+    async def _release(self, event: DocumentUploaded, claim_token: UUID) -> bool:
         try:
-            await self.repo.release(event.document_id, event.tenant_id)
+            released = await self.repo.release(
+                event.document_id, event.tenant_id, claim_token
+            )
+            if not released:
+                logger.warning(
+                    "claim lost before releasing document; ignoring stale write",
+                    extra={"document_id": str(event.document_id)},
+                )
+            return released
         except Exception:
             logger.exception(
                 "could not release the document claim",
                 extra={"document_id": str(event.document_id)},
             )
+            return True

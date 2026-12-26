@@ -429,3 +429,156 @@ def test_chunk_count_scales_with_document(size: int) -> None:
     assert len(chunks) >= 1
     assert len(chunks) >= len(text) // 100
     assert all(len(chunk[1]) <= 100 for chunk in chunks)
+
+
+class RecordingMetrics:
+    def __init__(self) -> None:
+        self.indexed_count = 0
+        self.failed_codes: list[str] = []
+        self.dlq_codes: list[str] = []
+
+    def observe_processing(self, seconds: float) -> None:
+        pass
+
+    def indexed(self) -> None:
+        self.indexed_count += 1
+
+    def failed(self, code: str) -> None:
+        self.failed_codes.append(code)
+
+    def dlq(self, code: str) -> None:
+        self.dlq_codes.append(code)
+
+
+def test_happy_path_passes_claim_token_to_complete() -> None:
+    repo = FakeRepo()
+    metrics = RecordingMetrics()
+    pipeline = Pipeline(
+        repo=repo,
+        blobs=FakeBlobs(b"invoice text"),
+        extractor=FakeExtractor(),
+        embedder=FakeEmbedder(),
+        metadata=FakeMetadata(),
+        chunk_size=100,
+        chunk_overlap=10,
+        metrics=metrics,
+    )
+    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+
+    assert outcome.action == "ack"
+    assert repo.completed_tokens == [repo.claim_result.token]
+    assert metrics.indexed_count == 1
+
+
+def test_lost_claim_on_complete_acks_without_indexing_metric() -> None:
+    repo = FakeRepo(complete_ok=False)
+    metrics = RecordingMetrics()
+    pipeline = Pipeline(
+        repo=repo,
+        blobs=FakeBlobs(b"invoice text"),
+        extractor=FakeExtractor(),
+        embedder=FakeEmbedder(),
+        metadata=FakeMetadata(),
+        chunk_size=100,
+        chunk_overlap=10,
+        metrics=metrics,
+    )
+    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+
+    assert outcome.action == "ack"
+    assert repo.completed_tokens == [repo.claim_result.token]
+    assert repo.completed == []
+    assert metrics.indexed_count == 0
+
+
+def test_lost_claim_on_permanent_error_acks_without_dead_letter_or_failed_metric() -> None:
+    repo = FakeRepo(fail_ok=False)
+    metrics = RecordingMetrics()
+    pipeline = Pipeline(
+        repo=repo,
+        blobs=FakeBlobs(b"invoice text"),
+        extractor=FakeExtractor(PermanentError("pdf_parse_failed")),
+        embedder=FakeEmbedder(),
+        metadata=FakeMetadata(),
+        chunk_size=100,
+        chunk_overlap=10,
+        metrics=metrics,
+    )
+    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+
+    assert outcome.action == "ack"
+    assert repo.failed_tokens == [repo.claim_result.token]
+    assert repo.failed == []
+    assert metrics.failed_codes == []
+
+
+def test_lost_claim_on_transient_release_acks_without_retry() -> None:
+    repo = FakeRepo(release_ok=False)
+    pipeline = build_pipeline(
+        repo, blobs=FakeBlobs(TransientError("blob_unavailable"))
+    )
+    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+
+    assert outcome.action == "ack"
+    assert repo.released_tokens == [repo.claim_result.token]
+    assert repo.released == []
+
+
+def test_final_attempt_transient_error_fails_fenced_without_releasing() -> None:
+    repo = FakeRepo()
+    metrics = RecordingMetrics()
+    pipeline = Pipeline(
+        repo=repo,
+        blobs=FakeBlobs(TransientError("blob_unavailable")),
+        extractor=FakeExtractor(),
+        embedder=FakeEmbedder(),
+        metadata=FakeMetadata(),
+        chunk_size=100,
+        chunk_overlap=10,
+        metrics=metrics,
+    )
+    outcome = asyncio.run(
+        pipeline.handle(make_event(b"invoice text"), final_attempt=True)
+    )
+
+    assert outcome.action == "dead_letter"
+    assert outcome.error_code == "blob_unavailable"
+    assert repo.failed == ["blob_unavailable"]
+    assert repo.failed_tokens == [repo.claim_result.token]
+    assert repo.released == []
+    assert metrics.failed_codes == ["blob_unavailable"]
+
+
+def test_final_attempt_lost_claim_acks_without_dead_letter() -> None:
+    repo = FakeRepo(fail_ok=False)
+    metrics = RecordingMetrics()
+    pipeline = Pipeline(
+        repo=repo,
+        blobs=FakeBlobs(TransientError("blob_unavailable")),
+        extractor=FakeExtractor(),
+        embedder=FakeEmbedder(),
+        metadata=FakeMetadata(),
+        chunk_size=100,
+        chunk_overlap=10,
+        metrics=metrics,
+    )
+    outcome = asyncio.run(
+        pipeline.handle(make_event(b"invoice text"), final_attempt=True)
+    )
+
+    assert outcome.action == "ack"
+    assert repo.failed_tokens == [repo.claim_result.token]
+    assert repo.failed == []
+    assert metrics.failed_codes == []
+
+
+def test_final_attempt_in_progress_still_returns_document_busy() -> None:
+    repo = FakeRepo(claim=Claim("in_progress", "PROCESSING"))
+    pipeline = build_pipeline(repo)
+    outcome = asyncio.run(
+        pipeline.handle(make_event(b"invoice text"), final_attempt=True)
+    )
+
+    assert outcome.action == "retry"
+    assert outcome.error_code == "document_busy"
+    assert repo.failed == []

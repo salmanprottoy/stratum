@@ -19,6 +19,7 @@ from .spend import AI_SPEND_CAP_EXCEEDED
 class Claim:
     kind: Literal["claimed", "skip", "missing", "in_progress"]
     status: str | None = None
+    token: UUID | None = None
 
 
 class Repository:
@@ -53,13 +54,15 @@ class Repository:
         ai_spend_cap_exceeded can be reclaimed after the budget is restored so
         an operator can resubmit its dead-lettered event.
         """
+        claim_token = uuid4()
         async with self.pool.acquire() as connection:
-            claimed = await connection.fetchval(
+            claimed_token = await connection.fetchval(
                 """
                 UPDATE documents
                    SET status = 'PROCESSING',
                        processing_started_at = NOW(),
-                       error_code = NULL
+                       error_code = NULL,
+                       claim_token = $5
                  WHERE id = $1
                    AND tenant_id = $2
                    AND (
@@ -69,15 +72,16 @@ class Repository:
                         OR (status = 'FAILED'
                             AND error_code = $4)
                    )
-                RETURNING id
+                RETURNING claim_token
                 """,
                 document_id,
                 tenant_id,
                 self.lease_seconds,
                 AI_SPEND_CAP_EXCEEDED,
+                claim_token,
             )
-            if claimed is not None:
-                return Claim("claimed", "PROCESSING")
+            if claimed_token is not None:
+                return Claim("claimed", "PROCESSING", token=claimed_token)
 
             status = await connection.fetchval(
                 "SELECT status FROM documents WHERE id = $1 AND tenant_id = $2",
@@ -90,25 +94,34 @@ class Repository:
                 return Claim("skip", status)
             return Claim("in_progress", status)
 
-    async def release(self, document_id: UUID, tenant_id: UUID) -> None:
+    async def release(
+        self, document_id: UUID, tenant_id: UUID, claim_token: UUID
+    ) -> bool:
         """Return a claimed document to PENDING after a retryable failure.
 
         The retry message is published after this call, so the next attempt
-        can claim the row at once. A row another worker already indexed or
-        failed is left alone.
+        can claim the row at once. A row another worker already reclaimed,
+        reset, indexed or failed is left alone.
         """
         async with self.pool.acquire() as connection:
-            await connection.execute(
+            released = await connection.fetchval(
                 """
                 UPDATE documents
                    SET status = 'PENDING',
                        processing_started_at = NULL,
-                       error_code = NULL
-                 WHERE id = $1 AND tenant_id = $2 AND status = 'PROCESSING'
+                       error_code = NULL,
+                       claim_token = NULL
+                 WHERE id = $1
+                   AND tenant_id = $2
+                   AND status = 'PROCESSING'
+                   AND claim_token = $3
+                RETURNING id
                 """,
                 document_id,
                 tenant_id,
+                claim_token,
             )
+            return released is not None
 
     async def complete(
         self,
@@ -116,11 +129,13 @@ class Repository:
         tenant_id: UUID,
         chunks: list[tuple[int, str, list[float]]],
         metadata: dict,
-    ) -> None:
+        claim_token: UUID,
+    ) -> bool:
         """Replace the chunk set and mark INDEXED in one transaction.
 
         Deleting first makes a redelivery idempotent: the same event always
-        ends with exactly one chunk set.
+        ends with exactly one chunk set. Returns False without mutating chunks
+        or status if the claim token is no longer the active owner.
         """
         entities = json.dumps(metadata.get("entities", []), default=str)
         rows = [
@@ -129,13 +144,20 @@ class Repository:
         ]
         async with self.pool.acquire() as connection:
             async with connection.transaction():
-                observed = await connection.fetchval(
-                    "SELECT 1 FROM documents WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                row = await connection.fetchrow(
+                    """
+                    SELECT status, claim_token
+                      FROM documents
+                     WHERE id = $1 AND tenant_id = $2
+                     FOR UPDATE
+                    """,
                     document_id,
                     tenant_id,
                 )
-                if observed is None:
+                if row is None:
                     raise PermanentError("document_not_found")
+                if row["status"] != "PROCESSING" or row["claim_token"] != claim_token:
+                    return False
                 await connection.execute(
                     "DELETE FROM document_chunks WHERE document_id = $1 AND tenant_id = $2",
                     document_id,
@@ -155,13 +177,19 @@ class Repository:
                        SET status = 'INDEXED',
                            processing_started_at = NULL,
                            error_code = NULL,
+                           claim_token = NULL,
                            extracted_meta = $3::jsonb
-                     WHERE id = $1 AND tenant_id = $2
+                     WHERE id = $1
+                       AND tenant_id = $2
+                       AND status = 'PROCESSING'
+                       AND claim_token = $4
                     """,
                     document_id,
                     tenant_id,
                     json.dumps(metadata, default=str),
+                    claim_token,
                 )
+                return True
 
     async def requeue(
         self,
@@ -192,7 +220,8 @@ class Repository:
                     UPDATE documents
                        SET status = 'PENDING',
                            processing_started_at = NULL,
-                           error_code = NULL
+                           error_code = NULL,
+                           claim_token = NULL
                      WHERE id = $1 AND tenant_id = $2
                     """,
                     document_id,
@@ -262,7 +291,8 @@ class Repository:
                         UPDATE documents
                            SET status = 'PENDING',
                                processing_started_at = NULL,
-                               error_code = NULL
+                               error_code = NULL,
+                               claim_token = NULL
                          WHERE id = $1 AND tenant_id = $2
                            AND status = 'PROCESSING'
                         """,
@@ -348,18 +378,27 @@ class Repository:
                 actual_micros,
             )
 
-    async def fail(self, document_id: UUID, tenant_id: UUID, error_code: str) -> None:
+    async def fail(
+        self, document_id: UUID, tenant_id: UUID, error_code: str, claim_token: UUID
+    ) -> bool:
+        """Mark a claimed document FAILED only if claim_token still owns it."""
         async with self.pool.acquire() as connection:
-            await connection.execute(
+            failed = await connection.fetchval(
                 """
                 UPDATE documents
                    SET status = 'FAILED',
                        processing_started_at = NULL,
-                       error_code = $3
-                 WHERE id = $1 AND tenant_id = $2
-                   AND status <> 'INDEXED'
+                       error_code = $3,
+                       claim_token = NULL
+                 WHERE id = $1
+                   AND tenant_id = $2
+                   AND status = 'PROCESSING'
+                   AND claim_token = $4
+                RETURNING id
                 """,
                 document_id,
                 tenant_id,
                 error_code,
+                claim_token,
             )
+            return failed is not None

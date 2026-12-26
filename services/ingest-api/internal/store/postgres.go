@@ -249,7 +249,8 @@ func (s *Store) RetryDocumentWithOutbox(ctx context.Context, tenantID, documentI
 		UPDATE documents
 		   SET status = 'PENDING',
 		       processing_started_at = NULL,
-		       error_code = NULL
+		       error_code = NULL,
+		       claim_token = NULL
 		 WHERE tenant_id = $1 AND id = $2
 		RETURNING `+documentColumns,
 		tenantID, documentID)
