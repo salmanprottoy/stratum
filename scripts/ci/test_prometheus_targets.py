@@ -20,6 +20,28 @@ def response(targets):
     }
 
 
+def static_target(job, instance, health="up"):
+    return {"health": health, "labels": {"job": job, "instance": instance}}
+
+
+CERT_MANAGER_TARGET = static_target(
+    "cert-manager", "cert-manager.cert-manager.svc.cluster.local:9402"
+)
+OTEL_COLLECTOR_TARGET = static_target(
+    "otel-collector", "otel-collector.observability.svc.cluster.local:8889"
+)
+
+
+def base_targets(release="stratum"):
+    return [
+        target(f"{release}-stratum-api-metrics"),
+        target(f"{release}-stratum-api-metrics"),
+        target(f"{release}-stratum-relay-metrics"),
+        CERT_MANAGER_TARGET,
+        OTEL_COLLECTOR_TARGET,
+    ]
+
+
 class FakeResponse(io.BytesIO):
     def __enter__(self):
         return self
@@ -34,10 +56,7 @@ def fake_response(targets):
 
 class PrometheusTargetsTest(unittest.TestCase):
     def test_all_api_and_relay_replicas_healthy(self):
-        targets = [
-            target("stratum-stratum-api-metrics"),
-            target("stratum-stratum-api-metrics"),
-            target("stratum-stratum-relay-metrics"),
+        targets = base_targets() + [
             target("stratum-stratum-worker-metrics", "down"),
         ]
         self.assertEqual(
@@ -45,11 +64,69 @@ class PrometheusTargetsTest(unittest.TestCase):
             targets_check.check_targets(targets, "stratum", 2, 1),
         )
 
+    def test_missing_or_unhealthy_cert_manager_fails(self):
+        targets = [
+            target("stratum-stratum-api-metrics"),
+            target("stratum-stratum-relay-metrics"),
+            OTEL_COLLECTOR_TARGET,
+        ]
+        errors = targets_check.check_targets(targets, "stratum", 1, 1)
+        self.assertTrue(any("cert-manager" in error for error in errors), errors)
+
+        down = targets + [
+            static_target(
+                "cert-manager",
+                "cert-manager.cert-manager.svc.cluster.local:9402",
+                "down",
+            )
+        ]
+        errors = targets_check.check_targets(down, "stratum", 1, 1)
+        self.assertTrue(any("cert-manager" in error for error in errors), errors)
+
+        wrong_port = targets + [
+            static_target(
+                "cert-manager",
+                "cert-manager.cert-manager.svc.cluster.local:94020",
+            )
+        ]
+        errors = targets_check.check_targets(wrong_port, "stratum", 1, 1)
+        self.assertTrue(any("cert-manager" in error for error in errors), errors)
+
+    def test_missing_or_unhealthy_otel_collector_fails(self):
+        targets = [
+            target("stratum-stratum-api-metrics"),
+            target("stratum-stratum-relay-metrics"),
+            CERT_MANAGER_TARGET,
+        ]
+        errors = targets_check.check_targets(targets, "stratum", 1, 1)
+        self.assertTrue(any("otel-collector" in error for error in errors), errors)
+
+        down = targets + [
+            static_target(
+                "otel-collector",
+                "otel-collector.observability.svc.cluster.local:8889",
+                "down",
+            )
+        ]
+        errors = targets_check.check_targets(down, "stratum", 1, 1)
+        self.assertTrue(any("otel-collector" in error for error in errors), errors)
+
+        wrong_port = targets + [
+            static_target(
+                "otel-collector",
+                "otel-collector.observability.svc.cluster.local:8888",
+            )
+        ]
+        errors = targets_check.check_targets(wrong_port, "stratum", 1, 1)
+        self.assertTrue(any("otel-collector" in error for error in errors), errors)
+
     def test_one_unhealthy_api_replica_fails(self):
         targets = [
             target("stratum-stratum-api-metrics"),
             target("stratum-stratum-api-metrics", "down"),
             target("stratum-stratum-relay-metrics"),
+            CERT_MANAGER_TARGET,
+            OTEL_COLLECTOR_TARGET,
         ]
         errors = targets_check.check_targets(targets, "stratum", 2, 1)
         self.assertTrue(
@@ -61,6 +138,8 @@ class PrometheusTargetsTest(unittest.TestCase):
         targets = [
             target("stratum-stratum-api-metrics"),
             target("stratum-stratum-api-metrics"),
+            CERT_MANAGER_TARGET,
+            OTEL_COLLECTOR_TARGET,
         ]
         errors = targets_check.check_targets(targets, "stratum", 2, 1)
         self.assertTrue(
@@ -71,6 +150,8 @@ class PrometheusTargetsTest(unittest.TestCase):
         targets = [
             target("stratum-stratum-api-metrics"),
             target("stratum-stratum-relay-metrics"),
+            CERT_MANAGER_TARGET,
+            OTEL_COLLECTOR_TARGET,
         ]
         self.assertEqual([], targets_check.check_targets(targets, "stratum", 1, 1))
 
@@ -78,6 +159,8 @@ class PrometheusTargetsTest(unittest.TestCase):
         targets = [
             target("prod-stratum-api-metrics"),
             target("prod-stratum-relay-metrics"),
+            CERT_MANAGER_TARGET,
+            OTEL_COLLECTOR_TARGET,
         ]
         self.assertEqual([], targets_check.check_targets(targets, "prod", 1, 1))
         errors = targets_check.check_targets(targets, "stratum", 1, 1)
@@ -85,17 +168,13 @@ class PrometheusTargetsTest(unittest.TestCase):
 
     def test_zero_expected_replicas_still_requires_a_target(self):
         errors = targets_check.check_targets([], "stratum", 0, 0)
-        self.assertEqual(2, len(errors))
+        self.assertEqual(4, len(errors))
 
     def test_cli_reads_saved_prometheus_response(self):
         response = {
             "status": "success",
             "data": {
-                "activeTargets": [
-                    target("stratum-stratum-api-metrics"),
-                    target("stratum-stratum-api-metrics"),
-                    target("stratum-stratum-relay-metrics"),
-                ]
+                "activeTargets": base_targets(),
             },
         }
         with tempfile.TemporaryDirectory() as folder:
@@ -227,11 +306,7 @@ class PrometheusTargetsTest(unittest.TestCase):
             target("stratum-stratum-api-metrics", "down"),
             target("stratum-stratum-relay-metrics"),
         ]
-        healthy = [
-            target("stratum-stratum-api-metrics"),
-            target("stratum-stratum-api-metrics"),
-            target("stratum-stratum-relay-metrics"),
-        ]
+        healthy = base_targets()
         with mock.patch.object(
             targets_check.urllib.request,
             "urlopen",
@@ -256,11 +331,7 @@ class PrometheusTargetsTest(unittest.TestCase):
             target("stratum-stratum-api-metrics", "down"),
             target("stratum-stratum-relay-metrics"),
         ]
-        healthy = [
-            target("stratum-stratum-api-metrics"),
-            target("stratum-stratum-api-metrics"),
-            target("stratum-stratum-relay-metrics"),
-        ]
+        healthy = base_targets()
         stdout = io.StringIO()
         stderr = io.StringIO()
         with mock.patch.object(

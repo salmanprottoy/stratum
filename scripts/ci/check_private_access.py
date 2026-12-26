@@ -681,6 +681,26 @@ def _check_storage(resources: Dict[str, str], errors: List[str]) -> None:
             errors.append(
                 "terraform: storage anonymous blob access must be disabled (allow_nested_items_to_be_public = false)"
             )
+        blob_props = _child_blocks(storage, "blob_properties")
+        if not blob_props or not any(
+            _has_line(block, "versioning_enabled", r"true") for block in blob_props
+        ):
+            errors.append(
+                "terraform: storage blob_properties must enable versioning_enabled = true"
+            )
+        if not any(
+            _child_blocks(block, "delete_retention_policy") for block in blob_props
+        ):
+            errors.append(
+                "terraform: storage blob_properties must configure delete_retention_policy"
+            )
+        if not any(
+            _child_blocks(block, "container_delete_retention_policy")
+            for block in blob_props
+        ):
+            errors.append(
+                "terraform: storage blob_properties must configure container_delete_retention_policy"
+            )
 
     old_container = resources.get("azurerm_storage_container.documents")
     if old_container is not None:
@@ -961,6 +981,29 @@ def _check_postgres(
             "terraform: PostgreSQL server must set depends_on = [azurerm_private_dns_zone_virtual_network_link.postgres]"
         )
 
+    keda_owner = resources.get("azurerm_role_assignment.keda_owner")
+    if (
+        keda_owner is None
+        or not _has_line(
+            keda_owner,
+            "role_definition_name",
+            r'"Azure Service Bus Data Owner"',
+        )
+        or not _has_line(
+            keda_owner,
+            "scope",
+            r"azurerm_servicebus_queue\.documents\.id",
+        )
+        or not _has_line(
+            keda_owner,
+            "principal_id",
+            r"azurerm_user_assigned_identity\.keda\.principal_id",
+        )
+    ):
+        errors.append(
+            'terraform: KEDA must have Azure Service Bus Data Owner role on azurerm_servicebus_queue.documents'
+        )
+
     secure_transport = resources.get(
         "azurerm_postgresql_flexible_server_configuration.require_secure_transport"
     )
@@ -971,6 +1014,17 @@ def _check_postgres(
     ):
         errors.append(
             "terraform: require_secure_transport configuration must be ON"
+        )
+    pgbouncer = resources.get(
+        "azurerm_postgresql_flexible_server_configuration.pgbouncer"
+    )
+    if (
+        pgbouncer is None
+        or not _has_line(pgbouncer, "name", r'"pgbouncer\.enabled"')
+        or not _has_line(pgbouncer, "value", r'"true"')
+    ):
+        errors.append(
+            'terraform: pgbouncer.enabled configuration must be "true"'
         )
 
 
@@ -1226,6 +1280,20 @@ def check_workflow_text(text: str) -> List[str]:
             if fragment not in code:
                 errors.append(
                     f"workflow: Verify ingress must list {resource} with a bounded request timeout"
+                )
+        for condition, label in (
+            ("Programmed=True", "Gateway"),
+            ("Ready=True", "Certificate"),
+            ("Accepted=True", "WebApplicationFirewallPolicy"),
+        ):
+            if f"--for=condition={condition}" not in code:
+                errors.append(
+                    f"workflow: Verify ingress must wait for {label} condition {condition}"
+                )
+        for line in re.findall(r"kubectl[^\n]*\bwait\b[^\n]*(?:\\\n[^\n]*)*", code):
+            if "--request-timeout" in line:
+                errors.append(
+                    "workflow: Verify ingress kubectl wait must not pass --request-timeout (caps watch stream)"
                 )
 
     return errors

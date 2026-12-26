@@ -13,7 +13,11 @@ images:
 
 database:
   # Required. In Azure, source this from Key Vault / External Secrets.
+  # AKS routes runtime traffic through PgBouncer on port 6432.
   url: ""
+  # Optional direct PostgreSQL URL (port 5432) for the migrate hook Job to
+  # bypass transaction pooling. Falls back to database.url when empty.
+  directUrl: ""
 
 broker:
   backend: kafka
@@ -104,10 +108,26 @@ sweeper:
       cpu: 250m
       memory: 256Mi
 
+migrate:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
 seed:
   enabled: false
   tenantSlug: demo
   apiKey: dev-key-stratum
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
 keda:
   enabled: false

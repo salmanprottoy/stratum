@@ -20,7 +20,10 @@ spec:
         azure.workload.identity/use: "true"
         {{- end }}
       annotations:
-        {{- toYaml .Values.podAnnotations | nindent 8 }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "stratum.fullname" . }}-api
       securityContext:
@@ -60,6 +63,9 @@ spec:
             {{- toYaml .Values.relay.resources | nindent 12 }}
           securityContext:
             {{- include "stratum.apiContainerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
         - name: sweeper
           image: "{{ .Values.images.worker.repository }}:{{ .Values.images.worker.tag }}"
           imagePullPolicy: {{ .Values.images.worker.pullPolicy }}
@@ -79,6 +85,12 @@ spec:
             {{- toYaml .Values.sweeper.resources | nindent 12 }}
           securityContext:
             {{- include "stratum.workerContainerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

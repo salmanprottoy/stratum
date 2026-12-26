@@ -764,6 +764,15 @@ def _check_api_network_policy(
         errors.append(
             "API NetworkPolicy: ingress on port 8080 must come from configured ipBlock CIDRs"
         )
+    egress_rules = _list_items(policy, "egress")
+    if not any(_rule_ports_include(rule, 6432) for rule in egress_rules):
+        errors.append(
+            "API NetworkPolicy: egress must allow PgBouncer port 6432"
+        )
+    if not any(_rule_ports_include(rule, 5432) for rule in egress_rules):
+        errors.append(
+            "API NetworkPolicy: egress must allow PostgreSQL port 5432"
+        )
 
 
 def check_aks_render(rendered: str, values_text: Optional[str] = None) -> List[str]:
@@ -790,11 +799,57 @@ def check_aks_render(rendered: str, values_text: Optional[str] = None) -> List[s
         errors.append("dev-key-stratum must not be present in the AKS render")
 
     secret_docs = by_kind.get("Secret", [])
-    secret_database_url = None
-    for doc in secret_docs:
-        match = re.search(r'(?m)^\s+DATABASE_URL:\s*"([^"]+)"\s*$', doc)
-        if match:
-            secret_database_url = match.group(1)
+    shared_env_secret = next(
+        (doc for doc in secret_docs if doc_name(doc).endswith("-env") and not doc_name(doc).endswith(("-migrate-env", "-seed-env"))),
+        None,
+    )
+    if shared_env_secret is not None and "SEED_API_KEY" in shared_env_secret:
+        errors.append(
+            "shared env Secret must not include SEED_API_KEY; use the dedicated seed hook Secret"
+        )
+    migrate_secret = next(
+        (doc for doc in secret_docs if doc_name(doc).endswith("-migrate-env")),
+        None,
+    )
+    if migrate_secret is None:
+        errors.append("migrate hook Secret (*-migrate-env) is missing")
+    else:
+        if "helm.sh/hook: pre-install,pre-upgrade" not in migrate_secret:
+            errors.append(
+                "migrate hook Secret must use helm.sh/hook: pre-install,pre-upgrade"
+            )
+        weight_match = re.search(
+            r'helm\.sh/hook-weight:\s*"?(-?\d+)"?', migrate_secret
+        )
+        if not weight_match or int(weight_match.group(1)) >= -5:
+            errors.append(
+                "migrate hook Secret must run before the migrate Job (hook-weight < -5)"
+            )
+        if not re.search(r'(?m)^\s+DATABASE_URL:\s*"[^"]*"\s*$', migrate_secret):
+            errors.append("migrate hook Secret must define DATABASE_URL")
+
+    seed_secret = next(
+        (doc for doc in secret_docs if doc_name(doc).endswith("-seed-env")),
+        None,
+    )
+    if seed_secret is None:
+        errors.append("seed hook Secret (*-seed-env) is missing")
+    else:
+        if "helm.sh/hook: post-install,post-upgrade" not in seed_secret:
+            errors.append(
+                "seed hook Secret must use helm.sh/hook: post-install,post-upgrade"
+            )
+        weight_match = re.search(
+            r'helm\.sh/hook-weight:\s*"?(-?\d+)"?', seed_secret
+        )
+        if not weight_match or int(weight_match.group(1)) >= 5:
+            errors.append(
+                "seed hook Secret must run before the seed Job (hook-weight < 5)"
+            )
+        if not re.search(r'(?m)^\s+SEED_API_KEY:\s*""\s*$', seed_secret):
+            errors.append(
+                "SEED_API_KEY must stay empty in the AKS render seed hook Secret"
+            )
 
     jobs = by_kind.get("Job", [])
     if len(jobs) != 2:
@@ -807,35 +862,56 @@ def check_aks_render(rendered: str, values_text: Optional[str] = None) -> List[s
     if migrate is None:
         errors.append("migrate Job is missing")
     else:
-        if "secretKeyRef" in migrate:
+        if re.search(
+            r'(?ms)^[ \t]*- name: DATABASE_URL\s*\n[ \t]+value:', migrate
+        ):
             errors.append(
-                "migrate Job: DATABASE_URL must come from values, not a secretKeyRef"
+                "migrate Job: DATABASE_URL must use secretKeyRef, not a plaintext value"
             )
-        match = re.search(
-            r'(?ms)^[ \t]*- name: DATABASE_URL\s*\n[ \t]+value:\s*"([^"]+)"',
+        if not re.search(
+            r'(?ms)^[ \t]*- name: DATABASE_URL\s*\n[ \t]+valueFrom:\s*\n[ \t]+secretKeyRef:\s*\n[ \t]+name:\s*\S+-migrate-env\s*\n[ \t]+key:\s*DATABASE_URL\b',
             migrate,
-        )
-        if not match:
+        ):
             errors.append(
-                "migrate Job: DATABASE_URL must be set from values as a direct value"
+                "migrate Job: DATABASE_URL must use secretKeyRef referencing the migrate hook Secret"
             )
-        elif secret_database_url is not None and match.group(1) != secret_database_url:
-            errors.append(
-                "migrate Job: DATABASE_URL does not match the database.url value"
-            )
+        if not re.search(r"(?m)^\s+resources:\s*$", migrate):
+            errors.append("migrate Job: resources requests/limits are required")
 
     if seed is None:
         errors.append(
             "seed Job is missing (check seed.enabled and seed.apiKey in values-aks.yaml)"
         )
     else:
-        command = re.search(
-            r'(?m)^\s*command:\s*\["/seed".*"-key",\s*""\]\s*$', seed
-        )
-        if not command:
+        if re.search(r'(?m)^\s*command:.*"-key"', seed):
             errors.append(
-                "seed Job: apiKey must stay an empty placeholder in values-aks.yaml"
+                "seed Job: must pass SEED_API_KEY via secretKeyRef, not -key CLI argument"
             )
+        if not re.search(
+            r'(?ms)^[ \t]*- name: SEED_API_KEY\s*\n[ \t]+valueFrom:\s*\n[ \t]+secretKeyRef:\s*\n[ \t]+name:\s*\S+-seed-env\s*\n[ \t]+key:\s*SEED_API_KEY\b',
+            seed,
+        ):
+            errors.append(
+                "seed Job: SEED_API_KEY must be loaded via secretKeyRef referencing the seed hook Secret"
+            )
+        if not re.search(r"(?m)^\s+resources:\s*$", seed):
+            errors.append("seed Job: resources requests/limits are required")
+
+    policies = by_kind.get("NetworkPolicy", [])
+    for job_kind in ("migrate", "seed"):
+        job_policy = next(
+            (doc for doc in policies if doc_name(doc).endswith(f"-{job_kind}")),
+            None,
+        )
+        if job_policy is None:
+            errors.append(f"NetworkPolicy: {job_kind} Job NetworkPolicy is missing")
+        else:
+            if not re.search(r"(?m)^\s+port:\s*5432\s*$", job_policy) or not re.search(
+                r"(?m)^\s+port:\s*6432\s*$", job_policy
+            ):
+                errors.append(
+                    f"NetworkPolicy {job_kind}: egress must allow PostgreSQL ports 5432 and 6432"
+                )
 
     found_uids = {}
     for doc in docs:
@@ -875,6 +951,19 @@ def check_aks_render(rendered: str, values_text: Optional[str] = None) -> List[s
             errors.append(
                 f"Deployment {doc_name(doc)}: missing workload identity pod label"
             )
+        if not re.search(r"(?m)^\s+checksum/secret:\s*\S+", doc):
+            errors.append(
+                f"Deployment {doc_name(doc)}: missing checksum/secret pod annotation"
+            )
+        if not re.search(r"(?m)^\s+emptyDir:\s*\{\s*\}\s*$", doc):
+            errors.append(
+                f"Deployment {doc_name(doc)}: missing writable /tmp emptyDir volume"
+            )
+        for item in containers(doc):
+            if not re.search(r"(?m)^\s+mountPath:\s*/tmp\s*$", item):
+                errors.append(
+                    f"Deployment {doc_name(doc)} container {container_name(item)}: missing /tmp volumeMount"
+                )
 
     service_accounts = by_kind.get("ServiceAccount", [])
     if len(service_accounts) != 2:
