@@ -33,8 +33,8 @@
    `404`.
 3. A document has at most one chunk set. Reprocessing deletes then inserts in
    one transaction.
-4. Only a `PENDING` document, or one whose `PROCESSING` lease expired, can be
-   claimed.
+4. Only a `PENDING` document, one whose `PROCESSING` lease expired, or a
+   `FAILED` document with error code `ai_spend_cap_exceeded` can be claimed.
 5. A permanent failure marks `FAILED` with a stable code and dead-letters the
    message. A transient failure is retried, up to three attempts.
 6. Publishing is at-least-once. Consumers must tolerate duplicates.
@@ -53,7 +53,10 @@ PENDING --claim--> PROCESSING --complete--> INDEXED
    +--permanent error? only after a claim, so FAILED is always preceded by PROCESSING
 ```
 
-`FAILED` is terminal for the worker. An operator can replay it with
-`stratum-dlq replay`, and a tenant can retry it with
-`POST /v1/documents/{id}/retry`. Both return the row to `PENDING` and queue a
-new outbox event in one transaction.
+`FAILED` is terminal for the worker, except for the narrow
+`ai_spend_cap_exceeded` reclaim case: after the tenant's AI budget is restored
+or a new UTC month begins, the worker may claim a `FAILED` row whose
+`error_code` is `ai_spend_cap_exceeded`. An operator can replay any `FAILED`
+document with `stratum-dlq replay`, and a tenant can retry its own `FAILED`
+document with `POST /v1/documents/{id}/retry`. Both return the row to `PENDING`
+and queue a new outbox event in one transaction.

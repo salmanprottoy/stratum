@@ -26,3 +26,6 @@ Single-context repository: `CONTEXT.md` at the root plus `docs/adr/`. See
 - Do not add a dependency that is already covered by the standard library or an
   existing package.
 - `make check` is the minimum gate. `make test-integration` needs Docker.
+- Commits and PR merge messages must be authored solely by the repo owner
+  (`Salman Prottoy <salman.prottoy@gmail.com>`). Do not add `Co-Authored-By`,
+  `Generated with`, or other AI/tool trailers.

@@ -147,13 +147,21 @@ the verification, not a rebuild.
   42); the live run is recorded in ticket 34. Outbox and DLQ retention, the
   `stratum-dlq` replay command for Kafka and native Service Bus dead letters,
   and stale-lease recovery are done (tickets 32, 33 and 43).
-- **Quality:** 50-client k6 spike with p95, error rate and queue drain; search
-  relevance set and RRF tuning; live OpenAI embeddings and extraction check
-  (the monthly AI spend cap is implemented in ticket 40); OCR, malware scanning
-  and PII redaction.
-- **Deployment:** Helm install, kind and KEDA scale run, Terraform plan and
-  apply, live Service Bus, HA and multi-region. The AKS and Service Bus plan
-  is in [`deploy/aks-servicebus-runbook.md`](deploy/aks-servicebus-runbook.md);
+- **Quality:** 50-client k6 spike with p95, error rate and queue drain (done
+  in ticket 26, rollout and tuning remain parked); live OpenAI embeddings and
+  extraction check (the monthly AI spend cap is implemented in ticket 40); OCR,
+  malware scanning and PII redaction. Search relevance tuning and the
+  evaluation harness are done (ticket 35; baseline recorded in
+  [`benchmarks/2026-12-11-retrieval-quality.md`](benchmarks/2026-12-11-retrieval-quality.md)
+  with hybrid Hit@1 90.0%, MRR@10 0.950, nDCG@10 0.857—see its note on
+  post-baseline text-search fixes).
+- **Deployment:** Helm install and kind/KEDA scale run are done (ticket 25:
+  2026-12-15 run scaled workers 1→5→1 across 42,559 k6 iterations with 0.00%
+  failed requests). Terraform plan and apply, live Service Bus and AKS
+  deployment remain open and gated on Azure credentials (ticket 34); HA and
+  multi-region remain parked. Pre-cloud backend and AKS preflight hardening are
+  landed in tickets 46 and 47 (PR #32 and PR #33). The AKS and Service
+  Bus plan is in [`deploy/aks-servicebus-runbook.md`](deploy/aks-servicebus-runbook.md);
   it has not been run.
 - **Observability:** dashboard review, SLO/edge alert tuning and alert receiver ownership.
 

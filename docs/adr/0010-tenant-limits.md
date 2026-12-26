@@ -38,9 +38,14 @@ Keep all limit state in PostgreSQL.
   lost response, read timeout or other ambiguous transport failure keeps the
   reservation charged because usage is unknown. A permanent provider error
   also keeps the reservation charged. The worker marks a document `FAILED` with
-  `ai_spend_cap_exceeded` and dead-letters its event; after the budget is
-  restored, a DLQ replay with `stratum-dlq` (Kafka or Service Bus) can reclaim
-  that cap-failed document. Search returns `429` with the same code.
+  `ai_spend_cap_exceeded` and dead-letters its event. Unlike other `FAILED`
+  codes (which are terminal for the worker), the worker can reclaim a `FAILED`
+  document with `error_code = 'ai_spend_cap_exceeded'` once the budget is
+  restored or a new month begins—either via a DLQ replay with `stratum-dlq`
+  (Kafka or Service Bus) or via the tenant endpoint
+  `POST /v1/documents/{id}/retry` (which returns `202` with `PENDING` and
+  queues a new `document.uploaded.v1` outbox event in one transaction). Search
+  returns `429` with the same code.
 
 Pricing is configured per million tokens for embeddings and LLM input/output.
 Fake and zero-priced providers skip the ledger. A zero monthly budget blocks
@@ -56,8 +61,13 @@ deployment-wide defaults; per-tenant overrides are future work.
 - A fixed window can allow a burst at a window boundary. It is simple and
   deterministic; a sliding window or token bucket is future work if needed.
 - The rate limiter runs after API-key authentication. Missing or invalid keys
-  return `401` before tenant resolution and are not counted; network policy or
-  gateway limits must bound unauthenticated traffic.
+  return `401` before tenant resolution and are not counted. To keep
+  unauthenticated traffic from saturating the database pool, each API replica
+  caps concurrent API-key lookups (4 in flight, 2 s wait) and answers excess
+  requests with `429 auth_overloaded` (`Retry-After: 1`). The chart defaults
+  `networkPolicy.apiIngressCidrs` to `[]` (AKS allows TCP 8080 only from the
+  AGC subnet CIDR), and AGC WAF uses `Microsoft_DefaultRuleSet` 2.1 with no
+  rate-limit rule.
 - Enforcement lives in the API and worker binaries, not only in the schema.
   Migration 0004 is schema-compatible, but a rolling upgrade or rollback that
   leaves old replicas serving or consuming is not control-preserving. Verify

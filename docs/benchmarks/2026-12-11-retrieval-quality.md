@@ -11,6 +11,12 @@
 **Text query:** English lexemes OR-ed together, plus an all-term `plainto_tsquery` rank boost. English stop words are removed. Dotted identifiers also contribute lexemes from the dot-split form. A valid dotted identifier has segments of letters, digits, `_` or `-`, and an alphabetic final segment of at least two letters. It uses `ts_rank` and adds `0.01` for each occurrence of its final segment; other queries, including sentences, decimals, version numbers, IP addresses and abbreviations, keep the cover-density rank.
 **Fusion:** RRF with `1/(60 + rank)`, plus `0.005` for a vector rank-1 vote, plus `0.010` for a text rank-1 vote when the text top document has no vector support in the vector top 10 chunks.
 
+> **Post-baseline note:** Two text-search correctness fixes landed after this
+> run: already-stemmed lexemes are no longer stemmed a second time, and dotted
+> abbreviations such as `M.Sc` no longer take the dotted-action ranking path.
+> The numbers below were measured before those fixes; rerun the harness before
+> using them as a current baseline.
+
 ## Overall
 
 | Mode | Hit@1 | Hit@3 | Hit@10 | MRR@10 | nDCG@10 | p50 ms | p95 ms |
