@@ -80,8 +80,25 @@ tenant's `FAILED` documents. Update the OpenAPI contract and tests.
 - `make check` passed after verification: Go vet and `go test -race ./...`,
   AI worker 172 passed and 27 skipped, retrieval 18 tests, guardrail 459
   tests.
-- Limitation: the automated `worker-test` suite exercises retry processing
-  through direct Kafka publication/DLQ replay, not through the Go API and
-  relay processes; the API-to-relay-to-worker path was verified by the live
-  compose run above. A malformed document cannot succeed on retry with the
-  same blob, so the live proof staged the `FAILED` state with a valid blob.
+- Follow-up: `services/ai-worker/tests/test_retry_api_e2e.py` adds the
+  automated API-to-relay-to-worker retry test. It runs in the existing
+  `worker-test` image through `make test-e2e` and `make test-integration`. The
+  test image builds the Go API and relay binaries, and the target starts
+  Azurite. The test stages a valid document as `FAILED` and removes its chunks,
+  calls `POST /v1/documents/{id}/retry`, waits for the relay to publish the new
+  outbox event, and asserts the real worker process restores `INDEXED`, chunks
+  and search.
+- On 2026-12-22, after starting Docker Desktop, `make test-e2e` passed against
+  real PostgreSQL, Redpanda, Azurite, the built API and relay binaries and the
+  worker process: `6 passed in 12.30s`. That ran the five existing worker
+  retry E2E tests plus
+  `test_retry_endpoint_reindexes_failed_document_through_api_relay_and_worker`.
+  `make test-integration` also passed against the same Docker daemon: all Go
+  integration packages, Python `tests/test_repository.py` and
+  `tests/test_servicebus_emulator.py` (22 passed), and `worker-test`
+  (6 passed in 12.50s, including the new API-retry test).
+  `make check` also passed (Go vet and race tests; AI worker 172 passed, 28
+  skipped; retrieval 18; guardrails 459), and Compose config validated.
+- A malformed document cannot succeed on retry with the same blob, so both
+  the live proof above and the automated test stage the `FAILED` state with a
+  valid blob.

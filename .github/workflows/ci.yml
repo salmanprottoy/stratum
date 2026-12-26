@@ -65,7 +65,7 @@ jobs:
             uv run pytest -q tests/test_repository.py
       - name: Service Bus emulator contract tests
         run: make test-servicebus
-      - name: Worker retry end-to-end test
+      - name: Retry end-to-end tests
         run: make test-e2e
       - name: Stop dependencies
         if: always()
