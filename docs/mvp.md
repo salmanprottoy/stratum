@@ -141,7 +141,10 @@ the verification, not a rebuild.
 
 - **Product:** list documents with pagination; key rotation and revocation;
   per-tenant limit overrides; `document.indexed.v1` event and webhooks.
-- **Reliability:** backup and restore drill. Outbox and DLQ retention, the
+- **Reliability:** live Azure backup and restore drill. The automated local
+  PostgreSQL, Blob and Terraform state drill is in
+  [`deploy/backup-restore-drill.md`](deploy/backup-restore-drill.md) (ticket
+  42); the live run is recorded in ticket 34. Outbox and DLQ retention, the
   `stratum-dlq` replay command and stale-lease recovery are done (tickets 32
   and 33).
 - **Quality:** 50-client k6 spike with p95, error rate and queue drain; search

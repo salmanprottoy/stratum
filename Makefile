@@ -5,7 +5,7 @@ TEST_DB_POOLED := postgres://stratum:stratum@localhost:6433/stratum_test?sslmode
 TEST_DB_DOCKER := postgres://stratum:stratum@postgres:5432/stratum_test?sslmode=disable
 TEST_SB_CONN := Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;
 TEST_SB_ENV := TEST_SERVICEBUS_CONNECTION_STRING="$(TEST_SB_CONN)" TEST_SERVICEBUS_QUEUE=documents
-.PHONY: help up down logs ps migrate seed test test-go test-py test-servicebus servicebus-up test-integration test-e2e smoke fmt vet check load clean dlq-list dlq-replay test-retrieval test-guardrails retrieval-eval
+.PHONY: help up down logs ps migrate seed test test-go test-py test-servicebus servicebus-up test-integration test-drill test-e2e smoke fmt vet check load clean dlq-list dlq-replay test-retrieval test-guardrails retrieval-eval
 
 help:
 	@echo "Stratum targets:"
@@ -16,6 +16,7 @@ help:
 	@echo "  make test             go test -race and pytest (unit only)"
 	@echo "  make test-servicebus  run the Service Bus emulator contract tests"
 	@echo "  make test-integration go/pytest integration suites against compose"
+	@echo "  make test-drill      run the PostgreSQL, Blob and Terraform state backup/restore drill"
 	@echo "  make test-e2e        run the worker retry end-to-end test in Docker"
 	@echo "  make dlq-list         list one DLQ page (LIMIT=N, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make dlq-replay ALL=1  replay the whole DLQ (DOCUMENT=<id>, DRY=1, AFTER=cursor, TIMEOUT=s)"
@@ -96,6 +97,9 @@ dlq-replay:
 		exit 2; \
 	fi
 	$(COMPOSE) run --rm --build --no-deps worker stratum-dlq replay $(if $(DOCUMENT),--document $(DOCUMENT),--all) --limit $(or $(LIMIT),100) --timeout $(or $(TIMEOUT),5) $(if $(AFTER),--after $(AFTER)) $(if $(DRY),--dry-run)
+
+test-drill:
+	uv run --project services/ai-worker python scripts/drill/backup_restore_drill.py $(DRILL_ARGS)
 
 test-e2e:
 	$(COMPOSE) up -d postgres redpanda redpanda-init
