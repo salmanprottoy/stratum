@@ -5,6 +5,14 @@ locals {
   # ACR names allow alphanumerics only, up to 50 characters.
   acr_name = substr(local.base, 0, 50)
   tags     = merge(var.tags, { environment = var.environment })
+
+  # The VNet is created before AKS and cannot overlap the default AKS service
+  # CIDR (10.0.0.0/16). Change these values only before the first apply.
+  vnet_address_space             = "10.20.0.0/16"
+  aks_subnet_prefix              = "10.20.0.0/20"
+  agc_subnet_prefix              = "10.20.16.0/24"
+  private_endpoint_subnet_prefix = "10.20.17.0/24"
+  postgres_subnet_prefix         = "10.20.18.0/24"
 }
 
 data "azurerm_client_config" "current" {}
@@ -13,6 +21,67 @@ resource "azurerm_resource_group" "main" {
   name     = "rg-${local.base}"
   location = var.location
   tags     = local.tags
+}
+
+# ---------------------------------------------------------------------------
+# Network: AKS, Application Gateway for Containers, private endpoints and
+# delegated PostgreSQL subnet
+# ---------------------------------------------------------------------------
+
+resource "azurerm_virtual_network" "main" {
+  name                = "vnet-${local.base}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  address_space       = [local.vnet_address_space]
+  tags                = local.tags
+}
+
+resource "azurerm_subnet" "aks" {
+  name                 = "snet-aks"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [local.aks_subnet_prefix]
+}
+
+resource "azurerm_subnet" "agc" {
+  name                 = "snet-agc"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [local.agc_subnet_prefix]
+
+  delegation {
+    name = "agc"
+
+    service_delegation {
+      name    = "Microsoft.ServiceNetworking/trafficControllers"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
+resource "azurerm_subnet" "private_endpoints" {
+  name                 = "snet-private-endpoints"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [local.private_endpoint_subnet_prefix]
+
+  private_endpoint_network_policies = "Disabled"
+}
+
+resource "azurerm_subnet" "postgres" {
+  name                 = "snet-postgres"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = [local.postgres_subnet_prefix]
+
+  delegation {
+    name = "postgres"
+
+    service_delegation {
+      name    = "Microsoft.DBforPostgreSQL/flexibleServers"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -90,9 +159,10 @@ resource "azurerm_kubernetes_cluster" "main" {
   }
 
   default_node_pool {
-    name       = "system"
-    node_count = 2
-    vm_size    = "Standard_D2s_v5"
+    name           = "system"
+    node_count     = 2
+    vm_size        = "Standard_D2s_v5"
+    vnet_subnet_id = azurerm_subnet.aks.id
   }
 
   network_profile {
@@ -142,6 +212,94 @@ resource "azurerm_role_assignment" "deploy_aks_cluster_admin" {
 }
 
 # ---------------------------------------------------------------------------
+# Application Gateway for Containers (AGC) with WAF (ticket 41)
+# ---------------------------------------------------------------------------
+
+resource "azurerm_web_application_firewall_policy" "main" {
+  name                = "waf-${local.base}"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  tags                = local.tags
+
+  policy_settings {
+    enabled                          = true
+    mode                             = "Prevention"
+    request_body_check               = true
+    request_body_enforcement         = true
+    request_body_inspect_limit_in_kb = 128
+    max_request_body_size_in_kb      = 128
+    file_upload_enforcement          = true
+    file_upload_limit_in_mb          = 40
+  }
+
+  managed_rules {
+    managed_rule_set {
+      # AGC supports DRS 2.1 (and optional Bot Manager 1.1), not OWASP CRS.
+      type    = "Microsoft_DefaultRuleSet"
+      version = "2.1"
+    }
+  }
+
+  dynamic "custom_rules" {
+    for_each = length(var.waf_allowed_ip_cidrs) > 0 ? [1] : []
+
+    content {
+      name      = "AllowConfiguredClientIps"
+      priority  = 100
+      rule_type = "MatchRule"
+      action    = "Block"
+
+      match_conditions {
+        match_variables {
+          variable_name = "RemoteAddr"
+        }
+
+        operator           = "IPMatch"
+        negation_condition = true
+        match_values       = var.waf_allowed_ip_cidrs
+      }
+
+      # Let's Encrypt HTTP-01 validators are not in the client allowlist.
+      # Block other non-listed clients but exempt the challenge path.
+      match_conditions {
+        match_variables {
+          variable_name = "RequestUri"
+        }
+
+        operator           = "BeginsWith"
+        negation_condition = true
+        match_values       = ["/.well-known/acme-challenge/"]
+      }
+    }
+  }
+}
+
+resource "azurerm_application_load_balancer" "main" {
+  name                = "alb-${local.base}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  tags                = local.tags
+}
+
+resource "azurerm_application_load_balancer_subnet_association" "main" {
+  name                         = "agc-subnet-association-${local.base}"
+  application_load_balancer_id = azurerm_application_load_balancer.main.id
+  subnet_id                    = azurerm_subnet.agc.id
+}
+
+resource "azurerm_application_load_balancer_frontend" "main" {
+  name                         = "frontend-${local.base}"
+  application_load_balancer_id = azurerm_application_load_balancer.main.id
+}
+
+resource "azurerm_application_load_balancer_security_policy" "main" {
+  name                               = "waf-policy-${local.base}"
+  application_load_balancer_id       = azurerm_application_load_balancer.main.id
+  location                           = azurerm_resource_group.main.location
+  web_application_firewall_policy_id = azurerm_web_application_firewall_policy.main.id
+}
+
+# ---------------------------------------------------------------------------
 # Service Bus: native DLQ, max delivery count 3
 # ---------------------------------------------------------------------------
 
@@ -186,7 +344,8 @@ resource "azurerm_storage_account" "main" {
   account_replication_type        = "LRS"
   min_tls_version                 = "TLS1_2"
   allow_nested_items_to_be_public = false
-  public_network_access_enabled   = true
+  public_network_access_enabled   = false
+  shared_access_key_enabled       = false
   tags                            = local.tags
 
   lifecycle {
@@ -194,39 +353,111 @@ resource "azurerm_storage_account" "main" {
   }
 }
 
-resource "azurerm_storage_container" "documents" {
-  name                  = "documents"
-  storage_account_id    = azurerm_storage_account.main.id
-  container_access_type = "private"
+# azurerm_storage_container uses the Blob data plane, which is unreachable
+# from the Terraform runner when public network access is disabled. Create the
+# private container through ARM instead.
+resource "azapi_resource" "documents_container" {
+  type      = "Microsoft.Storage/storageAccounts/blobServices/containers@2022-09-01"
+  name      = "documents"
+  parent_id = "${azurerm_storage_account.main.id}/blobServices/default"
+
+  body = {
+    properties = {
+      publicAccess = "None"
+    }
+  }
 
   lifecycle {
     prevent_destroy = true
   }
 }
 
+resource "azurerm_private_dns_zone" "blob" {
+  name                = "privatelink.blob.core.windows.net"
+  resource_group_name = azurerm_resource_group.main.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "blob" {
+  name                  = "blob-dns-link-${local.base}"
+  resource_group_name   = azurerm_resource_group.main.name
+  private_dns_zone_name = azurerm_private_dns_zone.blob.name
+  virtual_network_id    = azurerm_virtual_network.main.id
+  registration_enabled  = false
+}
+
+resource "azurerm_private_endpoint" "blob" {
+  name                = "pe-${local.base}-blob"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  subnet_id           = azurerm_subnet.private_endpoints.id
+
+  private_service_connection {
+    name                           = "blob-${local.base}"
+    is_manual_connection           = false
+    private_connection_resource_id = azurerm_storage_account.main.id
+    subresource_names              = ["blob"]
+  }
+
+  private_dns_zone_group {
+    name                 = "blob"
+    private_dns_zone_ids = [azurerm_private_dns_zone.blob.id]
+  }
+
+  tags = local.tags
+
+  depends_on = [azurerm_private_dns_zone_virtual_network_link.blob]
+}
+
 # ---------------------------------------------------------------------------
-# PostgreSQL 17 with pgvector
-# Production should use private access and a delegated subnet instead of the
-# Azure-services firewall rule below.
+# PostgreSQL 17 with pgvector: private access, General Purpose,
+# zone-redundant HA in distinct availability zones
 # ---------------------------------------------------------------------------
+
+resource "azurerm_private_dns_zone" "postgres" {
+  name                = "${local.base}.private.postgres.database.azure.com"
+  resource_group_name = azurerm_resource_group.main.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "postgres" {
+  name                  = "postgres-dns-link-${local.base}"
+  resource_group_name   = azurerm_resource_group.main.name
+  private_dns_zone_name = azurerm_private_dns_zone.postgres.name
+  virtual_network_id    = azurerm_virtual_network.main.id
+  registration_enabled  = false
+}
 
 resource "azurerm_postgresql_flexible_server" "main" {
-  name                   = "pg-${local.base}"
-  resource_group_name    = azurerm_resource_group.main.name
-  location               = azurerm_resource_group.main.location
-  version                = "17"
-  administrator_login    = var.postgres_admin_login
-  administrator_password = var.postgres_admin_password
-  storage_mb             = 32768
-  sku_name               = "B_Standard_B1ms"
-  zone                   = "1"
-
-  public_network_access_enabled = true
+  name                          = "pg-${local.base}"
+  resource_group_name           = azurerm_resource_group.main.name
+  location                      = azurerm_resource_group.main.location
+  version                       = "17"
+  administrator_login           = var.postgres_admin_login
+  administrator_password        = var.postgres_admin_password
+  storage_mb                    = 32768
+  sku_name                      = var.postgres_sku_name
+  zone                          = var.postgres_primary_zone
+  backup_retention_days         = var.postgres_backup_retention_days
+  auto_grow_enabled             = true
+  delegated_subnet_id           = azurerm_subnet.postgres.id
+  private_dns_zone_id           = azurerm_private_dns_zone.postgres.id
+  public_network_access_enabled = false
   tags                          = local.tags
+
+  high_availability {
+    mode                      = "ZoneRedundant"
+    standby_availability_zone = var.postgres_standby_zone
+  }
 
   lifecycle {
     prevent_destroy = true
+
+    precondition {
+      condition     = var.postgres_primary_zone != var.postgres_standby_zone
+      error_message = "postgres_primary_zone and postgres_standby_zone must be different for zone-redundant high availability."
+    }
   }
+
+  depends_on = [azurerm_private_dns_zone_virtual_network_link.postgres]
 }
 
 resource "azurerm_postgresql_flexible_server_database" "stratum" {
@@ -246,11 +477,10 @@ resource "azurerm_postgresql_flexible_server_configuration" "pgvector" {
   value     = "VECTOR"
 }
 
-resource "azurerm_postgresql_flexible_server_firewall_rule" "azure_services" {
-  name             = "allow-azure-services"
-  server_id        = azurerm_postgresql_flexible_server.main.id
-  start_ip_address = "0.0.0.0"
-  end_ip_address   = "0.0.0.0"
+resource "azurerm_postgresql_flexible_server_configuration" "require_secure_transport" {
+  name      = "require_secure_transport"
+  server_id = azurerm_postgresql_flexible_server.main.id
+  value     = "ON"
 }
 
 # ---------------------------------------------------------------------------
@@ -273,6 +503,13 @@ resource "azurerm_user_assigned_identity" "worker" {
 
 resource "azurerm_user_assigned_identity" "keda" {
   name                = "id-${local.base}-keda"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  tags                = local.tags
+}
+
+resource "azurerm_user_assigned_identity" "alb" {
+  name                = "id-${local.base}-alb"
   resource_group_name = azurerm_resource_group.main.name
   location            = azurerm_resource_group.main.location
   tags                = local.tags
@@ -305,8 +542,17 @@ resource "azurerm_federated_identity_credential" "keda" {
   subject             = "system:serviceaccount:kube-system:keda-operator"
 }
 
+resource "azurerm_federated_identity_credential" "alb" {
+  name                = "fc-alb"
+  resource_group_name = azurerm_resource_group.main.name
+  parent_id           = azurerm_user_assigned_identity.alb.id
+  audience            = ["api://AzureADTokenExchange"]
+  issuer              = azurerm_kubernetes_cluster.main.oidc_issuer_url
+  subject             = "system:serviceaccount:azure-alb-system:alb-controller-sa"
+}
+
 resource "azurerm_role_assignment" "api_blob" {
-  scope                = azurerm_storage_container.documents.id
+  scope                = azapi_resource.documents_container.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = azurerm_user_assigned_identity.api.principal_id
 }
@@ -318,7 +564,7 @@ resource "azurerm_role_assignment" "api_send" {
 }
 
 resource "azurerm_role_assignment" "worker_blob" {
-  scope                = azurerm_storage_container.documents.id
+  scope                = azapi_resource.documents_container.id
   role_definition_name = "Storage Blob Data Reader"
   principal_id         = azurerm_user_assigned_identity.worker.principal_id
 }
@@ -339,4 +585,22 @@ resource "azurerm_role_assignment" "keda_receive" {
   scope                = azurerm_servicebus_queue.documents.id
   role_definition_name = "Azure Service Bus Data Receiver"
   principal_id         = azurerm_user_assigned_identity.keda.principal_id
+}
+
+resource "azurerm_role_assignment" "alb_node_reader" {
+  scope                = azurerm_kubernetes_cluster.main.node_resource_group_id
+  role_definition_name = "Reader"
+  principal_id         = azurerm_user_assigned_identity.alb.principal_id
+}
+
+resource "azurerm_role_assignment" "alb_config_manager" {
+  scope                = azurerm_resource_group.main.id
+  role_definition_name = "AppGw for Containers Configuration Manager"
+  principal_id         = azurerm_user_assigned_identity.alb.principal_id
+}
+
+resource "azurerm_role_assignment" "alb_subnet_network" {
+  scope                = azurerm_subnet.agc.id
+  role_definition_name = "Network Contributor"
+  principal_id         = azurerm_user_assigned_identity.alb.principal_id
 }

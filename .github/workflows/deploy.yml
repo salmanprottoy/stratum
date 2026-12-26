@@ -50,6 +50,8 @@ jobs:
       LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
       LLM_MODEL: ${{ vars.LLM_MODEL }}
       OTEL_ENDPOINT: ${{ vars.OTEL_ENDPOINT }}
+      API_HOSTNAME: ${{ vars.API_HOSTNAME }}
+      ACME_EMAIL: ${{ vars.ACME_EMAIL }}
     steps:
       - name: Record job start time
         run: |
@@ -71,6 +73,8 @@ jobs:
             AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID \
             AZURE_DEPLOY_PRINCIPAL_OBJECT_ID \
             BUDGET_ALERT_EMAIL \
+            API_HOSTNAME \
+            ACME_EMAIL \
             TF_STATE_RESOURCE_GROUP TF_STATE_STORAGE_ACCOUNT \
             TF_STATE_CONTAINER TF_STATE_KEY \
             POSTGRES_ADMIN_PASSWORD SEED_API_KEY; do
@@ -84,6 +88,14 @@ jobs:
           fi
           if [ -n "${OTEL_ENDPOINT:-}" ] && [ "$OTEL_ENDPOINT" != "http://otel-collector.observability.svc.cluster.local:4317" ]; then
             echo "::error::OTEL_ENDPOINT must be empty or the bundled collector URL; post-deploy smoke verifies traces in the bundled Jaeger" >&2
+            exit 1
+          fi
+          if [[ ! "$API_HOSTNAME" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+            echo "::error::API_HOSTNAME must be a lowercase DNS hostname with at least one dot and no scheme, port or path" >&2
+            exit 1
+          fi
+          if [[ ! "$ACME_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+            echo "::error::ACME_EMAIL must be a valid email address" >&2
             exit 1
           fi
           embedding_provider="$(printf '%s' "${EMBEDDING_PROVIDER:-fake}" | tr '[:upper:]' '[:lower:]')"
@@ -131,6 +143,15 @@ jobs:
           terraform plan -input=false -lock-timeout=5m \
             -out="$RUNNER_TEMP/stratum.tfplan"
 
+      - name: Check Terraform plan for destructive changes
+        working-directory: infra/terraform/azure
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/stratum-plan.json"' EXIT
+          terraform show -json "$RUNNER_TEMP/stratum.tfplan" > "$RUNNER_TEMP/stratum-plan.json"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/check_terraform_plan.py" "$RUNNER_TEMP/stratum-plan.json"
+
       - name: Terraform apply
         working-directory: infra/terraform/azure
         env:
@@ -154,6 +175,8 @@ jobs:
             echo "RELEASE_NAME=$(terraform output -raw release_name)"
             echo "TENANT_ID=$(terraform output -raw tenant_id)"
             echo "KEDA_CLIENT_ID=$(terraform output -raw keda_identity_client_id)"
+            echo "ALB_CLIENT_ID=$(terraform output -raw alb_controller_identity_client_id)"
+            echo "AGC_FRONTEND_FQDN=$(terraform output -raw agc_frontend_fqdn)"
           } >> "$GITHUB_ENV"
 
       - name: Azure login with OIDC
@@ -240,6 +263,49 @@ jobs:
             --set podIdentity.azureWorkload.clientId="$KEDA_CLIENT_ID" \
             --set podIdentity.azureWorkload.tenantId="$TENANT_ID" \
             --wait --timeout 10m
+
+      - name: Install AGC ALB Controller
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          helm upgrade --install alb-controller oci://mcr.microsoft.com/application-lb/charts/alb-controller \
+            --namespace azure-alb-system \
+            --create-namespace \
+            --version 1.13.1 \
+            --set albController.namespace=azure-alb-system \
+            --set albController.podIdentity.clientID="$ALB_CLIENT_ID" \
+            --set albController.installGatewayApiCRDs=true \
+            --set albController.securityPolicyFeatureFlag=true \
+            --wait --timeout 10m
+          kubectl -n azure-alb-system rollout status deployment/alb-controller --timeout=5m
+          accepted=""
+          for _ in $(seq 1 30); do
+            accepted="$(kubectl get gatewayclass azure-alb-external -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2>/dev/null || true)"
+            if [ "$accepted" = "True" ]; then
+              break
+            fi
+            sleep 10
+          done
+          if [ "$accepted" != "True" ]; then
+            kubectl get gatewayclass azure-alb-external -o yaml || true
+            echo "::error::GatewayClass azure-alb-external was not Accepted" >&2
+            exit 1
+          fi
+
+      - name: Install cert-manager
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+            --namespace cert-manager \
+            --create-namespace \
+            --version v1.19.3 \
+            --set config.enableGatewayAPI=true \
+            --set crds.enabled=true \
+            --wait --timeout 10m
+          kubectl -n cert-manager rollout status deployment/cert-manager --timeout=5m
+          kubectl -n cert-manager rollout status deployment/cert-manager-cainjector --timeout=5m
+          kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=5m
 
       - name: Render AKS values
         env:
@@ -489,6 +555,15 @@ jobs:
           kubectl -n "$NAMESPACE" get pods -o wide
           kubectl -n "$NAMESPACE" get jobs
           kubectl -n "$NAMESPACE" get scaledobject
+
+      - name: Verify ingress
+        run: |
+          set -euo pipefail
+          kubectl -n "$NAMESPACE" get gateway --request-timeout=30s
+          kubectl -n "$NAMESPACE" get httproute --request-timeout=30s
+          kubectl -n "$NAMESPACE" get issuer --request-timeout=30s
+          kubectl -n "$NAMESPACE" get certificate --request-timeout=30s
+          kubectl -n "$NAMESPACE" get webapplicationfirewallpolicy.alb.networking.azure.io --request-timeout=30s
 
       - name: Check rollback path
         run: |

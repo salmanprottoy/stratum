@@ -49,6 +49,26 @@ OUTPUTS = {
         "type": "string",
         "value": "33333333-3333-3333-3333-333333333333",
     },
+    "agc_id": {
+        "sensitive": False,
+        "type": "string",
+        "value": "/subscriptions/44444444-4444-4444-4444-444444444444/resourceGroups/rg-stratumdev/providers/Microsoft.ServiceNetworking/trafficControllers/alb-stratumdev",
+    },
+    "agc_frontend_name": {
+        "sensitive": False,
+        "type": "string",
+        "value": "frontend-stratumdev",
+    },
+    "waf_policy_id": {
+        "sensitive": False,
+        "type": "string",
+        "value": "/subscriptions/44444444-4444-4444-4444-444444444444/resourceGroups/rg-stratumdev/providers/Microsoft.Network/applicationGatewayWebApplicationFirewallPolicies/waf-stratumdev",
+    },
+    "agc_subnet_prefix": {
+        "sensitive": False,
+        "type": "string",
+        "value": "10.20.16.0/24",
+    },
 }
 
 ENV = {
@@ -59,6 +79,8 @@ ENV = {
     "LLM_PROVIDER": "fake",
     "OPENAI_API_KEY": "",
     "OTEL_ENDPOINT": "",
+    "API_HOSTNAME": "api.stratum.test",
+    "ACME_EMAIL": "ops@stratum.test",
 }
 
 
@@ -101,6 +123,74 @@ class RenderAksValuesTest(unittest.TestCase):
         self.assertTrue(values["workloadIdentity"]["enabled"])
         self.assertTrue(values["seed"]["enabled"])
         self.assertEqual("demo", values["seed"]["tenantSlug"])
+
+    def test_overlay_maps_ingress_and_agc_cidr(self) -> None:
+        values = overlay()
+        self.assertEqual(
+            {
+                "enabled": True,
+                "hostname": "api.stratum.test",
+                "alb": {
+                    "id": OUTPUTS["agc_id"]["value"],
+                    "frontendName": OUTPUTS["agc_frontend_name"]["value"],
+                },
+                "tls": {"acmeEmail": "ops@stratum.test"},
+                "waf": {"policyId": OUTPUTS["waf_policy_id"]["value"]},
+            },
+            values["ingress"],
+        )
+        self.assertEqual(
+            {"apiIngressCidrs": ["10.20.16.0/24"]},
+            values["networkPolicy"],
+        )
+
+    def test_missing_ingress_inputs_fail(self) -> None:
+        for name in ("API_HOSTNAME", "ACME_EMAIL"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    overlay(**{name: ""})
+        for key in ("agc_id", "agc_frontend_name", "waf_policy_id", "agc_subnet_prefix"):
+            with self.subTest(output=key):
+                outputs = dict(OUTPUTS)
+                outputs.pop(key)
+                with self.assertRaises(ValueError):
+                    render_aks_values.build_overlay(outputs, ENV)
+
+    def test_invalid_hostname_fails(self) -> None:
+        for hostname in (
+            "",
+            "https://api.example.com",
+            "API.example.com",
+            "api.example.com/path",
+            "api.example.com:443",
+            "api..example.com",
+            "api",
+            "-api.example.com",
+        ):
+            with self.subTest(hostname=hostname):
+                with self.assertRaises(ValueError):
+                    overlay(API_HOSTNAME=hostname)
+
+    def test_invalid_acme_email_fails(self) -> None:
+        for email in ("", "ops", "ops@", "ops@example", "ops @example.com"):
+            with self.subTest(email=email):
+                with self.assertRaises(ValueError):
+                    overlay(ACME_EMAIL=email)
+
+    def test_invalid_ingress_outputs_fail(self) -> None:
+        cases = (
+            ("agc_id", "/subscriptions/x/resourceGroups/rg/other/alb"),
+            ("agc_frontend_name", "frontend/bad"),
+            ("waf_policy_id", "/subscriptions/x/resourceGroups/rg/other/waf"),
+            ("agc_subnet_prefix", "not-a-cidr"),
+            ("agc_subnet_prefix", "0.0.0.0/0"),
+        )
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                outputs = dict(OUTPUTS)
+                outputs[key] = dict(OUTPUTS[key], value=value)
+                with self.assertRaises(ValueError):
+                    render_aks_values.build_overlay(outputs, ENV)
 
     def test_password_is_url_encoded(self) -> None:
         values = overlay()
@@ -176,6 +266,11 @@ class RenderAksValuesTest(unittest.TestCase):
             "stratum.azurecr.io",
             "stratum-sb",
             "stratumsa",
+            "api.example.com",
+            "ops@example.com",
+            "frontend-example",
+            "alb-example",
+            "waf-example",
             'url": ""',
         ):
             self.assertNotIn(placeholder, text)

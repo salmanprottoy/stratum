@@ -9,6 +9,7 @@ and secrets. It never prints secret values.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -21,6 +22,19 @@ PROVIDERS = ("fake", "openai")
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 SEED_KEY_RE = re.compile(r"^sk_stratum_[A-Za-z0-9_-]{32,}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+AGC_ID_RE = re.compile(
+    r"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/"
+    r"Microsoft\.ServiceNetworking/trafficControllers/[^/]+$"
+)
+WAF_ID_RE = re.compile(
+    r"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/"
+    r"Microsoft\.Network/applicationGatewayWebApplicationFirewallPolicies/[^/]+$"
+)
+FRONTEND_NAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]{0,78}[A-Za-z0-9])?$")
 
 REQUIRED_OUTPUTS = (
     "acr_login_server",
@@ -31,6 +45,10 @@ REQUIRED_OUTPUTS = (
     "api_identity_client_id",
     "worker_identity_client_id",
     "keda_identity_client_id",
+    "agc_id",
+    "agc_frontend_name",
+    "waf_policy_id",
+    "agc_subnet_prefix",
 )
 
 
@@ -136,6 +154,29 @@ def build_overlay(
         openai_key,
     )
 
+    api_hostname = _env(environ, "API_HOSTNAME", required=True)
+    if not HOSTNAME_RE.fullmatch(api_hostname):
+        raise ValueError(
+            "API_HOSTNAME must be a lowercase DNS hostname with at least one dot and no scheme, port or path"
+        )
+    acme_email = _env(environ, "ACME_EMAIL", required=True)
+    if not EMAIL_RE.fullmatch(acme_email):
+        raise ValueError("ACME_EMAIL must be a valid email address")
+    if not AGC_ID_RE.fullmatch(values["agc_id"]):
+        raise ValueError("agc_id output must be an AGC resource ID")
+    if not FRONTEND_NAME_RE.fullmatch(values["agc_frontend_name"]):
+        raise ValueError("agc_frontend_name output must be a valid AGC frontend name")
+    if not WAF_ID_RE.fullmatch(values["waf_policy_id"]):
+        raise ValueError("waf_policy_id output must be a WAF policy resource ID")
+    try:
+        agc_subnet = ipaddress.ip_network(values["agc_subnet_prefix"], strict=False)
+    except ValueError as exc:
+        raise ValueError("agc_subnet_prefix output must be a valid CIDR") from exc
+    if agc_subnet.version != 4 or agc_subnet.prefixlen < 16:
+        raise ValueError(
+            "agc_subnet_prefix output must be a specific IPv4 CIDR, not a world-open range"
+        )
+
     acr = values["acr_login_server"]
     servicebus = values["servicebus_namespace"]
     storage = values["storage_account"]
@@ -183,6 +224,19 @@ def build_overlay(
             "enabled": True,
             "tenantSlug": tenant_slug,
             "apiKey": seed_key,
+        },
+        "ingress": {
+            "enabled": True,
+            "hostname": api_hostname,
+            "alb": {
+                "id": values["agc_id"],
+                "frontendName": values["agc_frontend_name"],
+            },
+            "tls": {"acmeEmail": acme_email},
+            "waf": {"policyId": values["waf_policy_id"]},
+        },
+        "networkPolicy": {
+            "apiIngressCidrs": [values["agc_subnet_prefix"]],
         },
     }
     # Keep the in-cluster collector URL from values-aks.yaml unless an operator

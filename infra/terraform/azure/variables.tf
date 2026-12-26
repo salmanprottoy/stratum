@@ -45,6 +45,61 @@ variable "postgres_admin_password" {
   sensitive   = true
 }
 
+variable "postgres_sku_name" {
+  description = "PostgreSQL flexible server SKU. Use General Purpose or Memory Optimized; Burstable does not support zone-redundant high availability."
+  type        = string
+  default     = "GP_Standard_D2ds_v5"
+
+  validation {
+    condition     = startswith(var.postgres_sku_name, "GP_") || startswith(var.postgres_sku_name, "MO_")
+    error_message = "postgres_sku_name must be a General Purpose (GP_) or Memory Optimized (MO_) SKU; Burstable does not support zone-redundant high availability."
+  }
+}
+
+variable "postgres_primary_zone" {
+  description = "Availability zone for the PostgreSQL primary server."
+  type        = string
+  default     = "1"
+
+  validation {
+    condition     = contains(["1", "2", "3"], var.postgres_primary_zone)
+    error_message = "postgres_primary_zone must be one of 1, 2 or 3."
+  }
+}
+
+variable "postgres_standby_zone" {
+  description = "Availability zone for the PostgreSQL zone-redundant standby server. Must differ from postgres_primary_zone."
+  type        = string
+  default     = "2"
+
+  validation {
+    condition     = contains(["1", "2", "3"], var.postgres_standby_zone)
+    error_message = "postgres_standby_zone must be one of 1, 2 or 3."
+  }
+}
+
+variable "postgres_backup_retention_days" {
+  description = "PostgreSQL backup retention in days."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = var.postgres_backup_retention_days >= 7 && var.postgres_backup_retention_days <= 35
+    error_message = "postgres_backup_retention_days must be between 7 and 35."
+  }
+}
+
+variable "waf_allowed_ip_cidrs" {
+  description = "Optional client IP CIDR allowlist for the public API. Empty allows all client IPs through the WAF managed rules."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.waf_allowed_ip_cidrs : can(cidrhost(cidr, 0))])
+    error_message = "waf_allowed_ip_cidrs must contain valid IP CIDR blocks."
+  }
+}
+
 variable "deploy_principal_id" {
   description = "Object ID of the Microsoft Entra service principal that runs the GitHub deploy workflow. When set, Terraform grants AcrPush on the registry and Azure Kubernetes Service RBAC Cluster Admin on the cluster. Leave empty to skip those assignments."
   type        = string

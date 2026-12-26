@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -29,6 +30,13 @@ type Server struct {
 	Log            *slog.Logger
 	Metrics        *telemetry.Metrics
 	MaxUploadBytes int64
+	// AuthMaxConcurrency bounds concurrent API-key lookups per replica so
+	// unauthenticated traffic cannot occupy the whole database pool. Zero
+	// uses the default of 4.
+	AuthMaxConcurrency int
+	// AuthWaitTimeout bounds how long a request waits for an API-key lookup
+	// slot before it receives 429. Zero uses the default of 2 seconds.
+	AuthWaitTimeout time.Duration
 }
 
 // Routes returns the HTTP handler tree.
@@ -60,8 +68,9 @@ func (s *Server) Routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
 
+	authSlots := make(chan struct{}, s.authConcurrency())
 	router.Route("/v1", func(r chi.Router) {
-		r.Use(s.authenticate, s.rateLimit)
+		r.Use(s.authenticate(authSlots), s.rateLimit)
 		r.Post("/documents", s.createDocument)
 		r.Get("/documents/{id}", s.getDocument)
 		r.Delete("/documents/{id}", s.deleteDocument)
