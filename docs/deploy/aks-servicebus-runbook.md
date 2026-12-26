@@ -104,9 +104,11 @@ These gaps block a first run:
   into the VNet. Applying it to an existing cluster or public PostgreSQL server
   from before ticket 41 would replace AKS and PostgreSQL; this is a
   first-apply-only change (section 4.1).
-- The Service Bus adapter has unit tests and local emulator contract tests only. This run is its first live Azure test.
-- `stratum-dlq` supports Kafka only. Read and replay Service Bus dead letters
-  in the Azure portal or Service Bus Explorer.
+- The Service Bus adapter and native DLQ admin have unit tests and local
+  emulator contract tests only. This run is its first live Azure test.
+- The live Service Bus DLQ list and replay path has not run against Azure. Use
+  section 10.2 to inspect and replay dead letters; the portal remains a
+  fallback.
 - The Terraform provider lock file is ignored by git, so `terraform init` can
   select a different `azurerm` version in `>= 4.39.0, < 5.0.0` or `azapi`
   version in `>= 2.0.0, < 3.0.0`. Record the versions you use.
@@ -1369,8 +1371,71 @@ kubectl -n stratum logs -l app.kubernetes.io/component=worker --tail=100
 A malformed PDF must not retry. The worker dead-letters the message with the
 error code as the reason. It does not abandon it.
 
-Do not purge the dead letter queue. Use the portal or Service Bus Explorer to
-inspect or resubmit the message. `stratum-dlq` does not support Service Bus.
+Do not purge the dead letter queue. Inspect and replay it with `stratum-dlq`
+from a one-shot Pod that uses the worker service account (it has the Service
+Bus receiver role and workload identity) and the chart environment secret.
+Apply a Job like this with the worker image and namespace:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: stratum-dlq
+  namespace: stratum
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: stratum-stratum-worker
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dlq
+          image: REPLACE_WITH_ACR/stratum/ai-worker:0.1.0
+          command: ["stratum-dlq", "list", "--limit", "100"]
+          envFrom:
+            - secretRef:
+                name: stratum-stratum-env
+          env:
+            - name: BROKER_BACKEND
+              value: servicebus
+            - name: SERVICEBUS_FQDN
+              value: "<namespace>.servicebus.windows.net"
+            - name: SERVICEBUS_QUEUE
+              value: documents
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 10001
+            runAsGroup: 10001
+```
+
+Run the Job and read its log:
+
+```bash
+kubectl apply -f /tmp/stratum-dlq.yaml
+kubectl -n stratum wait --for=condition=complete job/stratum-dlq --timeout=2m
+kubectl -n stratum logs job/stratum-dlq
+kubectl -n stratum delete job stratum-dlq
+```
+
+`list` peeks without locking or removing messages and shows the sequence,
+document ID, error reason, attempt and time. For the next page, add
+`--after <sequence>`. To replay after the fix is live, change the command to
+`["stratum-dlq", "replay", "--all"]` or
+`["stratum-dlq", "replay", "--document", "<document_id>"]`; add `--dry-run`
+first to see what would be attempted. Non-dry-run replay starts at the head and
+does not accept `--after`. It completes only messages whose `FAILED` document
+was requeued; skipped, invalid and failed messages stay in the dead-letter
+queue. The portal and Service Bus Explorer remain read-only fallback views.
 
 ### 10.3 Worker scaling
 
@@ -1744,8 +1809,14 @@ resource group by hand while Terraform state still exists.
 Service Bus dead letters are messages, not Kubernetes objects. A Helm
 rollback does not change them.
 
-- Inspect the queue in the portal or Service Bus Explorer.
-- Resubmit a message only after the worker fix is live.
+- List messages with `stratum-dlq list` through the operator Job in section
+  10.2. It peeks without locking or removing messages; use `--after <sequence>`
+  for the next page.
+- Replay only after the worker fix is live. Use `stratum-dlq replay --all
+  --dry-run` first, then `replay --all` or `replay --document <id>`.
+- Replay completes only messages whose `FAILED` document was requeued. Skipped,
+  invalid and failed messages stay in the dead-letter queue for follow-up.
+- The Azure portal and Service Bus Explorer remain read-only fallback views.
 - Do not purge the queue while you still need the evidence.
 - Dead letters expire after 30 days by default. The Terraform sets
   `P30D`.
