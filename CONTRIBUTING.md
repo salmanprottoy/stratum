@@ -13,7 +13,10 @@ all done, then:
 4. Run `make check`.
 5. Review the diff against the ticket and the standards below.
 6. Commit with a conventional message, for example
-   `feat(ingest): replay duplicate idempotency keys`.
+   `feat(ingest): replay duplicate idempotency keys`. Commits and PR merge
+   messages must be authored solely by the repo owner
+   (`Salman Prottoy <salman.prottoy@gmail.com>`); do not add `Co-Authored-By`,
+   `Generated with`, or other AI/tool trailers.
 
 ## Test-first rules
 
@@ -55,3 +58,4 @@ all done, then:
 - [ ] Integration tests pass when Docker is available.
 - [ ] Contracts and ADRs are updated when behaviour changes.
 - [ ] No secrets, no `fmt.Println` debugging, no commented-out code.
+- [ ] Commits and PR merge messages are authored solely by `Salman Prottoy <salman.prottoy@gmail.com>` with no `Co-Authored-By`, `Generated with`, or other AI/tool trailers.

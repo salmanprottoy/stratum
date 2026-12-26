@@ -36,10 +36,23 @@ and is rejected with `429`.
 
 The limiter runs after API-key authentication. Requests with a missing or
 invalid key receive `401` before tenant resolution, so they do not count
-against a tenant window. The chart's default API NetworkPolicy allows TCP
-8080 from any source. If untrusted workloads share the cluster, restrict that
-ingress rule to trusted namespaces or add a gateway rate limit before the API
-to bound unauthenticated traffic.
+against a tenant window. To keep unauthenticated traffic from occupying the
+whole database connection pool, each API replica bounds concurrent API-key
+lookups to 4 by default and waits up to 2 seconds for a slot. Excess lookups
+return `429` with problem code `auth_overloaded` and `Retry-After: 1`,
+increment `auth_overloaded_total`, and trigger the `AuthOverloadedHigh` alert
+when the 5-minute rate exceeds 0.05/s for 5 minutes.
+
+The chart's default API NetworkPolicy sets `networkPolicy.apiIngressCidrs: []`,
+denying pod and external ingress on TCP 8080 (node port-forward traffic is
+still allowed by Kubernetes). On AKS, `values-aks.yaml` sets `apiIngressCidrs`
+to allow TCP 8080 only from the AGC subnet CIDR. AGC WAF runs
+`Microsoft_DefaultRuleSet` 2.1 in Prevention mode and has no rate-limit rule,
+so per-tenant limits in the application remain the request rate control; set
+`waf_allowed_ip_cidrs` when the client network is known.
+
+Authenticated tenant routes, including `POST /v1/documents/{id}/retry`, are
+counted against the same per-tenant request window.
 
 The state is in `tenant_rate_limit_state`. Counts update with one atomic
 `INSERT ... ON CONFLICT` statement.
@@ -105,9 +118,11 @@ reservation never calls the provider.
   document `FAILED` with `ai_spend_cap_exceeded` and dead-letters the event
   without calling the provider. After the budget is restored or a new month
   starts, replay the dead letter with `stratum-dlq replay` (Kafka or Service
-  Bus); the worker can reclaim a `FAILED` document with error code
-  `ai_spend_cap_exceeded`. Other `FAILED` codes remain final. Zero-priced
-  providers skip the ledger.
+  Bus) or call `POST /v1/documents/{id}/retry` as the owning tenant (returns
+  `202` with `PENDING` and queues a new `document.uploaded.v1` outbox event in
+  one transaction). The worker can reclaim a `FAILED` document with error code
+  `ai_spend_cap_exceeded`; other `FAILED` codes remain final for the worker.
+  Zero-priced providers skip the ledger.
 - **Provider failures**: a transient failure releases the reservation when no
   paid attempt happened (for example a connect error or an explicit error
   response), or settles it to reported or accumulated token usage when an
