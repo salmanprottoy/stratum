@@ -196,16 +196,26 @@ class RenderAksValuesTest(unittest.TestCase):
         values = overlay()
         self.assertEqual(
             "postgres://stratumadmin:p%40ss%3A%2F%3F%23@"
-            "pg-stratumdev.postgres.database.azure.com:5432/stratum?sslmode=require",
+            "pg-stratumdev.postgres.database.azure.com:6432/stratum?sslmode=require",
             values["database"]["url"],
+        )
+        self.assertEqual(
+            "postgres://stratumadmin:p%40ss%3A%2F%3F%23@"
+            "pg-stratumdev.postgres.database.azure.com:5432/stratum?sslmode=require",
+            values["database"]["directUrl"],
         )
 
     def test_password_whitespace_is_preserved(self) -> None:
         values = overlay(POSTGRES_ADMIN_PASSWORD=" pass word ")
         self.assertEqual(
             "postgres://stratumadmin:%20pass%20word%20@"
-            "pg-stratumdev.postgres.database.azure.com:5432/stratum?sslmode=require",
+            "pg-stratumdev.postgres.database.azure.com:6432/stratum?sslmode=require",
             values["database"]["url"],
+        )
+        self.assertEqual(
+            "postgres://stratumadmin:%20pass%20word%20@"
+            "pg-stratumdev.postgres.database.azure.com:5432/stratum?sslmode=require",
+            values["database"]["directUrl"],
         )
 
     def test_openai_key_is_not_trimmed(self) -> None:

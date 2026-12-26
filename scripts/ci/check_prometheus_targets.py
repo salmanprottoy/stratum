@@ -10,9 +10,30 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 REQUEST_TIMEOUT_SECONDS = 5.0
 POLL_INTERVAL_SECONDS = 2.0
+STATIC_TARGETS = (
+    ("cert-manager", "9402"),
+    ("otel-collector", "8889"),
+)
+
+
+def _target_port(target: Dict[str, Any]) -> str:
+    labels = target.get("labels") or {}
+    instance = str(labels.get("instance", ""))
+    if instance:
+        if "://" in instance:
+            parsed = urlsplit(instance)
+            return str(parsed.port or "")
+        if ":" in instance:
+            return instance.rsplit(":", 1)[1]
+    scrape_url = str(target.get("scrapeUrl", ""))
+    if scrape_url:
+        parsed = urlsplit(scrape_url)
+        return str(parsed.port or "")
+    return ""
 
 
 def target_counts(targets: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -27,6 +48,20 @@ def target_counts(targets: List[Dict[str, Any]]) -> Dict[str, int]:
     return counts
 
 
+def static_target_counts(targets: List[Dict[str, Any]]) -> Dict[tuple[str, str], int]:
+    counts: Dict[tuple[str, str], int] = {}
+    for target in targets:
+        if target.get("health") != "up":
+            continue
+        labels = target.get("labels") or {}
+        job = labels.get("job", "")
+        port = _target_port(target)
+        if job and port:
+            key = (job, port)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def check_targets(
     targets: List[Dict[str, Any]],
     release: str,
@@ -34,6 +69,7 @@ def check_targets(
     relay_replicas: int,
 ) -> List[str]:
     counts = target_counts(targets)
+    static_counts = static_target_counts(targets)
     errors: List[str] = []
     checks = (
         (f"{release}-stratum-api-metrics", max(1, api_replicas)),
@@ -44,6 +80,12 @@ def check_targets(
         if healthy < expected:
             errors.append(
                 f"{name}: expected at least {expected} healthy targets, found {healthy}"
+            )
+    for job, port in STATIC_TARGETS:
+        healthy = static_counts.get((job, port), 0)
+        if healthy < 1:
+            errors.append(
+                f"{job} (port {port}): expected at least 1 healthy target, found {healthy}"
             )
     return errors
 
@@ -135,7 +177,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
-    print("API and relay metrics targets are healthy")
+    print("API, relay, cert-manager and otel-collector metrics targets are healthy")
     return 0
 
 

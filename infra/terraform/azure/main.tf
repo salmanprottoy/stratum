@@ -385,6 +385,18 @@ resource "azurerm_storage_account" "main" {
   shared_access_key_enabled       = false
   tags                            = local.tags
 
+  blob_properties {
+    versioning_enabled = true
+
+    delete_retention_policy {
+      days = 30
+    }
+
+    container_delete_retention_policy {
+      days = 30
+    }
+  }
+
   lifecycle {
     prevent_destroy = true
   }
@@ -520,6 +532,12 @@ resource "azurerm_postgresql_flexible_server_configuration" "require_secure_tran
   value     = "ON"
 }
 
+resource "azurerm_postgresql_flexible_server_configuration" "pgbouncer" {
+  name      = "pgbouncer.enabled"
+  server_id = azurerm_postgresql_flexible_server.main.id
+  value     = "true"
+}
+
 # ---------------------------------------------------------------------------
 # Workload identities and federated credentials
 # ---------------------------------------------------------------------------
@@ -621,6 +639,14 @@ resource "azurerm_role_assignment" "worker_send" {
 resource "azurerm_role_assignment" "keda_receive" {
   scope                = azurerm_servicebus_queue.documents.id
   role_definition_name = "Azure Service Bus Data Receiver"
+  principal_id         = azurerm_user_assigned_identity.keda.principal_id
+}
+
+# The KEDA azure-servicebus scaler reads queue runtime/management metrics
+# (ActiveMessageCount), which requires Data Owner on the queue scope.
+resource "azurerm_role_assignment" "keda_owner" {
+  scope                = azurerm_servicebus_queue.documents.id
+  role_definition_name = "Azure Service Bus Data Owner"
   principal_id         = azurerm_user_assigned_identity.keda.principal_id
 }
 
