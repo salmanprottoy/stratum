@@ -29,6 +29,10 @@ Optional environment:
   STATE_KEY                Terraform state key (default: stratum/azure.tfstate)
   STATE_LOCK_NAME          State resource group lock name (default: stratum-state-protect)
   MONTHLY_BUDGET_AMOUNT    Monthly Azure budget amount, at least 1 (default: 100)
+  API_HOSTNAME             Optional AKS environment variable for public API DNS hostname
+  ACME_EMAIL               Optional AKS environment variable for ACME certificate email
+  ENABLE_EDGE_DIAGNOSTICS  Optional AKS environment variable: true or false
+  ALERT_WEBHOOK_URL        Optional AKS environment secret: https:// webhook URL
   APP_NAME                 Entra app display name (default: stratum-github-deploy)
   DEPLOY_SCOPE             Role scope (default: /subscriptions/$SUBSCRIPTION_ID)
 
@@ -59,6 +63,10 @@ STATE_KEY="${STATE_KEY:-stratum/azure.tfstate}"
 STATE_LOCK_NAME="${STATE_LOCK_NAME:-stratum-state-protect}"
 BUDGET_ALERT_EMAIL="${BUDGET_ALERT_EMAIL:-}"
 MONTHLY_BUDGET_AMOUNT="${MONTHLY_BUDGET_AMOUNT:-100}"
+API_HOSTNAME="${API_HOSTNAME:-}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+ENABLE_EDGE_DIAGNOSTICS="${ENABLE_EDGE_DIAGNOSTICS:-}"
+ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
 APP_NAME="${APP_NAME:-stratum-github-deploy}"
 DEPLOY_SCOPE="${DEPLOY_SCOPE:-}"
 
@@ -106,6 +114,22 @@ fi
 BUDGET_INTEGER="${MONTHLY_BUDGET_AMOUNT%%.*}"
 if [[ ! "$MONTHLY_BUDGET_AMOUNT" =~ ^[0-9]+([.][0-9]+)?$ ]] || [ "$((10#$BUDGET_INTEGER))" -lt 1 ]; then
   echo "error: MONTHLY_BUDGET_AMOUNT must be at least 1" >&2
+  exit 1
+fi
+if [ -n "$API_HOSTNAME" ] && [[ ! "$API_HOSTNAME" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+  echo "error: API_HOSTNAME must be a lowercase DNS hostname with at least one dot and no scheme, port or path" >&2
+  exit 1
+fi
+if [ -n "$ACME_EMAIL" ] && [[ ! "$ACME_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+  echo "error: ACME_EMAIL must be a valid email address" >&2
+  exit 1
+fi
+if [ -n "$ENABLE_EDGE_DIAGNOSTICS" ] && [ "$ENABLE_EDGE_DIAGNOSTICS" != "true" ] && [ "$ENABLE_EDGE_DIAGNOSTICS" != "false" ]; then
+  echo "error: ENABLE_EDGE_DIAGNOSTICS must be true or false" >&2
+  exit 1
+fi
+if [ -n "$ALERT_WEBHOOK_URL" ] && [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then
+  echo "error: ALERT_WEBHOOK_URL must be an https URL with no spaces" >&2
   exit 1
 fi
 
@@ -311,8 +335,23 @@ if command -v gh >/dev/null 2>&1; then
 
   if gh api "repos/${GITHUB_REPOSITORY}/environments/${GITHUB_ENVIRONMENT}" >/dev/null 2>&1; then
     echo "GitHub environment ${GITHUB_ENVIRONMENT} exists."
+    if [ -n "$API_HOSTNAME" ]; then
+      gh variable set API_HOSTNAME --body "$API_HOSTNAME" --env "$GITHUB_ENVIRONMENT" --repo "$GITHUB_REPOSITORY"
+    fi
+    if [ -n "$ACME_EMAIL" ]; then
+      gh variable set ACME_EMAIL --body "$ACME_EMAIL" --env "$GITHUB_ENVIRONMENT" --repo "$GITHUB_REPOSITORY"
+    fi
+    if [ -n "$ENABLE_EDGE_DIAGNOSTICS" ]; then
+      gh variable set ENABLE_EDGE_DIAGNOSTICS --body "$ENABLE_EDGE_DIAGNOSTICS" --env "$GITHUB_ENVIRONMENT" --repo "$GITHUB_REPOSITORY"
+    fi
+    if [ -n "$ALERT_WEBHOOK_URL" ]; then
+      printf '%s' "$ALERT_WEBHOOK_URL" | gh secret set ALERT_WEBHOOK_URL --env "$GITHUB_ENVIRONMENT" --repo "$GITHUB_REPOSITORY"
+    fi
   else
     echo "Create the GitHub environment ${GITHUB_ENVIRONMENT} with required reviewers and deployment branches limited to main."
+    if [ -n "$API_HOSTNAME" ] || [ -n "$ACME_EMAIL" ] || [ -n "$ENABLE_EDGE_DIAGNOSTICS" ] || [ -n "$ALERT_WEBHOOK_URL" ]; then
+      echo "Then rerun with API_HOSTNAME/ACME_EMAIL/ENABLE_EDGE_DIAGNOSTICS/ALERT_WEBHOOK_URL or set them on environment ${GITHUB_ENVIRONMENT} manually."
+    fi
   fi
   VARIABLES_STATUS="The bootstrap set BUDGET_ALERT_EMAIL and MONTHLY_BUDGET_AMOUNT. Change them with gh variable set if needed."
 else

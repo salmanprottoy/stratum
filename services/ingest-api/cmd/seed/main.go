@@ -28,13 +28,12 @@ func main() {
 		logger.Error("configuration", "error", err)
 		os.Exit(1)
 	}
-	if *key == "" {
-		*key, err = randomKey()
-		if err != nil {
-			logger.Error("generate key", "error", err)
-			os.Exit(1)
-		}
+	resolvedKey, err := resolveAPIKey(*key, os.Getenv("SEED_API_KEY"))
+	if err != nil {
+		logger.Error("generate key", "error", err)
+		os.Exit(1)
 	}
+	*key = resolvedKey
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -75,6 +74,16 @@ func main() {
 	}
 
 	fmt.Printf("tenant_id=%s\nslug=%s\napi_key=%s\n", tenantID, *slug, *key)
+}
+
+func resolveAPIKey(flagKey, envKey string) (string, error) {
+	if flagKey != "" {
+		return flagKey, nil
+	}
+	if envKey != "" {
+		return envKey, nil
+	}
+	return randomKey()
 }
 
 func randomKey() (string, error) {

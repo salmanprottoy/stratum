@@ -526,6 +526,40 @@ resource "azurerm_postgresql_flexible_server_firewall_rule" "azure_services" {
                 main = replace_once(self.main, old, new)
                 self.assert_error(self.errors(main=main), "storage", label)
 
+    def test_storage_requires_versioning_and_retention(self) -> None:
+        mutations = (
+            ("versioning_enabled = true", "versioning_enabled = false", "versioning"),
+            ("delete_retention_policy", "missing_delete_retention", "delete_retention_policy"),
+            (
+                "container_delete_retention_policy",
+                "missing_container_delete_retention",
+                "container_delete_retention_policy",
+            ),
+        )
+        for old, new, label in mutations:
+            with self.subTest(label=label):
+                self.assertIn(old, self.main)
+                main = replace_once(self.main, old, new)
+                self.assert_error(self.errors(main=main), "storage", label)
+
+    def test_keda_has_servicebus_data_owner_role(self) -> None:
+        self.assertIn('resource "azurerm_role_assignment" "keda_owner"', self.main)
+        main = replace_once(
+            self.main,
+            'resource "azurerm_role_assignment" "keda_owner"',
+            'resource "azurerm_role_assignment" "keda_owner_removed"',
+        )
+        self.assert_error(self.errors(main=main), "Data Owner")
+
+    def test_postgresql_enables_pgbouncer(self) -> None:
+        self.assertIn('name      = "pgbouncer.enabled"', self.main)
+        main = replace_once(
+            self.main,
+            'name      = "pgbouncer.enabled"',
+            'name      = "pgbouncer.disabled"',
+        )
+        self.assert_error(self.errors(main=main), "pgbouncer")
+
     def test_storage_container_uses_arm_resource_not_data_plane(self) -> None:
         main = replace_once(
             self.main,
@@ -793,6 +827,25 @@ class WorkflowEdgeTest(unittest.TestCase):
                 self.assertIn(line, self.workflow)
                 errors = self.errors(replace_once(self.workflow, line, ""))
                 self.assert_error(errors, "Verify ingress", resource)
+
+    def test_workflow_verifies_ingress_ready_conditions(self) -> None:
+        for needle in (
+            "Programmed=True",
+            "Ready=True",
+            "Accepted=True",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.workflow)
+                errors = self.errors(self.workflow.replace(needle, "False"))
+                self.assert_error(errors, "Verify ingress", needle)
+        bad = replace_once(
+            self.workflow,
+            '--timeout=300s;',
+            '--timeout=300s --request-timeout=30s;',
+        )
+        self.assert_error(
+            self.errors(bad), "Verify ingress", "request-timeout"
+        )
 
 
 def split_section_41(runbook: str):
