@@ -62,6 +62,7 @@ func Traceparent(ctx context.Context) string {
 type Metrics struct {
 	Registry          *prometheus.Registry
 	IngestRequests    *prometheus.CounterVec
+	AuthOverloaded    prometheus.Counter
 	HTTPDuration      *prometheus.HistogramVec
 	SearchDuration    prometheus.Histogram
 	OutboxUnpublished prometheus.Gauge
@@ -78,6 +79,10 @@ func NewMetrics() *Metrics {
 			Name: "ingest_requests_total",
 			Help: "HTTP requests served by the ingest API, labelled by status class.",
 		}, []string{"status"}),
+		AuthOverloaded: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "auth_overloaded_total",
+			Help: "Requests rejected with auth_overloaded because API-key lookups are saturated.",
+		}),
 		HTTPDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "ingest_request_duration_seconds",
 			Help:    "Ingest API request duration.",
@@ -101,7 +106,7 @@ func NewMetrics() *Metrics {
 			Help: "Failed outbox publish attempts.",
 		}),
 	}
-	registry.MustRegister(m.IngestRequests, m.HTTPDuration, m.SearchDuration,
+	registry.MustRegister(m.IngestRequests, m.AuthOverloaded, m.HTTPDuration, m.SearchDuration,
 		m.OutboxUnpublished, m.OutboxPublished, m.OutboxErrors)
 	return m
 }

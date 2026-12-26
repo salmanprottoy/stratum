@@ -27,6 +27,18 @@ def replace_once(text: str, old: str, new: str) -> str:
     return changed
 
 
+def replace_in_block(text: str, header: str, old: str, new: str) -> str:
+    start = text.index(header)
+    end = text.index("\n}\n", start) + 3
+    block = text[start:end]
+    if old not in block:
+        raise AssertionError(f"fixture text not found in block {header!r}: {old!r}")
+    changed = block.replace(old, new, 1)
+    if changed == block:
+        raise AssertionError(f"fixture mutation made no change in block {header!r}: {old!r}")
+    return text[:start] + changed + text[end:]
+
+
 def swap_step_before(text: str, step: str, before: str) -> str:
     start = text.index(f"      - name: {step}\n")
     end = text.find("\n      - ", start + 1)
@@ -68,6 +80,107 @@ class TerraformPrivateAccessTest(unittest.TestCase):
 
     def test_current_versions_pass(self) -> None:
         self.assertEqual([], check_private_access.check_versions_text(read(VERSIONS)))
+
+    def test_edge_diagnostics_are_opt_in_by_default(self) -> None:
+        header = 'variable "enable_edge_diagnostics" {'
+        self.assertIn(header, self.variables)
+        variables = replace_in_block(
+            self.variables, header, "default     = false", "default     = true"
+        )
+        self.assert_error(
+            self.errors(variables=variables), "enable_edge_diagnostics", "opt-in"
+        )
+
+    def test_edge_diagnostics_validate_retention_and_quota(self) -> None:
+        retention_header = 'variable "edge_diagnostics_retention_days" {'
+        quota_header = 'variable "edge_diagnostics_daily_quota_gb" {'
+        self.assertIn(retention_header, self.variables)
+        self.assertIn(quota_header, self.variables)
+        retention = replace_in_block(
+            self.variables,
+            retention_header,
+            "var.edge_diagnostics_retention_days >= 30",
+            "var.edge_diagnostics_retention_days >= 0",
+        )
+        self.assert_error(
+            self.errors(variables=retention), "edge_diagnostics_retention_days", "30"
+        )
+        quota = replace_in_block(
+            self.variables,
+            quota_header,
+            "var.edge_diagnostics_daily_quota_gb == -1",
+            "var.edge_diagnostics_daily_quota_gb == -2",
+        )
+        self.assert_error(
+            self.errors(variables=quota), "edge_diagnostics_daily_quota_gb"
+        )
+
+    def test_edge_diagnostics_gate_resources_on_opt_in(self) -> None:
+        for header in (
+            'resource "azurerm_log_analytics_workspace" "edge" {',
+            'resource "azurerm_monitor_diagnostic_setting" "edge" {',
+        ):
+            with self.subTest(resource=header):
+                start = self.main.index(header)
+                end = self.main.index("\n}\n", start) + 3
+                block = self.main[start:end]
+                count_line = next(
+                    (
+                        line
+                        for line in block.splitlines()
+                        if line.strip().startswith("count")
+                        and "var.enable_edge_diagnostics" in line
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(count_line, block)
+                changed = block.replace(count_line, "  count = 1", 1)
+                main = self.main[:start] + changed + self.main[end:]
+                self.assert_error(
+                    self.errors(main=main), "enable_edge_diagnostics", "count"
+                )
+
+    def test_edge_diagnostics_workspace_and_agc_categories(self) -> None:
+        header = 'resource "azurerm_monitor_diagnostic_setting" "edge" {'
+        self.assertIn(header, self.main)
+        missing_firewall = replace_in_block(
+            self.main,
+            header,
+            'category = "TrafficControllerFirewallLog"',
+            'category = "OtherLog"',
+        )
+        self.assert_error(
+            self.errors(main=missing_firewall),
+            "TrafficControllerFirewallLog",
+        )
+        missing_access = replace_in_block(
+            self.main,
+            header,
+            'category = "TrafficControllerAccessLog"',
+            'category = "OtherLog"',
+        )
+        self.assert_error(
+            self.errors(main=missing_access), "TrafficControllerAccessLog"
+        )
+        wrong_target = replace_in_block(
+            self.main,
+            header,
+            "target_resource_id             = azurerm_application_load_balancer.main.id",
+            "target_resource_id             = azurerm_web_application_firewall_policy.main.id",
+        )
+        self.assert_error(self.errors(main=wrong_target), "WAF")
+
+    def test_edge_diagnostics_expose_workspace_outputs(self) -> None:
+        for output in (
+            "edge_diagnostics_workspace_id",
+            "edge_diagnostics_workspace_name",
+        ):
+            with self.subTest(output=output):
+                header = f'output "{output}" {{'
+                self.assertIn(header, self.outputs)
+                outputs = replace_once(self.outputs, header, f'output "{output}_old" {{')
+                self.assert_error(self.errors(outputs=outputs), output)
+
 
     def test_versions_require_azurerm_with_agc_support(self) -> None:
         text = read(VERSIONS).replace(
@@ -558,6 +671,27 @@ class WorkflowEdgeTest(unittest.TestCase):
     def test_current_workflow_passes(self) -> None:
         self.assertEqual([], self.errors())
 
+    def test_workflow_wires_edge_diagnostics_opt_in(self) -> None:
+        lines = (
+            (
+                "      TF_VAR_enable_edge_diagnostics: ${{ vars.ENABLE_EDGE_DIAGNOSTICS || 'false' }}\n",
+                "ENABLE_EDGE_DIAGNOSTICS",
+            ),
+            (
+                "      TF_VAR_edge_diagnostics_retention_days: ${{ vars.EDGE_DIAGNOSTICS_RETENTION_DAYS || '30' }}\n",
+                "EDGE_DIAGNOSTICS_RETENTION_DAYS",
+            ),
+            (
+                "      TF_VAR_edge_diagnostics_daily_quota_gb: ${{ vars.EDGE_DIAGNOSTICS_DAILY_QUOTA_GB || '1' }}\n",
+                "EDGE_DIAGNOSTICS_DAILY_QUOTA_GB",
+            ),
+        )
+        for line, variable in lines:
+            with self.subTest(variable=variable):
+                self.assertIn(line, self.workflow)
+                errors = self.errors(replace_once(self.workflow, line, ""))
+                self.assert_error(errors, variable)
+
     def test_workflow_requires_ingress_variables(self) -> None:
         for name in ("API_HOSTNAME", "ACME_EMAIL"):
             with self.subTest(name=name):
@@ -767,6 +901,30 @@ class PrivateAccessDocsTest(unittest.TestCase):
         )
         errors = check_private_access.check_docs_text(runbook, self.deploy)
         self.assert_error(errors, "/healthz", "/readyz")
+
+    def test_docs_describe_opt_in_edge_diagnostics(self) -> None:
+        for fragment in (
+            "enable_edge_diagnostics",
+            "TrafficControllerAccessLog",
+            "TrafficControllerFirewallLog",
+            "alertmanager.webhook.url",
+        ):
+            for label, text in (("runbook", self.runbook), ("deploy guide", self.deploy)):
+                with self.subTest(fragment=fragment, label=label):
+                    self.assertIn(fragment, text)
+                    runbook = text if label == "runbook" else self.runbook
+                    deploy = text if label == "deploy guide" else self.deploy
+                    if label == "runbook":
+                        runbook = runbook.replace(fragment, "")
+                    else:
+                        deploy = deploy.replace(fragment, "")
+                    errors = check_private_access.check_docs_text(runbook, deploy)
+                    self.assert_error(errors, fragment)
+        self.assertIn("ALERT_WEBHOOK_URL", self.deploy)
+        errors = check_private_access.check_docs_text(
+            self.runbook, self.deploy.replace("ALERT_WEBHOOK_URL", "")
+        )
+        self.assert_error(errors, "ALERT_WEBHOOK_URL")
 
 
 if __name__ == "__main__":

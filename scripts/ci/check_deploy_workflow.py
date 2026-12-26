@@ -242,6 +242,28 @@ def check_workflow_text(text: str) -> List[str]:
     if "--atomic" not in text:
         errors.append("workflow: Helm release must use --atomic")
 
+    preflight_step = re.search(
+        r"(?ms)^      - name: Check required configuration\s*$\n(.*?)(?=^      - |\Z)",
+        text,
+    )
+    if preflight_step is None:
+        errors.append(
+            "workflow: Check required configuration preflight step is required"
+        )
+    else:
+        preflight = preflight_step.group(0)
+        if "ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}" not in preflight:
+            errors.append(
+                "workflow: preflight must read ALERT_WEBHOOK_URL from the environment secret"
+            )
+        if (
+            'if [ -n "${ALERT_WEBHOOK_URL:-}" ] && [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then'
+            not in preflight
+        ):
+            errors.append(
+                "workflow: preflight must reject ALERT_WEBHOOK_URL values that are not https URLs"
+            )
+
     observability_step = re.search(
         r"(?ms)^      - name: Deploy observability stack\s*$\n(.*?)(?=^      - name: |\Z)",
         text,
@@ -279,6 +301,30 @@ def check_workflow_text(text: str) -> List[str]:
             errors.append(
                 "workflow: observability step must check the otel-collector rollout"
             )
+        for fragment, message in (
+            (
+                "ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}",
+                "workflow: observability deploy must read ALERT_WEBHOOK_URL from the environment secret",
+            ),
+            (
+                'if [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then',
+                "workflow: observability deploy must reject ALERT_WEBHOOK_URL values that are not https URLs",
+            ),
+            (
+                "$RUNNER_TEMP/stratum-alertmanager-values.json",
+                "workflow: observability deploy must write webhook values to a runner-temp file",
+            ),
+            (
+                'config = {"alertmanager": {"webhook": {"url": url}}}',
+                "workflow: observability deploy must set alertmanager.webhook.url from ALERT_WEBHOOK_URL without printing it",
+            ),
+            (
+                '--values "$webhook_file"',
+                "workflow: observability deploy must pass the webhook values file with --values \"$webhook_file\" to Helm",
+            ),
+        ):
+            if fragment not in step:
+                errors.append(message)
 
     app_install = re.search(
         r'helm upgrade --install[^\n]*\$RELEASE_NAME[^\n]*infra/helm/stratum',

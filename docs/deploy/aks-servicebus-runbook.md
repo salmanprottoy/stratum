@@ -51,8 +51,11 @@ The repository has these assets:
   enables blob versioning and 30-day blob delete retention on the state
   account.
 - The observability chart in `infra/observability` deploys the OpenTelemetry
-  collector, Jaeger, Prometheus with the SLO alert rules, Alertmanager and
-  Grafana with the Stratum pipeline dashboard.
+  collector, Jaeger, Prometheus with the SLO and public edge alert rules,
+  cert-manager scraping, Alertmanager and Grafana with the Stratum pipeline
+  dashboard. Alertmanager has an opt-in HTTPS webhook receiver; the default
+  receiver is a no-op. Terraform has an opt-in Log Analytics workspace and AGC
+  diagnostic setting for access and WAF firewall logs, off by default.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
   pushes both images, applies Terraform with remote state, installs the
   observability stack, KEDA, the AGC ALB Controller client-side 1.13.1 and
@@ -122,7 +125,8 @@ These gaps block a first run:
 | Database tier and zones | `GP_Standard_D2ds_v5`, zone-redundant HA in zones 1 and 2, 14-day backups | Accept the cost and zone requirement, or override `postgres_sku_name`, `postgres_primary_zone`, `postgres_standby_zone` and `postgres_backup_retention_days` before first apply; Burstable is rejected |
 | Public API | AGC Gateway API TLS ingress with WAF | Set `API_HOSTNAME` and `ACME_EMAIL`, apply, then create a DNS CNAME to `agc_frontend_fqdn`; no port-forward-only mode in AKS values |
 | WAF client allowlist | Empty (all clients pass through managed rules) | Add `waf_allowed_ip_cidrs` in tfvars before apply if the approved deployment restricts client IPs; the `/.well-known/acme-challenge/` path stays exempt for HTTP-01; the GitHub workflow uses Terraform defaults, not `deploy.local.tfvars` |
-| Observability | `infra/observability` chart; collector URL in `values-aks.yaml` | Install the chart before the app chart (section 7.1) |
+| Observability | `infra/observability` chart; collector URL in `values-aks.yaml`; no-op default Alertmanager receiver | Install the chart before the app chart (section 7.1); optionally pass `alertmanager.webhook.url` for HTTPS paging |
+| Edge diagnostics | Off by default | Enable `enable_edge_diagnostics` only when Log Analytics ingestion and retention cost are approved; WAF logs come from the AGC traffic controller categories, not the WAF policy resource. Disabling later creates a destroy plan, so use the reviewed manual path to remove it |
 | Worker capacity | KEDA max 10, two nodes | Set a max that fits, or enable node autoscaling |
 | Providers | OpenAI in the AKS values | Use `fake` for the first infrastructure run, or set keys and a cost cap |
 | Images | Not pushed | Push `0.1.0` to ACR and record both digests |
@@ -154,6 +158,9 @@ resource.
 | `postgres_standby_zone` | No | `2` | Standby zone; must differ from the primary zone |
 | `postgres_backup_retention_days` | No | `14` | Backup retention in days, 7 to 35 |
 | `waf_allowed_ip_cidrs` | No | `[]` | Optional client CIDR allowlist; non-empty adds a negated `RemoteAddr` `IPMatch` block rule except for `RequestUri` beginning with `/.well-known/acme-challenge/`; listed clients still pass through managed rules |
+| `enable_edge_diagnostics` | No | `false` | Opt-in AGC diagnostics: creates a Log Analytics workspace and an AGC diagnostic setting for `TrafficControllerAccessLog` and `TrafficControllerFirewallLog`; leave false to avoid extra cost |
+| `edge_diagnostics_retention_days` | No | `30` | Log Analytics retention in days, 30 to 730, when edge diagnostics are enabled |
+| `edge_diagnostics_daily_quota_gb` | No | `1` | Daily Log Analytics ingestion cap in GB; `-1` removes the cap |
 | `monthly_budget_amount` | No | `100` | Approved monthly subscription budget amount; minimum 1 |
 | `budget_alert_email` | Yes | none | Approved email mailbox for budget alerts |
 | `tags` | No | project and owner | Add cost and owner tags |
@@ -1007,15 +1014,16 @@ Expected:
 - `otel-collector`, `jaeger`, `prometheus`, `alertmanager` and `grafana` are
   Ready.
 - The `otel-collector` Service exposes port 4317.
-- The Prometheus ConfigMap contains all four rules from
-  `infra/observability/alerts.yaml`, the headless `*-metrics` Service targets
-  and the Alertmanager target. The headless Services publish not-ready Pod
-  addresses, so Prometheus scrapes every app Pod, not one Service address, even
-  when a Pod is unhealthy.
+- The Prometheus ConfigMap contains all seven rules from
+  `infra/observability/alerts.yaml`, the headless `*-metrics` Service targets,
+  the cert-manager target on port 9402 and the Alertmanager target. The
+  headless Services publish not-ready Pod addresses, so Prometheus scrapes
+  every app Pod, not one Service address, even when a Pod is unhealthy.
 - The observability NetworkPolicies allow the app namespace to send OTLP only
-  to the collector, allow Prometheus to scrape only the app Pods and reach the
-  collector and Alertmanager, allow Grafana to reach only Prometheus and Jaeger,
-  and allow no Pod ingress to Grafana.
+  to the collector, allow Prometheus to scrape only the app Pods, cert-manager
+  and reach the collector and Alertmanager, allow Grafana to reach only
+  Prometheus and Jaeger, and allow no Pod ingress to Grafana. Alertmanager can
+  reach public HTTPS on TCP 443 only when the webhook receiver is configured.
 - The workflow target check polls for up to 60 seconds, with a 5-second timeout
   per request. It requires healthy API and relay target counts to match their
   Deployment replicas; the worker may be absent.
@@ -1047,8 +1055,44 @@ kubectl -n observability port-forward svc/grafana 3000:3000
 kubectl -n observability port-forward svc/jaeger 16686:16686
 ```
 
-Alertmanager uses a default receiver with no external notification
-integration. Add a receiver before you depend on paging.
+The chart loads seven Prometheus alert rules: four SLO rules plus
+`Ingest5xxResponsesHigh`, `AuthOverloadedHigh` and
+`PublicCertificateExpirySoon`. Prometheus also scrapes cert-manager on
+`cert-manager.cert-manager.svc.cluster.local:9402` through the allowed
+`cert-manager` namespace egress on TCP 9402.
+
+Alertmanager uses a no-op `default` receiver with no external notification
+integration. To enable the optional HTTPS webhook receiver, pass
+`alertmanager.webhook.url` from a mode-0600 values file, for example:
+
+```bash
+umask 077
+printf 'alertmanager:\n  webhook:\n    url: "https://alerts.example.invalid/stratum"\n' \
+  > /tmp/stratum-alertmanager-values.yaml
+helm upgrade stratum-observability infra/observability \
+  --namespace observability \
+  --reuse-values \
+  --values /tmp/stratum-alertmanager-values.yaml \
+  --wait --timeout 10m
+rm -f /tmp/stratum-alertmanager-values.yaml
+```
+
+The URL must be `https://` with no spaces. The chart routes alerts to the
+`webhook` receiver, enables `send_resolved: true`, and allows Alertmanager TCP
+443 egress to public addresses only, excluding RFC 1918 and link-local ranges.
+The URL is stored in the `alertmanager-config` Kubernetes Secret and the Helm
+release Secret; restrict access and delete the values file after use. The workflow uses
+the optional `ALERT_WEBHOOK_URL` environment secret for the same setting.
+
+Optional edge diagnostics are off by default. When
+`enable_edge_diagnostics = true`, Terraform creates a `PerGB2018` Log Analytics
+workspace (`log-<base>`) and one AGC diagnostic setting that enables
+`TrafficControllerAccessLog` and `TrafficControllerFirewallLog`. WAF logs come
+from the AGC traffic controller; do not target the WAF policy resource with a
+diagnostic setting. Read the workspace ID with
+`terraform output -raw edge_diagnostics_workspace_id` and query
+`AGCAccessLogs` and `AGCFirewallLogs` in the portal or with `az monitor
+log-analytics query`. Live ingestion has not been verified against Azure.
 
 ### 7.2 Install the AGC ALB Controller and cert-manager
 
@@ -1088,6 +1132,11 @@ Checks:
 - All three cert-manager deployments are Ready.
 - The `alb-controller` pod has workload identity annotations for
   `$ALB_CLIENT_ID`; no client secret is present.
+- The cert-manager metrics Service is `cert-manager` in namespace
+  `cert-manager` on port 9402. Prometheus scrapes it for
+  `certmanager_certificate_expiration_timestamp_seconds`; the
+  `PublicCertificateExpirySoon` alert warns when the API certificate has less
+  than 14 days left.
 
 ## 8. Prepare and render the chart values
 
@@ -1517,8 +1566,14 @@ the kind/KEDA run and is not the AKS record.
 - The worker scale-out maximum and the idle count after the drain.
 - The observability release history, Pod state and collector Service.
 - Prometheus targets (`ingest-api`, `outbox-relay`, `ai-worker`,
-  `otel-collector`), the four loaded SLO alert rules, the Alertmanager target,
-  the Grafana `Stratum pipeline` dashboard and one trace in Jaeger.
+  `otel-collector`, `cert-manager`), the seven loaded alert rules (four SLO
+  plus 5xx, auth overload and certificate expiry), the Alertmanager target and
+  receiver mode, the Grafana `Stratum pipeline` dashboard and one trace in
+  Jaeger.
+- When edge diagnostics are enabled, the `edge_diagnostics_workspace_id` and
+  `edge_diagnostics_workspace_name` outputs and one Log Analytics query result
+  from `AGCAccessLogs` or `AGCFirewallLogs`; when disabled, record that no
+  diagnostic workspace was created.
 - Every item from section 1 that the run did not cover.
 
 ### 10.5 Edge, WAF and private-data checks
@@ -1537,11 +1592,34 @@ Expected: `/healthz` succeeds over HTTPS, the HTTP request returns `301` with an
 HTTPS location, and the SQL-injection test request returns `403` from the WAF
 in Prevention mode. The public HTTPS HTTPRoute exposes only `/v1` paths and
 Exact `/healthz`; `/readyz` stays internal for Kubernetes probes and the
-port-forward. AGC has no WAF rate-limit rule and Terraform creates no WAF
-diagnostic log settings; keep the curl outputs and WAF policy settings as
-evidence. If `waf_allowed_ip_cidrs` is non-empty, a request from a client
-outside the list also returns `403`, except on the exempt
-`/.well-known/acme-challenge/` path.
+port-forward. AGC has no WAF rate-limit rule. Edge diagnostics are opt-in:
+leave `enable_edge_diagnostics` false to keep using the curl outputs and WAF
+policy settings as evidence, or set it to true before apply to create the Log
+Analytics workspace and the AGC diagnostic setting for
+`TrafficControllerAccessLog` and `TrafficControllerFirewallLog`. WAF logs come
+from the AGC traffic controller, identified by the WAF policy ID; Microsoft
+publishes no diagnostic log categories for the WAF policy resource itself.
+When enabled, verify the outputs and query logs (confirm the table names in
+the workspace; resource-specific destination tables are expected):
+
+```bash
+terraform -chdir=infra/terraform/azure output -raw edge_diagnostics_workspace_id
+az monitor log-analytics query \
+  --workspace "$(terraform -chdir=infra/terraform/azure output -raw edge_diagnostics_workspace_id)" \
+  --analytics-query "AGCFirewallLogs | take 10" -o table
+az monitor log-analytics query \
+  --workspace "$(terraform -chdir=infra/terraform/azure output -raw edge_diagnostics_workspace_id)" \
+  --analytics-query "AGCAccessLogs | take 10" -o table
+```
+
+If `waf_allowed_ip_cidrs` is non-empty, a request from a client outside the
+list also returns `403`, except on the exempt
+`/.well-known/acme-challenge/` path. Check the three public edge alerts
+(`Ingest5xxResponsesHigh`, `AuthOverloadedHigh` and
+`PublicCertificateExpirySoon`) are loaded in Prometheus and appear in
+Alertmanager; to prove certificate expiry alerting, inspect the cert-manager
+target metric `certmanager_certificate_expiration_timestamp_seconds` rather
+than waiting for expiry.
 
 Check the ingress objects and API NetworkPolicy:
 

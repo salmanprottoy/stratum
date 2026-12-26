@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/app"
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
@@ -641,6 +642,50 @@ func waitForResult(t *testing.T, results <-chan asyncResult, name string) asyncR
 	case <-time.After(2 * time.Second):
 		t.Fatalf("%s request did not finish", name)
 		return asyncResult{}
+	}
+}
+
+func TestAuthOverloadIncrementsMetric(t *testing.T) {
+	var gate *gatedAuth
+	var metrics *telemetry.Metrics
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, server *httpapi.Server) {
+		gate = newGatedAuth(t, repo)
+		metrics = server.Metrics
+		server.Auth = gate
+		server.AuthMaxConcurrency = 1
+		server.AuthWaitTimeout = 50 * time.Millisecond
+	})
+	defer gate.open()
+
+	if got := promtestutil.ToFloat64(metrics.AuthOverloaded); got != 0 {
+		t.Fatalf("auth_overloaded_total before overload = %v, want 0", got)
+	}
+
+	first := h.asyncGetDocument(t, "key-a", uuid.NewString())
+	waitForAuthStart(t, gate)
+
+	second := h.getDocument(t, "key-a", uuid.NewString())
+	if got := second.Header.Get("Retry-After"); got != "1" {
+		second.Body.Close()
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+	assertProblem(t, second, http.StatusTooManyRequests, "auth_overloaded")
+	if got := promtestutil.ToFloat64(metrics.AuthOverloaded); got != 1 {
+		t.Fatalf("auth_overloaded_total after overload = %v, want 1", got)
+	}
+	metricsResp := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(metricsResp, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if body := metricsResp.Body.String(); !strings.Contains(body, "auth_overloaded_total 1") {
+		t.Fatalf("metrics handler does not expose auth_overloaded_total = 1:\n%s", body)
+	}
+
+	gate.open()
+	if res := waitForResult(t, first, "first"); res.status != http.StatusNotFound {
+		t.Fatalf("first request status = %d, want 404", res.status)
+	}
+	assertProblem(t, h.getDocument(t, "wrong-key", uuid.NewString()), http.StatusUnauthorized, "unauthorized")
+	if got := promtestutil.ToFloat64(metrics.AuthOverloaded); got != 1 {
+		t.Fatalf("auth_overloaded_total after unauthorized = %v, want 1", got)
 	}
 }
 

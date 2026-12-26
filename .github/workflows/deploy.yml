@@ -38,6 +38,9 @@ jobs:
       BUDGET_ALERT_EMAIL: ${{ vars.BUDGET_ALERT_EMAIL }}
       TF_VAR_budget_alert_email: ${{ vars.BUDGET_ALERT_EMAIL }}
       TF_VAR_monthly_budget_amount: ${{ vars.MONTHLY_BUDGET_AMOUNT || '100' }}
+      TF_VAR_enable_edge_diagnostics: ${{ vars.ENABLE_EDGE_DIAGNOSTICS || 'false' }}
+      TF_VAR_edge_diagnostics_retention_days: ${{ vars.EDGE_DIAGNOSTICS_RETENTION_DAYS || '30' }}
+      TF_VAR_edge_diagnostics_daily_quota_gb: ${{ vars.EDGE_DIAGNOSTICS_DAILY_QUOTA_GB || '1' }}
       TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
       TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
       TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
@@ -66,6 +69,7 @@ jobs:
           POSTGRES_ADMIN_PASSWORD: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
           SEED_API_KEY: ${{ secrets.SEED_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           set -euo pipefail
           missing=0
@@ -96,6 +100,10 @@ jobs:
           fi
           if [[ ! "$ACME_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
             echo "::error::ACME_EMAIL must be a valid email address" >&2
+            exit 1
+          fi
+          if [ -n "${ALERT_WEBHOOK_URL:-}" ] && [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::ALERT_WEBHOOK_URL must be an https URL with no spaces" >&2
             exit 1
           fi
           embedding_provider="$(printf '%s' "${EMBEDDING_PROVIDER:-fake}" | tr '[:upper:]' '[:lower:]')"
@@ -236,15 +244,35 @@ jobs:
           kubectl get nodes
 
       - name: Deploy observability stack
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           set -euo pipefail
+          webhook_file="$RUNNER_TEMP/stratum-alertmanager-values.json"
+          if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+            if [[ ! "$ALERT_WEBHOOK_URL" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "::error::ALERT_WEBHOOK_URL must be an https URL with no spaces" >&2
+              exit 1
+            fi
+          fi
+          (umask 077 && python3 - "$webhook_file" <<'PY'
+          import json, os, sys
+          url = os.environ.get("ALERT_WEBHOOK_URL", "")
+          config = {}
+          if url:
+              config = {"alertmanager": {"webhook": {"url": url}}}
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(config, handle)
+          PY
+          )
           helm upgrade --install stratum-observability infra/observability \
             --namespace observability \
             --create-namespace \
             --set apps.namespace="$NAMESPACE" \
             --set apps.releaseName="$RELEASE_NAME" \
             --atomic \
-            --timeout 10m
+            --timeout 10m \
+            --values "$webhook_file"
           kubectl -n observability rollout status deployment/otel-collector --timeout=5m
           kubectl -n observability rollout status deployment/jaeger --timeout=5m
           kubectl -n observability rollout status deployment/prometheus --timeout=5m
@@ -603,5 +631,6 @@ jobs:
             "$RUNNER_TEMP/stratum.tfplan" \
             "$RUNNER_TEMP/stratum-tf-outputs.json" \
             "$RUNNER_TEMP/stratum-migrate-logs.txt" \
+            "$RUNNER_TEMP/stratum-alertmanager-values.json" \
             "$RUNNER_TEMP/stratum-app-history.json" \
             "$RUNNER_TEMP/stratum-observability-history.json"

@@ -50,3 +50,30 @@ groups:
           severity: warning
         annotations:
           summary: "The outbox has not drained for 15 minutes"
+
+      - alert: Ingest5xxResponsesHigh
+        expr: sum(rate(ingest_requests_total{status="5xx"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The ingest API is returning more than 0.05 5xx responses per second"
+          runbook: "docs/deploy/github-oidc-deploy.md"
+
+      - alert: AuthOverloadedHigh
+        expr: sum(rate(auth_overloaded_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API-key lookups are saturated and rejecting requests with auth_overloaded"
+          runbook: "docs/deploy/github-oidc-deploy.md"
+
+      - alert: PublicCertificateExpirySoon
+        expr: (certmanager_certificate_expiration_timestamp_seconds - time()) < 14 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The public API TLS certificate expires in less than 14 days"
+          runbook: "docs/deploy/github-oidc-deploy.md"
