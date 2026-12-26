@@ -1,0 +1,46 @@
+name: Feature request
+description: Propose a new feature, API/contract change, or improvement for Stratum.
+title: "feat: "
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which area does this proposal affect?
+      options:
+        - Go Ingest API / Outbox Relay
+        - Python AI Worker / Sweeper / DLQ CLI
+        - PostgreSQL / Migrations
+        - Hybrid Search / Retrieval
+        - Contracts / ADRs / Docs
+        - Local Stack / Helm / Terraform / CI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement / use case
+      description: What problem does this solve, and who benefits from it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the desired behavior, including any HTTP, event, schema, or configuration changes.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any alternative approaches, trade-offs, or workarounds you considered.
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contributing
+      options:
+        - label: I'm willing to open a pull request for this.
+          required: false

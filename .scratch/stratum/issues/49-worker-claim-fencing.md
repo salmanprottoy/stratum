@@ -7,7 +7,9 @@ a document to `FAILED`, `PENDING`, or `INDEXED` (including chunk replacement).
 
 **Blocked by:** 45
 
-**Status:** ready-for-human
+**Status:** done
+
+**Merged:** PR #36 (`9c982a1`)
 
 **Context:** Identified by CodeRabbit on PR #31 (`feat/45-document-list-retry`).
 The existing row lock in `RetryDocumentWithOutbox` protects enqueue atomicity,
@@ -24,9 +26,13 @@ successor or tenant retry resets the document, the stale worker's unfenced
       require `WHERE tenant_id = $1 AND id = $2 AND claim_token = $3` (and
       `status = 'PROCESSING'`). `WorkerLoop` also passes `final_attempt` so
       exhausted retries fail fenced directly instead of releasing first.
+      Mid-flight deleted documents (`document_not_found`) dead-letter without
+      a fenced `fail()` update.
 - [x] `RetryDocumentWithOutbox` (Go) and `requeue` / `requeue_stale` (Python)
       clear `claim_token` so any in-flight stale worker write is rejected as a
       no-op without mutating chunks or document status.
 - [x] Regression tests (PostgreSQL integration + worker unit tests) reproduce
       the stale-worker-after-retry race and prove the stale write is ignored.
-- [ ] `make check` and CI `integration` pass.
+- [x] `make check` and CI `integration` pass (`make check`: Go `-race`,
+      Python 207 passed / 32 skipped, retrieval 18 OK, guardrails 471 OK;
+      PR #36 CI `51953112232` + CodeQL: 15/15 `SUCCESS`, `integration` 6m20s).

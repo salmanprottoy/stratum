@@ -1,11 +1,13 @@
 <!-- Use a conventional title, for example:
      feat(api): replay duplicate idempotency keys -->
 
-## Ticket
+## Issue or ticket
 
-- Ticket: [NN — title](https://github.com/salmanprottoy/stratum/blob/main/.scratch/stratum/issues/NN-slug.md)
-- Branch: `feat/NN-slug`
-- Acceptance: every ticket box is ticked, or the open ones are named.
+<!-- Link a GitHub issue (`Closes #123`) and/or a local ticket under `.scratch/stratum/issues/`. -->
+
+- Issue / Ticket:
+- Branch: `feat/NN-slug` (or descriptive branch name)
+- Acceptance: every acceptance criterion is met, or open items are called out.
 
 ## What changed
 
@@ -27,9 +29,12 @@
 
 ## Checks before merge
 
-- [ ] `make check` — vet, Go race tests, pytest and contract tests.
+- [ ] `make check` — vet, Go race tests, pytest, retrieval tests, guardrails and contract tests.
 - [ ] SQL, worker or broker changes: `make test-integration` (Docker required).
+- [ ] Service Bus changes: `make test-servicebus` (Docker required).
+- [ ] Retry or pipeline E2E changes: `make test-e2e` (Docker required).
 - [ ] Pipeline changes: `make up`, then `make smoke`.
+- [ ] Backup/restore or Terraform state changes: `make test-drill` (Docker and pinned Terraform required).
 - [ ] Latency or throughput changes: `make load` (k6 required).
 - [ ] Chart changes: `helm lint` and `helm template` pass for the kind values, and for the AKS values with `--set database.url=...`.
 - [ ] Infra changes: from `infra/terraform/azure` with Terraform 1.9+, `terraform fmt -check -recursive`, `terraform init -backend=false` and `terraform validate` pass.
@@ -40,9 +45,9 @@
 - [ ] `contracts/` is updated when an HTTP shape or an event changes.
 - [ ] An ADR is added or updated when a decision changes.
 - [ ] No secrets, no generated files, no debug prints and no commented-out code.
-- [ ] The ticket status is updated in `.scratch/stratum/issues/`.
-- [ ] No co-author trailer in any commit.
-- [ ] The pull request covers one ticket, not several.
+- [ ] Ticket status is updated if this PR closes a file in `.scratch/stratum/issues/`.
+- [ ] Clean commit messages with no `Co-Authored-By`, `Generated with`, or other AI/tool trailers.
+- [ ] The pull request covers one focused change, not several.
 
 ## Reviewer notes
 

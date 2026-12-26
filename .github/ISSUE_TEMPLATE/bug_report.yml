@@ -1,0 +1,82 @@
+name: Bug report
+description: Report a bug, regression, or unexpected behavior in Stratum.
+title: "fix: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For suspected security, credential, or
+        tenant-isolation vulnerabilities, please **do not** open a public issue.
+        Report them privately using
+        [SECURITY.md](https://github.com/salmanprottoy/stratum/blob/main/SECURITY.md).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Stratum is affected?
+      options:
+        - Go Ingest API / Outbox Relay
+        - Python AI Worker / Sweeper / DLQ CLI
+        - PostgreSQL / Migrations
+        - Hybrid Search / Retrieval
+        - Docker Compose / kind / Helm / Terraform
+        - CI / Docs / Other
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: A concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, requests, or test steps that reproduce the issue.
+      placeholder: |
+        1. Run `make up`
+        2. Send `POST /v1/documents ...`
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Docker, Go, Python/uv, Helm, or Terraform versions (if relevant).
+      placeholder: |
+        - OS:
+        - Commit / tag:
+        - Docker Compose:
+        - Go / Python (uv):
+        - Broker / storage backend:
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or traces
+      description: Paste relevant output. Remove any API keys, passwords, tokens, or tenant data before posting.
+      render: text
+  - type: checkboxes
+    id: not-security
+    attributes:
+      label: Pre-submit check
+      options:
+        - label: This is not a security, credential, or tenant-isolation vulnerability (those go to SECURITY.md).
+          required: true

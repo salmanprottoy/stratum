@@ -1,30 +1,46 @@
 # Stratum
 
+[![ci](https://github.com/salmanprottoy/stratum/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanprottoy/stratum/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/salmanprottoy/stratum/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/salmanprottoy/stratum/security/code-scanning)
+[![Release](https://img.shields.io/github/v/release/salmanprottoy/stratum)](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+
 Stratum is an event-driven, multi-tenant document ingestion and hybrid search
 backend. A Go API stores uploads and commits them with a transactional outbox.
 A Python worker extracts text, runs structured extraction, embeds the chunks,
 and writes them to PostgreSQL with pgvector. Everything runs locally on
 Redpanda, Azurite and pgvector for €0.
 
-**Status:** MVP acceptance is complete, including the tenant-scoped delete
-follow-up. `make check`, `make test-integration`, `make test-e2e` and
-`make smoke` pass. The GitHub
-`smoke` job is green on `main`. The 50-client k6 spike passed and is
-recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
+## Key features
+
+- **Strict tenant isolation:** SHA-256 API-key digests resolve one tenant per request; every query filters on `tenant_id`, and cross-tenant reads return `404`.
+- **Reliable transactional outbox:** Uploads, retries, and stale-lease resets commit document state and `document.uploaded.v1` events atomically, published with `FOR UPDATE SKIP LOCKED`.
+- **Hybrid RRF search:** PostgreSQL full-text search fused with `halfvec(1536)` pgvector cosine search (iterative HNSW scan) via Reciprocal Rank Fusion.
+- **Claim-fenced worker pipeline & DLQ:** Per-claim UUID fencing tokens prevent stale workers from overwriting newer claims or retries; an external stale-lease sweeper lets KEDA scale workers `0..N`; `stratum-dlq` supports both Kafka and native Azure Service Bus dead-letter queues.
+- **Shared per-tenant limits:** PostgreSQL-backed fixed-window rate limits, tenant-locked upload quotas, and monthly microdollar AI spend caps with pre-call reservations.
+- **Zero-cost local stack & cloud-ready IaC:** Full Docker Compose + observability stack, kind/KEDA manifests, Terraform (Azure AKS, VNet, private PostgreSQL with PgBouncer, private Blob, AGC Gateway API TLS + WAF), Helm charts, backup/restore drill, and GitHub OIDC deploy workflow.
+
+**Status:** MVP acceptance is complete, including tenant-scoped delete
+(ticket 30), paginated document listing and tenant retry (ticket 45, PR #31),
+claim-token worker fencing (ticket 49, PR #36), pre-cloud backend and AKS
+preflight hardening (tickets 46–47, PR #32–#33), and open-source doc sync
+(ticket 48, PR #34). `make check`, `make test-integration`, `make test-e2e`,
+`make test-drill`, and `make smoke` pass in GitHub Actions CI on `main`, and
+`CodeQL` is green. The 50-client k6 spike passed and is recorded in
+[`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
 The local kind/KEDA run (ticket 25: 1 to 5 to 1 worker pods across a
 42,559-iteration k6 spike with 0.00% failed requests) and retrieval quality
 tuning and baseline (ticket 35:
 [`docs/benchmarks/2026-12-11-retrieval-quality.md`](docs/benchmarks/2026-12-11-retrieval-quality.md),
 hybrid Hit@1 90.0%, MRR@10 0.950, nDCG@10 0.857; rerun after post-baseline
 text-search fixes) are done. Terraform apply, a live Service Bus run and AKS
-deployment remain open and gated on Azure credentials (ticket 34). Pre-cloud
-backend and AKS preflight hardening landed in tickets 46 and 47 (PR #32 and
-PR #33). A manual GitHub OIDC deploy workflow now exists; it also
-deploys the AKS observability stack. The chart adds an Application Gateway for
-Containers (AGC) Gateway API TLS ingress with WAF, and Terraform uses private
-PostgreSQL and Blob access with a General Purpose, zone-redundant PostgreSQL
-server. The external and private-access changes are not deployed or
-live-verified; see tickets 34 and 41. The workflow has not run against Azure.
+deployment remain open and gated on Azure credentials (ticket 34). The manual
+GitHub OIDC deploy workflow (ticket 38), AKS observability stack (ticket 39),
+AGC Gateway API TLS ingress with WAF and private PostgreSQL/Blob access
+(ticket 41), opt-in edge diagnostics (ticket 44), and AKS preflight hardening
+(ticket 47) have not been run against Azure yet.
 See [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
 
 **Release:** [v0.1.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
@@ -418,6 +434,30 @@ see section 10.2 of
 - Tenant limits use deployment-wide defaults. Per-tenant overrides are future
   work, and a crash after an AI spend reservation can keep the conservative
   estimate charged until the month ends (never allowing overspend).
+
+## Project structure
+
+```text
+services/ingest-api/   Go API, outbox relay, migrate and seed binaries (hexagonal layout)
+services/ai-worker/    Python async worker, stale-lease sweeper and stratum-dlq CLI
+migrations/            Reversible PostgreSQL + pgvector SQL migrations (0001-0006)
+contracts/             OpenAPI 3.1 spec and versioned JSON event schemas
+infra/                 Docker Compose, Service Bus emulator, kind/KEDA, Helm charts, Terraform
+loadtests/             k6 ingestion spike and hybrid-search retrieval eval harness
+scripts/               Smoke test, backup/restore drill, OIDC bootstrap and CI guardrails
+docs/                  MVP scope, ADRs, benchmarks, deploy runbooks and tenant-limits guide
+.scratch/stratum/      Internal numbered roadmap tickets (01-49)
+```
+
+## Contributing & community
+
+Contributions, bug reports, and feature ideas are welcome!
+
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for local setup, test-first workflow, and PR guidelines.
+- Report a bug via [Bug report](https://github.com/salmanprottoy/stratum/issues/new?template=bug_report.yml) or suggest a change via [Feature request](https://github.com/salmanprottoy/stratum/issues/new?template=feature_request.yml).
+- Follow our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+- Report security, credential, or tenant-isolation vulnerabilities privately via [`SECURITY.md`](SECURITY.md).
+- Explore the domain model and invariants in [`CONTEXT.md`](CONTEXT.md) and architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## License
 
