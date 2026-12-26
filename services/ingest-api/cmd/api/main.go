@@ -24,7 +24,7 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
-	cfg, err := config.Load()
+	cfg, err := config.LoadAPI()
 	if err != nil {
 		logger.Error("configuration", "error", err)
 		os.Exit(1)
@@ -126,7 +126,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("ingest api listening", "addr", cfg.HTTPAddr, "broker", cfg.BrokerBackend)
+		logger.Info("ingest api listening", "addr", cfg.HTTPAddr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

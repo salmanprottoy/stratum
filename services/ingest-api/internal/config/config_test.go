@@ -199,3 +199,17 @@ func TestLoadRejectsNonPositiveUploadLimit(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 }
+
+func TestLoadAPIDoesNotRequireBrokerEnvVars(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/stratum")
+	t.Setenv("BROKER_BACKEND", "servicebus")
+	t.Setenv("SERVICEBUS_FQDN", "")
+	t.Setenv("KAFKA_BROKERS", "")
+	t.Setenv("STORAGE_BACKEND", "azurite")
+	t.Setenv("STORAGE_CONNECTION_STRING", "UseDevelopmentStorage=true")
+	t.Setenv("EMBEDDING_PROVIDER", "fake")
+
+	if _, err := config.LoadAPI(); err != nil {
+		t.Fatalf("LoadAPI should not require broker settings: %v", err)
+	}
+}

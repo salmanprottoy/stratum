@@ -34,6 +34,13 @@ def _token_count(value: object) -> int | None:
         return None
 
 
+def _is_permanent_http_status(exc: httpx.HTTPError) -> bool:
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    status = exc.response.status_code
+    return 400 <= status < 500 and status not in {408, 429}
+
+
 def _request_may_have_billed(exc: httpx.HTTPError) -> bool:
     if isinstance(
         exc,
@@ -173,6 +180,8 @@ class OpenAIEmbedder:
                     )
                     response.raise_for_status()
                 except httpx.HTTPError as exc:
+                    if _is_permanent_http_status(exc):
+                        raise PermanentError("embedding_rejected", str(exc)) from exc
                     if _request_may_have_billed(exc):
                         paid_unknown = True
                     last = exc
@@ -323,6 +332,8 @@ class OpenAIMetadataExtractor:
                     )
                     response.raise_for_status()
                 except httpx.HTTPError as exc:
+                    if _is_permanent_http_status(exc):
+                        raise PermanentError("llm_rejected", str(exc)) from exc
                     if _request_may_have_billed(exc):
                         paid_unknown = True
                     last_error = exc

@@ -82,7 +82,7 @@ async def test_entrypoint_starts_and_closes_the_repository(monkeypatch) -> None:
         return repo
 
     monkeypatch.setattr(
-        sweeper.Settings, "from_env", classmethod(lambda cls: settings)
+        sweeper.SweeperSettings, "from_env", classmethod(lambda cls: settings)
     )
     monkeypatch.setattr(sweeper.Repository, "connect", classmethod(fake_connect))
 

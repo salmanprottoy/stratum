@@ -74,6 +74,31 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+// LoadAPI validates everything the HTTP API needs without requiring unused
+// broker settings.
+func LoadAPI() (Config, error) {
+	cfg, err := fromEnv()
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadLimitEnv(); err != nil {
+		return Config{}, err
+	}
+	if cfg.DatabaseURL == "" {
+		return Config{}, errors.New("DATABASE_URL is required")
+	}
+	if err := cfg.validateStorage(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.validateEmbedding(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.validateLimits(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
 // LoadRelay validates only the database and broker settings. The relay never
 // touches blob storage or an embedding provider, so a relay-only deployment
 // must not fail because those variables are absent.

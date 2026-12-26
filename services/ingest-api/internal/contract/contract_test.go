@@ -51,6 +51,18 @@ func TestOpenAPISpecLoadsAndValidates(t *testing.T) {
 	if _, ok := doc.Components.SecuritySchemes["ApiKeyAuth"]; !ok {
 		t.Fatal("ApiKeyAuth security scheme is missing")
 	}
+	if _, ok := doc.Components.SecuritySchemes["BearerAuth"]; !ok {
+		t.Fatal("BearerAuth security scheme is missing")
+	}
+	getDoc := doc.Paths.Find("/v1/documents/{id}").Get
+	if getDoc == nil {
+		t.Fatal("GET /v1/documents/{id} is missing")
+	}
+	for _, status := range []int{200, 400, 401, 404, 429, 500} {
+		if getDoc.Responses.Status(status) == nil {
+			t.Errorf("GET /v1/documents/{id} is missing the %d response", status)
+		}
+	}
 	for _, path := range []string{
 		"/v1/documents",
 		"/v1/documents/{id}",
@@ -107,6 +119,15 @@ func TestOpenAPIDocumentsListAndRetryContract(t *testing.T) {
 		if retry.Responses.Status(status) == nil {
 			t.Errorf("POST /v1/documents/{id}/retry is missing the %d response", status)
 		}
+	}
+	retryParams := map[string]bool{}
+	for _, param := range retry.Parameters {
+		if param.Value != nil {
+			retryParams[param.Value.In+":"+param.Value.Name] = true
+		}
+	}
+	if !retryParams["header:X-Correlation-ID"] {
+		t.Error("POST /v1/documents/{id}/retry is missing header parameter X-Correlation-ID")
 	}
 	for _, schema := range []string{"DocumentList", "RetryAccepted"} {
 		if doc.Components.Schemas[schema] == nil {

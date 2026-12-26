@@ -5,7 +5,7 @@ import contextlib
 import logging
 import signal
 
-from .config import Settings
+from .config import SweeperSettings
 from .repository import Repository
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ async def amain() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    settings = Settings.from_env()
+    settings = SweeperSettings.from_env()
     repo = await Repository.connect(settings.database_url, settings.claim_lease_seconds)
     task = asyncio.create_task(
         run_sweeper(repo, settings.lease_sweep_seconds, settings.lease_sweep_batch)
