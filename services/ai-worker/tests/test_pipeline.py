@@ -582,3 +582,28 @@ def test_final_attempt_in_progress_still_returns_document_busy() -> None:
     assert outcome.action == "retry"
     assert outcome.error_code == "document_busy"
     assert repo.failed == []
+
+
+def test_document_deleted_before_complete_dead_letters_without_failing_row() -> None:
+    class DeletedOnCompleteRepo(FakeRepo):
+        async def complete(self, document_id, tenant_id, chunks, metadata, claim_token):
+            raise PermanentError("document_not_found")
+
+    repo = DeletedOnCompleteRepo(fail_ok=False)
+    metrics = RecordingMetrics()
+    pipeline = Pipeline(
+        repo=repo,
+        blobs=FakeBlobs(b"invoice text"),
+        extractor=FakeExtractor(),
+        embedder=FakeEmbedder(),
+        metadata=FakeMetadata(),
+        chunk_size=100,
+        chunk_overlap=10,
+        metrics=metrics,
+    )
+    outcome = asyncio.run(pipeline.handle(make_event(b"invoice text")))
+
+    assert outcome.action == "dead_letter"
+    assert outcome.error_code == "document_not_found"
+    assert repo.failed_tokens == []
+    assert metrics.failed_codes == ["document_not_found"]

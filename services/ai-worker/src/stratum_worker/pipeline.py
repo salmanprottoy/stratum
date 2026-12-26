@@ -174,9 +174,10 @@ class Pipeline:
                     return ACK
                 return Outcome("retry", exc.code, claim_token=claim_token)
             logger.warning("permanent failure", extra={"code": exc.code, "document_id": str(event.document_id)})
-            failed = await self._mark_failed(event, exc.code, claim_token)
-            if not failed:
-                return ACK
+            if exc.code != "document_not_found":
+                failed = await self._mark_failed(event, exc.code, claim_token)
+                if not failed:
+                    return ACK
             if self.metrics:
                 self.metrics.failed(exc.code)
             return Outcome("dead_letter", exc.code)
