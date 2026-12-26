@@ -1,0 +1,272 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: validate release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      major_minor: ${{ steps.check.outputs.major_minor }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+      is_latest: ${{ steps.check.outputs.is_latest }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag and determine latest pointer
+        id: check
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          sha = os.environ["COMMIT_SHA"][:7]
+          m = re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?", tag)
+          if not m:
+              raise SystemExit(f"::error::Tag {tag!r} is not a valid semver vX.Y.Z[-prerelease] tag")
+
+          major, minor, patch, pre = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+          is_pre = pre is not None
+          is_latest = False
+
+          if not is_pre:
+              out = subprocess.check_output(["git", "tag", "-l", "v*"], text=True)
+              highest = (major, minor, patch)
+              for line in out.splitlines():
+                  other = re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", line.strip())
+                  if other:
+                      ver = (int(other.group(1)), int(other.group(2)), int(other.group(3)))
+                      if ver > highest:
+                          highest = ver
+              is_latest = (major, minor, patch) >= highest
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={major}.{minor}.{patch}{('-' + pre) if is_pre else ''}\n")
+              fh.write(f"major_minor={major}.{minor}\n")
+              fh.write(f"is_prerelease={'true' if is_pre else 'false'}\n")
+              fh.write(f"is_latest={'true' if is_latest else 'false'}\n")
+              fh.write(f"short_sha={sha}\n")
+          print(f"Validated {tag}: is_prerelease={is_pre} is_latest={is_latest}")
+          PY
+
+  publish-images:
+    name: scan & push ${{ matrix.name }} (${{ matrix.arch }})
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: stratum-ingest-api
+            dockerfile: services/ingest-api/Dockerfile
+            arch: amd64
+            platform: linux/amd64
+          - name: stratum-ingest-api
+            dockerfile: services/ingest-api/Dockerfile
+            arch: arm64
+            platform: linux/arm64
+          - name: stratum-ai-worker
+            dockerfile: services/ai-worker/Dockerfile
+            arch: amd64
+            platform: linux/amd64
+          - name: stratum-ai-worker
+            dockerfile: services/ai-worker/Dockerfile
+            arch: arm64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build single-platform image archive
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          load: false
+          push: false
+          tags: local-scan-${{ matrix.name }}-${{ matrix.arch }}:ci
+          outputs: type=docker,dest=/tmp/image.tar
+          cache-from: type=gha,scope=${{ matrix.name }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.name }}-${{ matrix.arch }},mode=max
+
+      - name: Trivy scan (blocking on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: /tmp/image.tar
+          format: table
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL
+          exit-code: '1'
+
+      - name: Trivy scan (informational HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: /tmp/image.tar
+          format: table
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH
+          exit-code: '0'
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push exact scanned image archive
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE_NAME: ${{ matrix.name }}
+          ARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          owner_lc="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          local_tag="local-scan-${IMAGE_NAME}-${ARCH}:ci"
+          remote_tag="ghcr.io/${owner_lc}/${IMAGE_NAME}:${RELEASE_TAG}-${ARCH}"
+          docker load -i /tmp/image.tar
+          docker tag "$local_tag" "$remote_tag"
+          docker push "$remote_tag"
+          rm -f /tmp/image.tar
+
+  create-manifest:
+    name: publish manifest ${{ matrix.name }}
+    needs: [preflight, publish-images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: stratum-ingest-api
+          - name: stratum-ai-worker
+    steps:
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble multi-arch manifest list
+        id: manifest
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE_NAME: ${{ matrix.name }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          MAJOR_MINOR: ${{ needs.preflight.outputs.major_minor }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          IS_LATEST: ${{ needs.preflight.outputs.is_latest }}
+          SHORT_SHA: ${{ needs.preflight.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          owner_lc="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          repo="ghcr.io/${owner_lc}/${IMAGE_NAME}"
+          tags=(
+            "--tag" "${repo}:${RELEASE_TAG}"
+            "--tag" "${repo}:${VERSION}"
+            "--tag" "${repo}:sha-${SHORT_SHA}"
+          )
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            tags+=("--tag" "${repo}:${MAJOR_MINOR}")
+          fi
+          if [ "$IS_LATEST" = "true" ]; then
+            tags+=("--tag" "${repo}:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "${repo}:${RELEASE_TAG}-amd64" \
+            "${repo}:${RELEASE_TAG}-arm64"
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${repo}:${RELEASE_TAG}" | tr -d '"')"
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ steps.manifest.outputs.repo }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  create-release:
+    name: create GitHub release
+    needs: [preflight, create-manifest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IS_LATEST: ${{ needs.preflight.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Tag $RELEASE_TAG is not a valid semver vX.Y.Z tag"
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping creation."
+            exit 0
+          fi
+          args=("$RELEASE_TAG" "--verify-tag" "--title" "Stratum $RELEASE_TAG")
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=("--prerelease" "--latest=false")
+          elif [ "$IS_LATEST" = "true" ]; then
+            args+=("--latest")
+          else
+            args+=("--latest=false")
+          fi
+          notes_file="docs/releases/${RELEASE_TAG}-notes.md"
+          if [ -f "$notes_file" ]; then
+            args+=("--notes-file" "$notes_file")
+          else
+            args+=("--generate-notes")
+          fi
+          gh release create "${args[@]}"
