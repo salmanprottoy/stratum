@@ -39,7 +39,7 @@ Keep all limit state in PostgreSQL.
   reservation charged because usage is unknown. A permanent provider error
   also keeps the reservation charged. The worker marks a document `FAILED` with
   `ai_spend_cap_exceeded` and dead-letters its event; after the budget is
-  restored, a resubmitted Service Bus message or Kafka DLQ replay can reclaim
+  restored, a DLQ replay with `stratum-dlq` (Kafka or Service Bus) can reclaim
   that cap-failed document. Search returns `429` with the same code.
 
 Pricing is configured per million tokens for embeddings and LLM input/output.
