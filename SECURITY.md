@@ -2,9 +2,16 @@
 
 ## Reporting
 
-Report vulnerabilities privately to the maintainers. Do not open a public issue
-for a suspected tenant-isolation or credential problem. Include the affected
-endpoint, a reproduction, and the impact.
+Report vulnerabilities privately to the maintainers — **do not** open a public
+issue for a suspected tenant-isolation, authentication, or credential problem.
+
+- **Preferred:** Open a
+  [GitHub Private Security Advisory](https://github.com/salmanprottoy/stratum/security/advisories/new).
+- **Email:** Contact `salman.prottoy@gmail.com`.
+
+Please include the affected endpoint or component, minimal reproduction steps,
+and expected impact. We aim to acknowledge reports within 3 business days and
+share a remediation timeline once confirmed.
 
 ## Tenant isolation
 
@@ -72,13 +79,14 @@ endpoint, a reproduction, and the impact.
   A smoke failure does not guarantee the previous release was restored. The seed key is passed through
   the smoke step environment and is not echoed, but `scripts/smoke.sh` puts it
   in `curl -H` arguments, so it is visible in the runner process list during
-  that step. The workflow also writes it to the mode-0600 values overlay at
-  `$RUNNER_TEMP/stratum-aks-values.json` (removed by the final `Clean up runner
-  secret files` step), passes the overlay to Helm with `-f`, which stores the
-  values in the Helm release Secret, and puts the key in the seed Job command.
-  Restrict access to the namespace and Helm release Secret, and delete the seed
-  Job after every deployment, including upgrades; Helm deletes it only before
-  the next hook run.
+  that step. The workflow also writes `SEED_API_KEY` to the mode-0600 values
+  overlay at `$RUNNER_TEMP/stratum-aks-values.json` (removed by the final
+  `Clean up runner secret files` step) and passes it to Helm with `-f`, which
+  stores the values in the Helm release Secret. As of ticket 47, the seed Job
+  reads `SEED_API_KEY` via `secretKeyRef` from a dedicated `*-seed-env`
+  post-install/post-upgrade hook Secret (not CLI arguments and not the shared
+  runtime Secret) and deletes that hook Secret on hook success. Restrict access
+  to the namespace and Helm release Secret.
 - The deploy principal gets `AcrPush` on the registry and
   `Azure Kubernetes Service RBAC Cluster Admin` on the cluster. The bootstrap
   gives it `Contributor` and `User Access Administrator` on the deploy scope
