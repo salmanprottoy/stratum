@@ -1,0 +1,31 @@
+# 49: Fence AI worker state writes with claim ownership tokens
+
+**What to build:** Add a monotonic claim token/epoch (or fencing UUID) on
+`documents` so a superseded AI worker cannot overwrite a newer claim, tenant
+retry (`POST /v1/documents/{id}/retry`), or operator replay when transitioning
+a document to `FAILED`, `PENDING`, or `INDEXED` (including chunk replacement).
+
+**Blocked by:** 45
+
+**Status:** ready-for-agent
+
+**Context:** Identified by CodeRabbit on PR #31 (`feat/45-document-list-retry`).
+The existing row lock in `RetryDocumentWithOutbox` protects enqueue atomicity,
+not subsequent processing ownership. If a worker outlives its lease and a
+successor or tenant retry resets the document, the stale worker's unfenced
+`UPDATE` can still mark the row `FAILED` or replace indexed chunks.
+
+**Acceptance criteria:**
+
+- [ ] Reversible migration adds a claim-ownership column on `documents`
+      (non-blocking / safe for active deployments).
+- [ ] `claim()` in the Python worker issues a fresh claim token and returns it
+      to the pipeline; `complete()`, `mark_failed()`, and lease release/reset
+      require `WHERE tenant_id = $1 AND id = $2 AND claim_token = $3` (and
+      `status = 'PROCESSING'`).
+- [ ] `RetryDocumentWithOutbox` (Go) and `requeue` / `requeue_stale` (Python)
+      clear or advance `claim_token` so any in-flight stale worker write is
+      rejected as a no-op without mutating chunks or document status.
+- [ ] Regression tests (PostgreSQL integration + worker unit tests) reproduce
+      the stale-worker-after-retry race and prove the stale write is ignored.
+- [ ] `make check` and CI `integration` pass.
