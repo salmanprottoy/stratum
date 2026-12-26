@@ -213,3 +213,73 @@ async def test_messages_dead_letters_an_invalid_body() -> None:
     assert receiver.dead == [(message, "invalid_event")]
     assert receiver.completed == []
     assert receiver.abandoned == []
+
+
+class FakeRenewer:
+    def __init__(self) -> None:
+        self.registered: list[tuple[object, object, float | None]] = []
+        self.closed = False
+
+    def register(
+        self,
+        receiver,
+        renewable,
+        max_lock_renewal_duration: float | None = None,
+    ) -> None:
+        self.registered.append((receiver, renewable, max_lock_renewal_duration))
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_messages_registers_auto_lock_renewer_for_each_delivery() -> None:
+    broker, _, receiver, _ = broker_with_fakes()
+    renewer = FakeRenewer()
+    broker._renewer = renewer
+    message = FakeMessage()
+    receiver.batches = [[message]]
+
+    stream = broker.messages()
+    delivery = await anext(stream)
+    await delivery.ack()
+    await stream.aclose()
+
+    assert len(renewer.registered) == 1
+    got_receiver, got_message, max_duration = renewer.registered[0]
+    assert got_receiver is receiver
+    assert got_message is message
+    assert max_duration is not None and max_duration >= 600
+
+
+async def test_messages_retry_honors_delay_before_abandoning(monkeypatch) -> None:
+    import stratum_worker.consumer as consumer
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(consumer.asyncio, "sleep", fake_sleep)
+    broker, _, receiver, events = broker_with_fakes()
+    message = FakeMessage()
+    receiver.batches = [[message]]
+
+    stream = broker.messages()
+    delivery = await anext(stream)
+    await delivery.retry(2, 2.5)
+    await stream.aclose()
+
+    assert sleeps == [2.5]
+    assert receiver.abandoned == [message]
+    assert [event[0] for event in events] == ["abandon"]
+
+
+async def test_stop_closes_auto_lock_renewer() -> None:
+    broker = ServiceBusBroker("example.servicebus.windows.net", "documents")
+    renewer = FakeRenewer()
+    broker._renewer = renewer
+
+    await broker.stop()
+
+    assert renewer.closed is True
+    assert broker._renewer is None

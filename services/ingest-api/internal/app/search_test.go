@@ -147,13 +147,16 @@ func TestFuseHonoursLimit(t *testing.T) {
 func TestSearchValidatesInput(t *testing.T) {
 	s := &app.Search{Repo: testutil.NewFakeRepo(), Embedder: &embed.Fake{Dim: 8}}
 	tenantID := uuid.New()
+	zero := 0
+	tooHigh := 51
 
 	cases := []struct {
 		name string
 		req  app.SearchRequest
 	}{
 		{"empty query", app.SearchRequest{Query: "   "}},
-		{"limit too high", app.SearchRequest{Query: "x", Limit: 51}},
+		{"explicit zero limit", app.SearchRequest{Query: "x", Limit: &zero}},
+		{"limit too high", app.SearchRequest{Query: "x", Limit: &tooHigh}},
 		{"bad mode", app.SearchRequest{Query: "x", Mode: "semantic"}},
 	}
 	for _, tc := range cases {

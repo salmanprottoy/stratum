@@ -29,6 +29,11 @@ var (
 	ErrInvalid = errors.New("invalid request")
 	// ErrNotFailed means a document is not in the FAILED state that retry requires.
 	ErrNotFailed = errors.New("document is not FAILED")
+	// ErrProviderPermanent marks a provider failure that retrying cannot fix.
+	// The provider may already have billed the call, so spend reservations stay charged.
+	ErrProviderPermanent = errors.New("permanent provider failure")
+	// ErrProviderUnknownUsage marks a provider failure whose billing usage is unknown.
+	ErrProviderUnknownUsage = errors.New("provider usage unknown")
 )
 
 // UploadQuota limits the documents and bytes one tenant may store. A zero

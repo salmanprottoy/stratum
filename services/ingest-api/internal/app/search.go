@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -10,7 +11,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
-	"github.com/stratum-project/stratum/services/ingest-api/internal/embed"
 )
 
 // SearchMode selects which retrieval arms run.
@@ -42,9 +42,10 @@ const (
 )
 
 // SearchRequest is one POST /v1/search body.
+// A nil Limit selects the default of 10; an explicit 0 is rejected as invalid.
 type SearchRequest struct {
 	Query string
-	Limit int
+	Limit *int
 	Mode  SearchMode
 }
 
@@ -67,10 +68,11 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 	if len(req.Query) > 2000 {
 		return nil, fmt.Errorf("%w: query is longer than 2000 characters", domain.ErrInvalid)
 	}
-	if req.Limit == 0 {
-		req.Limit = defaultLimit
+	limit := defaultLimit
+	if req.Limit != nil {
+		limit = *req.Limit
 	}
-	if req.Limit < 1 || req.Limit > maxLimit {
+	if limit < 1 || limit > maxLimit {
 		return nil, fmt.Errorf("%w: limit must be between 1 and %d", domain.ErrInvalid, maxLimit)
 	}
 	switch req.Mode {
@@ -81,7 +83,7 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 		return nil, fmt.Errorf("%w: mode must be hybrid, vector or text", domain.ErrInvalid)
 	}
 
-	candidate := req.Limit * 4
+	candidate := limit * 4
 	if candidate < 20 {
 		candidate = 20
 	}
@@ -138,7 +140,7 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 		if embedErr != nil {
 			if reserved > 0 {
 				actual := int64(0)
-				if embed.IsPermanent(embedErr) || embed.IsUnknownUsage(embedErr) {
+				if errors.Is(embedErr, domain.ErrProviderPermanent) || errors.Is(embedErr, domain.ErrProviderUnknownUsage) {
 					actual = reserved
 				} else if usedTokens > 0 {
 					actual = tokenCostMicros(usedTokens, price)
@@ -177,7 +179,7 @@ func (s *Search) Query(ctx context.Context, tenantID uuid.UUID, req SearchReques
 		}
 	}
 
-	return Fuse(vectorHits, textHits, req.Limit), nil
+	return Fuse(vectorHits, textHits, limit), nil
 }
 
 func (s *Search) settleSpend(ctx context.Context, tenantID uuid.UUID, periodStart time.Time, reserved, actual int64) error {

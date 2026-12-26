@@ -240,13 +240,13 @@ class Repository:
                     limit,
                 )
                 for row in rows:
+                    event_id = uuid4()
                     event = {
-                        "event_id": str(uuid4()),
+                        "event_id": str(event_id),
                         "event_type": EVENT_TYPE,
                         "schema_version": SCHEMA_VERSION,
                         "tenant_id": str(row["tenant_id"]),
                         "correlation_id": f"lease-sweep:{row['id']}",
-                        "traceparent": None,
                         "occurred_at": datetime.now(timezone.utc).isoformat(),
                         "payload": {
                             "document_id": str(row["id"]),
@@ -272,9 +272,10 @@ class Repository:
                     await connection.execute(
                         """
                         INSERT INTO outbox_events
-                            (tenant_id, event_type, correlation_id, trace_parent, payload)
-                        VALUES ($1, $2, $3, $4, $5::jsonb)
+                            (id, tenant_id, event_type, correlation_id, trace_parent, payload)
+                        VALUES ($1, $2, $3, $4, $5, $6::jsonb)
                         """,
+                        event_id,
                         row["tenant_id"],
                         EVENT_TYPE,
                         event["correlation_id"],

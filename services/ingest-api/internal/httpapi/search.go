@@ -15,7 +15,7 @@ import (
 
 type searchRequest struct {
 	Query string `json:"query"`
-	Limit int    `json:"limit"`
+	Limit *int   `json:"limit"`
 	Mode  string `json:"mode"`
 }
 

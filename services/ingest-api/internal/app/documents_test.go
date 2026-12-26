@@ -263,6 +263,31 @@ func TestUploadSanitizesPathTraversalInFilename(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsFilenameLongerThan512Runes(t *testing.T) {
+	docs, repo, blobs := newDocuments(t)
+	cmd := command(uuid.New(), "data")
+	cmd.Filename = strings.Repeat("é", 513)
+
+	_, _, err := docs.Upload(context.Background(), cmd)
+	if !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("err = %v, want ErrInvalid", err)
+	}
+	if len(repo.Documents) != 0 || len(repo.Outbox) != 0 || blobs.ObjectCount() != 0 {
+		t.Fatalf("expected no document, outbox event or blob; got docs=%d outbox=%d blobs=%d",
+			len(repo.Documents), len(repo.Outbox), blobs.ObjectCount())
+	}
+}
+
+func TestUploadAcceptsFilenameOf512Runes(t *testing.T) {
+	docs, _, _ := newDocuments(t)
+	cmd := command(uuid.New(), "data")
+	cmd.Filename = strings.Repeat("é", 512)
+
+	if _, _, err := docs.Upload(context.Background(), cmd); err != nil {
+		t.Fatalf("Upload 512-rune filename: %v", err)
+	}
+}
+
 func TestDeleteRemovesDocumentAndBlob(t *testing.T) {
 	docs, repo, blobs := newDocuments(t)
 	doc, _, err := docs.Upload(context.Background(), command(uuid.New(), "data"))
