@@ -224,6 +224,7 @@ multiple sweepers from taking the same row.
 make check             # vet, go test -race, pytest, contract tests
 make test-servicebus   # Service Bus emulator, DLQ admin and replay tests (with PostgreSQL)
 make test-integration  # migrations up/down, repository, real relay, Service Bus and PgBouncer searches
+make test-e2e          # retry end-to-end tests with real API, relay, worker and Azurite
 make test-drill        # PostgreSQL dump/restore, Blob restore and Terraform state version recovery drill
 ```
 
@@ -245,6 +246,14 @@ accepts the Microsoft EULA in the `test` profile.
 against throwaway PostgreSQL 17 and Azurite containers plus a local Terraform
 state fixture. It needs Docker, Go, `uv` and the Terraform version pinned in
 `.terraform-version`; it needs no Azure credentials.
+
+`make test-e2e` runs the `worker-test` suite against real PostgreSQL,
+Redpanda and Azurite. In addition to direct worker retry and DLQ tests, it
+starts the real API and relay binaries and the real worker process, stages a
+valid document as `FAILED`, calls `POST /v1/documents/{id}/retry`, and waits
+for the relay and worker to restore the document to `INDEXED` with a chunk
+that search can find. The same suite runs at the end of
+`make test-integration` and in the CI integration job.
 
 The unit suites use real Go code with in-memory adapters. Mocks are limited to
 the LLM/embedding provider and the broker. Integration tests run against the

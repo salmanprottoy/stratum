@@ -17,7 +17,7 @@ help:
 	@echo "  make test-servicebus  run the Service Bus emulator and DLQ replay tests"
 	@echo "  make test-integration go/pytest integration suites against compose"
 	@echo "  make test-drill      run the PostgreSQL, Blob and Terraform state backup/restore drill"
-	@echo "  make test-e2e        run the worker retry end-to-end test in Docker"
+	@echo "  make test-e2e        run the retry end-to-end tests in Docker"
 	@echo "  make dlq-list         list one DLQ page (LIMIT=N, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make dlq-replay ALL=1  replay the whole DLQ (DOCUMENT=<id>, DRY=1, AFTER=cursor, TIMEOUT=s)"
 	@echo "  make smoke            upload -> INDEXED -> search -> trace on a running stack"
@@ -110,7 +110,7 @@ test-drill:
 	uv run --project services/ai-worker python scripts/drill/backup_restore_drill.py $(DRILL_ARGS)
 
 test-e2e:
-	$(COMPOSE) up -d postgres redpanda redpanda-init
+	$(COMPOSE) up -d postgres redpanda redpanda-init azurite
 	@$(COMPOSE) exec -T postgres psql -U stratum -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='stratum_test'" | grep -q 1 || $(COMPOSE) exec -T postgres createdb -U stratum stratum_test
 	$(COMPOSE) run --rm -e DATABASE_URL="$(TEST_DB_DOCKER)" migrate
 	$(COMPOSE) --profile test run --rm --build worker-test
