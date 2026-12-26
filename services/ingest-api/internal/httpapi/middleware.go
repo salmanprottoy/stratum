@@ -176,6 +176,9 @@ func (s *Server) authenticate(slots chan struct{}) func(http.Handler) http.Handl
 					return
 				}
 				if errors.Is(err, errAuthBusy) {
+					if s.Metrics != nil && s.Metrics.AuthOverloaded != nil {
+						s.Metrics.AuthOverloaded.Inc()
+					}
 					w.Header().Set("Retry-After", "1")
 					writeProblem(w, http.StatusTooManyRequests, "auth_overloaded", "Authentication overloaded", "Too many authentication checks are waiting. Retry shortly.")
 					return

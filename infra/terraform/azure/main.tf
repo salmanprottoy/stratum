@@ -300,6 +300,43 @@ resource "azurerm_application_load_balancer_security_policy" "main" {
 }
 
 # ---------------------------------------------------------------------------
+# Optional public edge diagnostics (ticket 44): AGC access and WAF firewall
+# logs in a Log Analytics workspace. Off by default to control cost.
+# ---------------------------------------------------------------------------
+
+resource "azurerm_log_analytics_workspace" "edge" {
+  count = var.enable_edge_diagnostics ? 1 : 0
+
+  name                = "log-${local.base}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  sku                 = "PerGB2018"
+  retention_in_days   = var.edge_diagnostics_retention_days
+  daily_quota_gb      = var.edge_diagnostics_daily_quota_gb
+  tags                = local.tags
+}
+
+# AGC emits access logs and WAF firewall logs as resource logs on the traffic
+# controller. Microsoft publishes no supported log categories for the WAF
+# policy resource, so do not target azurerm_web_application_firewall_policy.
+resource "azurerm_monitor_diagnostic_setting" "edge" {
+  count = var.enable_edge_diagnostics ? 1 : 0
+
+  name                           = "diag-edge-${local.base}"
+  target_resource_id             = azurerm_application_load_balancer.main.id
+  log_analytics_workspace_id     = azurerm_log_analytics_workspace.edge[0].id
+  log_analytics_destination_type = "Dedicated"
+
+  enabled_log {
+    category = "TrafficControllerAccessLog"
+  }
+
+  enabled_log {
+    category = "TrafficControllerFirewallLog"
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Service Bus: native DLQ, max delivery count 3
 # ---------------------------------------------------------------------------
 

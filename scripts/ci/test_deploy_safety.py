@@ -2005,6 +2005,17 @@ class WorkflowSafetyTest(unittest.TestCase):
         errors = check_deploy_safety.check_workflow_text(text)
         self.assertTrue(any("runner" in error.lower() or "clean" in error.lower() for error in errors), errors)
 
+    def test_workflow_removes_alertmanager_webhook_values(self) -> None:
+        line = '            "$RUNNER_TEMP/stratum-alertmanager-values.json"'
+        self.assertIn(line, read(WORKFLOW))
+        text = read(WORKFLOW).replace(line + " \\\n", "", 1)
+        self.assertNotEqual(text, read(WORKFLOW))
+        errors = check_deploy_safety.check_workflow_text(text)
+        self.assertTrue(
+            any("alertmanager" in error and "remove" in error for error in errors),
+            errors,
+        )
+
     def test_workflow_cleanup_runs_after_rollback(self) -> None:
         text = read(WORKFLOW)
         cleanup_start = text.index("      - name: Clean up runner secret files")

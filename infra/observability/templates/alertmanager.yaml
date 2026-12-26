@@ -19,7 +19,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: alertmanager
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmaps.yaml") . | sha256sum }}
+        checksum/config: {{ include (print $.Template.BasePath "/alertmanager-secret.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -69,8 +69,8 @@ spec:
               mountPath: /tmp
       volumes:
         - name: config
-          configMap:
-            name: alertmanager-config
+          secret:
+            secretName: alertmanager-config
         - name: data
           emptyDir: {}
         - name: tmp

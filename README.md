@@ -112,20 +112,25 @@ upgrade before smoke. The workflow has not run against Azure yet. The manual bre
 [`docs/deploy/aks-servicebus-runbook.md`](docs/deploy/aks-servicebus-runbook.md).
 
 The observability chart in `infra/observability` deploys the OpenTelemetry
-collector, Jaeger, Prometheus with the SLO rules from `alerts.yaml`,
-Alertmanager, and Grafana with the `Stratum pipeline` dashboard. The collector
-Service is `otel-collector.observability.svc.cluster.local:4317`, which matches
+collector, Jaeger, Prometheus with the SLO and public edge rules from
+`alerts.yaml`, Alertmanager, and Grafana with the `Stratum pipeline` dashboard.
+The rules add 5xx, `auth_overloaded_total` and certificate-expiry alerts, and
+Prometheus scrapes cert-manager metrics on port 9402. The collector Service is
+`otel-collector.observability.svc.cluster.local:4317`, which matches
 `values-aks.yaml`. Prometheus discovers every app Pod through headless
 `*-metrics` Services, including Pods that are not ready. The observability
 NetworkPolicies limit Pod-to-Pod access to the collector, Prometheus,
-Alertmanager, Grafana and Jaeger. The stack has no Ingress; use
-`kubectl port-forward` to open Prometheus, Alertmanager, Grafana or Jaeger.
-The API ingress is separate: when `ingress.enabled` is true the chart renders
-an AGC `Gateway`, HTTPS `HTTPRoute`, HTTP-to-HTTPS redirect `HTTPRoute`,
+Alertmanager, Grafana, Jaeger and cert-manager metrics. The stack has no
+Ingress; use `kubectl port-forward` to open Prometheus, Alertmanager, Grafana or
+Jaeger. The API ingress is separate: when `ingress.enabled` is true the chart
+renders an AGC `Gateway`, HTTPS `HTTPRoute`, HTTP-to-HTTPS redirect `HTTPRoute`,
 cert-manager `Issuer` and `Certificate`, and a
 `WebApplicationFirewallPolicy`; the API NetworkPolicy allows port 8080 only
 from the AGC subnet CIDR. Alertmanager has no external notification receiver by
-default.
+default. The optional `alertmanager.webhook.url` value enables an HTTPS webhook
+receiver with restricted public TCP 443 egress; Terraform has an opt-in
+`enable_edge_diagnostics` switch for AGC access and WAF firewall logs in Log
+Analytics. Both are off by default and have not run against Azure.
 
 ## API
 
@@ -367,12 +372,16 @@ see section 10.2 of
   ticket 34.
 - The GitHub OIDC deploy workflow, bootstrap and AKS observability stack have
   not run against Azure. Live AKS evidence remains open in ticket 34.
-  Prometheus and Jaeger use emptyDir storage, and Alertmanager has no external
-  notification receiver.
+  Prometheus and Jaeger use emptyDir storage. Alertmanager has no external
+  notification receiver unless the optional `ALERT_WEBHOOK_URL` secret is set;
+  webhook delivery is not live-tested.
 - The AGC TLS ingress, cert-manager HTTP-01 issuance, WAF rules, private
   endpoints/DNS and zone-redundant PostgreSQL failover have not run against
   Azure. AGC WAF supports DRS 2.1 only and has no rate-limit rule; per-tenant
-  limits in the application remain the request rate control. The API hostname
+  limits in the application remain the request rate control. Edge diagnostics
+  are opt-in and off by default; live AGC log ingestion, Log Analytics table
+  names and certificate expiry alerts from the cert-manager scrape have not
+  run against Azure. The API hostname
   needs a manual DNS CNAME to the AGC frontend before a certificate is issued.
   The default PostgreSQL SKU `GP_Standard_D2ds_v5` uses zone-redundant HA in
   zones 1 and 2 and roughly doubles database compute cost. The observability

@@ -100,6 +100,34 @@ variable "waf_allowed_ip_cidrs" {
   }
 }
 
+variable "enable_edge_diagnostics" {
+  description = "Enable optional AGC access logs and WAF firewall logs in Log Analytics. Off by default for cost control."
+  type        = bool
+  default     = false
+}
+
+variable "edge_diagnostics_retention_days" {
+  description = "Log Analytics retention in days for optional AGC/WAF edge diagnostics."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.edge_diagnostics_retention_days >= 30 && var.edge_diagnostics_retention_days <= 730
+    error_message = "edge_diagnostics_retention_days must be between 30 and 730."
+  }
+}
+
+variable "edge_diagnostics_daily_quota_gb" {
+  description = "Daily Log Analytics ingestion quota in GB for optional AGC/WAF edge diagnostics, or -1 for no quota. Default 1 GB caps unexpected log cost."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.edge_diagnostics_daily_quota_gb == -1 || var.edge_diagnostics_daily_quota_gb >= 0.5
+    error_message = "edge_diagnostics_daily_quota_gb must be -1 or at least 0.5."
+  }
+}
+
 variable "deploy_principal_id" {
   description = "Object ID of the Microsoft Entra service principal that runs the GitHub deploy workflow. When set, Terraform grants AcrPush on the registry and Azure Kubernetes Service RBAC Cluster Admin on the cluster. Leave empty to skip those assignments."
   type        = string

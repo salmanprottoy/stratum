@@ -36,6 +36,10 @@ WORKFLOW = Path(".github/workflows/deploy.yml")
 RUNBOOK = Path("docs/deploy/aks-servicebus-runbook.md")
 DEPLOY_DOC = Path("docs/deploy/github-oidc-deploy.md")
 
+EDGE_DIAGNOSTIC_CATEGORIES = (
+    "TrafficControllerAccessLog",
+    "TrafficControllerFirewallLog",
+)
 AZURERM_CONSTRAINT = ">= 4.39.0, < 5.0.0"
 AZAPI_CONSTRAINT = ">= 2.0.0, < 3.0.0"
 LOCAL_PREFIX_RE = re.compile(
@@ -402,6 +406,186 @@ def _check_agc(resources: Dict[str, str], errors: List[str]) -> None:
             "terraform: AGC security policy binding to the AGC and WAF policy is required",
         )
 
+
+
+def _check_edge_diagnostics(
+    resources: Dict[str, str],
+    variables: Dict[str, str],
+    outputs: Dict[str, str],
+    errors: List[str],
+) -> None:
+    enable = variables.get("enable_edge_diagnostics")
+    if enable is None:
+        errors.append("terraform: variable enable_edge_diagnostics is required")
+    else:
+        if not _has_line(enable, "type", r"bool"):
+            errors.append("terraform: enable_edge_diagnostics must be a bool")
+        if not _has_line(enable, "default", r"false"):
+            errors.append(
+                "terraform: enable_edge_diagnostics must default to false so edge diagnostics stay opt-in"
+            )
+
+    retention = variables.get("edge_diagnostics_retention_days")
+    if retention is None:
+        errors.append("terraform: variable edge_diagnostics_retention_days is required")
+    else:
+        default_days = _default_number(retention)
+        if default_days is None or not 30 <= default_days <= 730:
+            errors.append(
+                "terraform: edge_diagnostics_retention_days default must be between 30 and 730 days"
+            )
+        if not any(
+            "var.edge_diagnostics_retention_days >= 30" in validation
+            and "var.edge_diagnostics_retention_days <= 730" in validation
+            for validation in _child_blocks(retention, "validation")
+        ):
+            errors.append(
+                "terraform: edge_diagnostics_retention_days validation must require 30 to 730 days"
+            )
+
+    quota = variables.get("edge_diagnostics_daily_quota_gb")
+    if quota is None:
+        errors.append(
+            "terraform: variable edge_diagnostics_daily_quota_gb is required"
+        )
+    else:
+        quota_default = _default_number(quota)
+        if quota_default is None or quota_default <= 0:
+            errors.append(
+                "terraform: edge_diagnostics_daily_quota_gb default must be a positive daily cap"
+            )
+        if not any(
+            "var.edge_diagnostics_daily_quota_gb == -1" in validation
+            and "var.edge_diagnostics_daily_quota_gb >= 0.5" in validation
+            for validation in _child_blocks(quota, "validation")
+        ):
+            errors.append(
+                "terraform: edge_diagnostics_daily_quota_gb validation must allow -1 or at least 0.5 GB"
+            )
+
+    workspace = resources.get("azurerm_log_analytics_workspace.edge")
+    if workspace is None:
+        errors.append(
+            "terraform: optional edge Log Analytics workspace azurerm_log_analytics_workspace.edge is required"
+        )
+    else:
+        _require_line(
+            errors,
+            workspace,
+            "count",
+            r"var\.enable_edge_diagnostics\s*\?\s*1\s*:\s*0",
+            "terraform: Log Analytics workspace count must be gated by var.enable_edge_diagnostics",
+        )
+        _require_line(
+            errors,
+            workspace,
+            "name",
+            r'"log-\$\{local\.base\}"',
+            "terraform: Log Analytics workspace must be named log-${local.base}",
+        )
+        _require_line(
+            errors,
+            workspace,
+            "sku",
+            r'"PerGB2018"',
+            'terraform: Log Analytics workspace sku must be "PerGB2018"',
+        )
+        _require_line(
+            errors,
+            workspace,
+            "retention_in_days",
+            r"var\.edge_diagnostics_retention_days",
+            "terraform: Log Analytics workspace must use retention_in_days = var.edge_diagnostics_retention_days",
+        )
+        _require_line(
+            errors,
+            workspace,
+            "daily_quota_gb",
+            r"var\.edge_diagnostics_daily_quota_gb",
+            "terraform: Log Analytics workspace must use daily_quota_gb = var.edge_diagnostics_daily_quota_gb",
+        )
+        _require_line(
+            errors,
+            workspace,
+            "tags",
+            r"local\.tags",
+            "terraform: Log Analytics workspace must use tags = local.tags",
+        )
+
+    diagnostic = resources.get("azurerm_monitor_diagnostic_setting.edge")
+    if diagnostic is None:
+        errors.append(
+            "terraform: optional edge diagnostic setting azurerm_monitor_diagnostic_setting.edge is required"
+        )
+    else:
+        _require_line(
+            errors,
+            diagnostic,
+            "count",
+            r"var\.enable_edge_diagnostics\s*\?\s*1\s*:\s*0",
+            "terraform: edge diagnostic setting count must be gated by var.enable_edge_diagnostics",
+        )
+        _require_line(
+            errors,
+            diagnostic,
+            "target_resource_id",
+            r"azurerm_application_load_balancer\.main\.id",
+            "terraform: edge diagnostic setting must target the AGC traffic controller; WAF logs are TrafficControllerFirewallLog on the AGC, not the WAF policy resource",
+        )
+        _require_line(
+            errors,
+            diagnostic,
+            "log_analytics_workspace_id",
+            r"azurerm_log_analytics_workspace\.edge\[0\]\.id",
+            "terraform: edge diagnostic setting must send logs to azurerm_log_analytics_workspace.edge[0].id",
+        )
+        _require_line(
+            errors,
+            diagnostic,
+            "log_analytics_destination_type",
+            r'"Dedicated"',
+            'terraform: edge diagnostic setting must use log_analytics_destination_type = "Dedicated"',
+        )
+        categories = set()
+        for enabled_log in _child_blocks(diagnostic, "enabled_log"):
+            for line in enabled_log.splitlines():
+                match = re.match(r'\s*category\s*=\s*"([^"]+)"', line)
+                if match:
+                    categories.add(match.group(1))
+        for category in EDGE_DIAGNOSTIC_CATEGORIES:
+            if category not in categories:
+                errors.append(
+                    f"terraform: edge diagnostic setting must enable {category}"
+                )
+
+    for key, block in resources.items():
+        if not key.startswith("azurerm_monitor_diagnostic_setting."):
+            continue
+        target_match = re.search(
+            r"(?m)^\s*target_resource_id\s*=\s*(.+)$", block
+        )
+        if target_match and (
+            "azurerm_web_application_firewall_policy" in target_match.group(1)
+            or "waf_policy_id" in target_match.group(1)
+        ):
+            errors.append(
+                "terraform: diagnostic settings must not target WAF policy; enable TrafficControllerFirewallLog on the AGC target instead"
+            )
+
+    for output, attribute in (
+        ("edge_diagnostics_workspace_id", "id"),
+        ("edge_diagnostics_workspace_name", "name"),
+    ):
+        block = outputs.get(output)
+        if block is None:
+            errors.append(f"terraform: output {output} is required")
+        elif not re.search(
+            rf'value\s*=\s*var\.enable_edge_diagnostics\s*\?\s*azurerm_log_analytics_workspace\.edge\[0\]\.{attribute}\s*:\s*""',
+            block,
+        ):
+            errors.append(
+                f"terraform: output {output} must expose azurerm_log_analytics_workspace.edge[0].{attribute} only when var.enable_edge_diagnostics is true"
+            )
 
 
 def _check_alb_identity(resources: Dict[str, str], errors: List[str]) -> None:
@@ -825,6 +1009,7 @@ def check_terraform_text(
 
     _check_network(main_text, resources, errors)
     _check_agc(resources, errors)
+    _check_edge_diagnostics(resources, variables, outputs, errors)
     _check_alb_identity(resources, errors)
     _check_storage(resources, errors)
     _check_postgres(main_text, resources, variables, errors)
@@ -849,6 +1034,25 @@ def check_workflow_text(text: str) -> List[str]:
             rf"(?m)^      {name}:\s*\$\{{\{{\s*vars\.{name}\s*\}}\}}\s*$", text
         ):
             errors.append(f"workflow: {name} must come from vars.{name}")
+
+    for env_line, variable in (
+        (
+            "      TF_VAR_enable_edge_diagnostics: ${{ vars.ENABLE_EDGE_DIAGNOSTICS || 'false' }}",
+            "ENABLE_EDGE_DIAGNOSTICS",
+        ),
+        (
+            "      TF_VAR_edge_diagnostics_retention_days: ${{ vars.EDGE_DIAGNOSTICS_RETENTION_DAYS || '30' }}",
+            "EDGE_DIAGNOSTICS_RETENTION_DAYS",
+        ),
+        (
+            "      TF_VAR_edge_diagnostics_daily_quota_gb: ${{ vars.EDGE_DIAGNOSTICS_DAILY_QUOTA_GB || '1' }}",
+            "EDGE_DIAGNOSTICS_DAILY_QUOTA_GB",
+        ),
+    ):
+        if env_line not in text:
+            errors.append(
+                f"workflow: {env_line.strip().split(':', 1)[0]} must come from vars.{variable} with its opt-in default"
+            )
 
     preflight = _find_step(text, "Check required configuration")
     if preflight is None:
@@ -1098,6 +1302,20 @@ def check_docs_text(runbook_text: str, deploy_text: str) -> List[str]:
             errors.append(
                 f"docs: {label} public edge checks must use https://$API_HOSTNAME/healthz"
             )
+        for fragment in (
+            "enable_edge_diagnostics",
+            "TrafficControllerAccessLog",
+            "TrafficControllerFirewallLog",
+            "alertmanager.webhook.url",
+        ):
+            if fragment not in text:
+                errors.append(
+                    f"docs: {label} must document {fragment} for public edge diagnostics and alerts"
+                )
+    if "ALERT_WEBHOOK_URL" not in deploy_text:
+        errors.append(
+            "docs: deploy guide must document ALERT_WEBHOOK_URL for the optional Alertmanager webhook receiver"
+        )
     return errors
 
 

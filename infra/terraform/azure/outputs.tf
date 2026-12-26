@@ -101,3 +101,11 @@ output "alb_controller_identity_client_id" {
 output "postgres_private_dns_zone" {
   value = azurerm_private_dns_zone.postgres.name
 }
+
+output "edge_diagnostics_workspace_id" {
+  value = var.enable_edge_diagnostics ? azurerm_log_analytics_workspace.edge[0].id : ""
+}
+
+output "edge_diagnostics_workspace_name" {
+  value = var.enable_edge_diagnostics ? azurerm_log_analytics_workspace.edge[0].name : ""
+}
