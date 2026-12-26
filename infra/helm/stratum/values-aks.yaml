@@ -63,3 +63,21 @@ api:
   replicas: 2
 worker:
   replicas: 0
+
+ingress:
+  # CI renders these placeholders; the workflow overlays real values from
+  # Terraform outputs and API_HOSTNAME / ACME_EMAIL.
+  enabled: true
+  hostname: "api.example.com"
+  alb:
+    id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ServiceNetworking/trafficControllers/alb-example"
+    frontendName: "frontend-example"
+  tls:
+    acmeEmail: "ops@example.com"
+    acmeServer: "https://acme-v02.api.letsencrypt.org/directory"
+  waf:
+    policyId: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/applicationGatewayWebApplicationFirewallPolicies/waf-example"
+
+networkPolicy:
+  apiIngressCidrs:
+    - "10.20.16.0/24"

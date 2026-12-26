@@ -80,8 +80,18 @@ wording and operator-owned release freeze.
 - [ ] Verify the observability stack: observability Pods Ready, Prometheus
       targets up, the four SLO rules loaded, Alertmanager receiving alerts,
       Grafana `Stratum pipeline` dashboard, and one Jaeger trace.
+- [ ] Verify the ticket 41 edge and private access changes: AGC frontend
+      output, DNS CNAME from `API_HOSTNAME` to `agc_frontend_fqdn`, cert-manager
+      Certificate Ready against Let's Encrypt, HTTP 301 redirect to HTTPS,
+      WAF block/allow behavior, API NetworkPolicy only from the AGC subnet,
+      PostgreSQL private DNS (`<BASE>.private.postgres.database.azure.com`),
+      delegated subnet, no firewall rule, `GP_Standard_D2ds_v5` zone-redundant
+      HA in zones 1 and 2, and Blob private endpoint plus
+      `privatelink.blob.core.windows.net` with public network access and shared
+      key disabled.
 - [ ] Confirm the budget alert, application and state resource locks, state
       blob versioning/soft delete, `prevent_destroy` protections, post-deploy
       smoke result and rollback path summary in the live run.
-- [ ] Update ticket 27 with the Terraform plan and apply result.
+- [ ] Update ticket 27 with the Terraform plan and apply result, including the
+      AKS VNet replacement warning for any pre-ticket-41 cluster.
 - [ ] Update ticket 28 with the live Service Bus result.

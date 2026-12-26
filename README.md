@@ -13,8 +13,12 @@ follow-up. `make check`, `make test-integration`, `make test-e2e` and
 recorded in [`docs/benchmarks/2026-12-09-k6-spike.md`](docs/benchmarks/2026-12-09-k6-spike.md).
 The kind/KEDA run, Terraform apply, a live Service Bus run and AKS deployment
 are parked after the MVP. A manual GitHub OIDC deploy workflow now exists; it
-also deploys the AKS observability stack. It has not run against Azure. See
-[`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
+also deploys the AKS observability stack. The chart adds an Application Gateway
+for Containers (AGC) Gateway API TLS ingress with WAF, and Terraform uses
+private PostgreSQL and Blob access with a General Purpose, zone-redundant
+PostgreSQL server. The external and private-access changes are not deployed or
+live-verified; see tickets 34 and 41. The workflow has not run against Azure.
+See [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
 
 **Release:** [v0.1.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.1.0)
 is a source-only release. It does not publish container images or deploy Azure
@@ -83,12 +87,20 @@ The chart runs migrations as a pre-install hook and seeds `demo` /
 [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md)
 has the one-time bootstrap and the manual `deploy` workflow. The workflow
 builds and pushes both images to ACR, plans and applies Terraform with remote
-state, installs the observability stack, installs KEDA 2.21.1, and deploys the
-chart with an atomic Helm release. It uses GitHub OIDC and the `aks`
-environment; there is no static Azure credential. Terraform adds a monthly
-subscription budget alert, a `CanNotDelete` lock on the application resource
-group, and `prevent_destroy` lifecycles for data services; the bootstrap locks
-the state resource group and enables state blob versioning and soft delete.
+state, installs the observability stack, installs KEDA 2.21.1, installs the AGC
+ALB Controller 1.13.1 and cert-manager v1.19.3, and deploys the chart with an
+atomic Helm release. It uses GitHub OIDC and the `aks` environment; there is no
+static Azure credential. Terraform creates a VNet with AKS, AGC, PostgreSQL and
+private-endpoint subnets, an AGC frontend with a WAF policy in Prevention mode,
+a private endpoint and zones for Blob and PostgreSQL, and a General Purpose
+zone-redundant PostgreSQL server. It also adds a monthly subscription budget
+alert, a `CanNotDelete` lock on the application resource group, and
+`prevent_destroy` lifecycles for data services; the bootstrap locks the state
+resource group and enables state blob versioning and soft delete. The workflow
+requires `API_HOSTNAME` and `ACME_EMAIL`. After the first apply, create a DNS
+CNAME from `API_HOSTNAME` to `terraform output -raw agc_frontend_fqdn` so
+cert-manager can issue the certificate. Applying this version to a cluster from
+before ticket 41 replaces AKS because the cluster moves into the module VNet.
 After deploy, the workflow runs a bounded post-deploy smoke test through
 port-forwards, then checks the Helm rollback path. If smoke fails, it verifies
 the release marker and revision, never automatically rolls back an existing
@@ -108,7 +120,12 @@ Service is `otel-collector.observability.svc.cluster.local:4317`, which matches
 NetworkPolicies limit Pod-to-Pod access to the collector, Prometheus,
 Alertmanager, Grafana and Jaeger. The stack has no Ingress; use
 `kubectl port-forward` to open Prometheus, Alertmanager, Grafana or Jaeger.
-Alertmanager has no external notification receiver by default.
+The API ingress is separate: when `ingress.enabled` is true the chart renders
+an AGC `Gateway`, HTTPS `HTTPRoute`, HTTP-to-HTTPS redirect `HTTPRoute`,
+cert-manager `Issuer` and `Certificate`, and a
+`WebApplicationFirewallPolicy`; the API NetworkPolicy allows port 8080 only
+from the AGC subnet CIDR. Alertmanager has no external notification receiver by
+default.
 
 ## API
 
@@ -288,6 +305,15 @@ sets a 30-day default message TTL, so its dead letters expire too.
   not run against Azure. Live AKS evidence remains open in ticket 34.
   Prometheus and Jaeger use emptyDir storage, and Alertmanager has no external
   notification receiver.
+- The AGC TLS ingress, cert-manager HTTP-01 issuance, WAF rules, private
+  endpoints/DNS and zone-redundant PostgreSQL failover have not run against
+  Azure. AGC WAF supports DRS 2.1 only and has no rate-limit rule; per-tenant
+  limits in the application remain the request rate control. The API hostname
+  needs a manual DNS CNAME to the AGC frontend before a certificate is issued.
+  The default PostgreSQL SKU `GP_Standard_D2ds_v5` uses zone-redundant HA in
+  zones 1 and 2 and roughly doubles database compute cost. The observability
+  stack remains port-forward only. Applying the VNet-based Terraform to a
+  cluster from before ticket 41 would replace AKS.
 - `stratum-dlq` supports the Kafka backend. A native Service Bus DLQ is read
   and replayed from the Azure portal or Service Bus Explorer.
 - The search SLO measures API time. The embedding-provider call is measured

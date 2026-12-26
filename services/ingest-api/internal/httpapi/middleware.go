@@ -22,6 +22,13 @@ import (
 	"github.com/stratum-project/stratum/services/ingest-api/internal/tenant"
 )
 
+const (
+	defaultAuthMaxConcurrency = 4
+	defaultAuthWaitTimeout    = 2 * time.Second
+)
+
+var errAuthBusy = errors.New("authentication concurrency limit reached")
+
 type correlationKey struct{}
 
 type traceparentKey struct{}
@@ -142,30 +149,72 @@ func (s *Server) logging(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) authenticate(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get("X-API-Key")
-		if key == "" {
-			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-				key = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+func (s *Server) authConcurrency() int {
+	if s.AuthMaxConcurrency > 0 {
+		return s.AuthMaxConcurrency
+	}
+	return defaultAuthMaxConcurrency
+}
+
+func (s *Server) authenticate(slots chan struct{}) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.Header.Get("X-API-Key")
+			if key == "" {
+				if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+					key = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+				}
 			}
-		}
-		if key == "" {
-			writeProblem(w, http.StatusUnauthorized, "unauthorized", "Unauthorized", "An API key is required.")
-			return
-		}
-		tenantID, err := s.Auth.Authenticate(r.Context(), key)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				writeProblem(w, http.StatusUnauthorized, "unauthorized", "Unauthorized", "The API key is not valid.")
+			if key == "" {
+				writeProblem(w, http.StatusUnauthorized, "unauthorized", "Unauthorized", "An API key is required.")
 				return
 			}
-			s.log().Error("authenticate", "error", err)
-			writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "Authentication could not be checked.")
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(tenant.WithID(r.Context(), tenantID)))
-	})
+			tenantID, err := s.authenticateKey(r.Context(), slots, key)
+			if err != nil {
+				if errors.Is(err, domain.ErrNotFound) {
+					writeProblem(w, http.StatusUnauthorized, "unauthorized", "Unauthorized", "The API key is not valid.")
+					return
+				}
+				if errors.Is(err, errAuthBusy) {
+					w.Header().Set("Retry-After", "1")
+					writeProblem(w, http.StatusTooManyRequests, "auth_overloaded", "Authentication overloaded", "Too many authentication checks are waiting. Retry shortly.")
+					return
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					if r.Context().Err() != nil {
+						// The client is gone; do not log or answer a canceled waiter.
+						return
+					}
+					// The caller is still waiting; a canceled lookup is an internal error.
+				}
+				s.log().Error("authenticate", "error", err)
+				writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "Authentication could not be checked.")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(tenant.WithID(r.Context(), tenantID)))
+		})
+	}
+}
+
+// authenticateKey bounds concurrent database lookups so unauthenticated
+// traffic cannot occupy the whole database pool. Callers beyond the limit
+// wait briefly for a slot, then receive errAuthBusy instead of a lookup.
+func (s *Server) authenticateKey(ctx context.Context, slots chan struct{}, key string) (uuid.UUID, error) {
+	timeout := s.AuthWaitTimeout
+	if timeout <= 0 {
+		timeout = defaultAuthWaitTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return uuid.Nil, ctx.Err()
+	case <-timer.C:
+		return uuid.Nil, errAuthBusy
+	}
+	defer func() { <-slots }()
+	return s.Auth.Authenticate(ctx, key)
 }
 
 func (s *Server) rateLimit(next http.Handler) http.Handler {

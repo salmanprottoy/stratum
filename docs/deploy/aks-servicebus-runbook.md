@@ -3,32 +3,47 @@
 **Status:** Draft, not executed. The automated path is
 [`github-oidc-deploy.md`](github-oidc-deploy.md); this manual runbook is the
 break-glass path. No AKS cluster, Service Bus namespace or Terraform state
-exists for this run. The commands below are a plan.
+exists for this run. The commands below are a plan. Ticket 41 adds an AGC
+Gateway API TLS ingress with WAF and private PostgreSQL/Blob access; none of
+those resources, DNS records or certificates have run against Azure.
 
 **Applies to:** chart `0.1.0`, `infra/terraform/azure` and `main` at or after
-`8999f1d` (chart `0.1.0` plus the post-release chart fixes). Record the exact
-commit you deploy in ticket 34.
+ticket 41 (chart `0.1.0` plus the post-release chart fixes and the VNet, AGC,
+WAF and private-data changes). Record the exact commit you deploy in ticket 34.
 
 **Use this runbook to:** create the Azure resources, push the images, install
-KEDA and the chart, verify one document end to end, and roll back.
+KEDA, the ALB Controller, cert-manager and the chart, verify one document end
+to end, and roll back.
 
 **Do not use this runbook to:** publish a release, claim production readiness,
-or expose a public endpoint. The chart has no Ingress or TLS.
+or bypass the AGC WAF/API NetworkPolicy. The API is exposed only through the
+AGC Gateway API HTTPS listener; the observability stack remains port-forward
+only. Do not apply this module over an AKS cluster or public PostgreSQL server
+from before ticket 41 without the migration procedure in section 4.1. The plan
+replaces AKS and PostgreSQL; `prevent_destroy` stops the PostgreSQL replacement
+until that migration is approved.
 
 ## 1. Current state
 
 The repository has these assets:
 
-- Terraform creates AKS with OIDC and workload identity, ACR, Service Bus,
-  Blob, PostgreSQL 17, three user-assigned identities, three federated
-  credentials and the role assignments.
+- Terraform creates a `10.20.0.0/16` VNet with AKS, delegated AGC,
+  private-endpoint and delegated PostgreSQL subnets; AKS with OIDC and
+  workload identity; ACR; Service Bus; a private storage account with a blob
+  private endpoint and DNS; a General Purpose zone-redundant PostgreSQL 17
+  server with private DNS; the AGC frontend, WAF policy, ALB controller
+  identity and role assignments; three app/KEDA user-assigned identities and
+  federated credentials; and the data-plane role assignments.
 - The chart has an API, a relay with a sweeper, a worker, a migration hook, a
-  seed hook, a ScaledObject, a PodDisruptionBudget and NetworkPolicies.
-  Containers use numeric non-root user IDs.
+  seed hook, a ScaledObject, a PodDisruptionBudget and NetworkPolicies, plus an
+  optional AGC Gateway API TLS ingress (`Gateway`, HTTPRoutes, cert-manager
+  Issuer/Certificate and WAF policy) enabled by `values-aks.yaml`. Containers
+  use numeric non-root user IDs.
 - CI runs `terraform fmt -check`, `terraform init -backend=false`,
-  `terraform validate`, the Terraform secret policy check, `helm lint`, an
-  AKS values render and the AKS render checks. `.terraform-version` pins
-  Terraform 1.15.8 for CI and version managers that read it.
+  `terraform validate`, the Terraform secret policy check, the private-access
+  guardrail check, `helm lint`, an AKS values render and the AKS render checks.
+  `.terraform-version` pins Terraform 1.15.8 for CI and version managers that
+  read it.
 - Terraform also creates a monthly Azure subscription budget alert, a
   `CanNotDelete` lock on the application resource group, and
   `prevent_destroy` lifecycles for the data services and the lock. The
@@ -40,7 +55,9 @@ The repository has these assets:
   Grafana with the Stratum pipeline dashboard.
 - The manual `deploy` workflow in `.github/workflows/deploy.yml` builds and
   pushes both images, applies Terraform with remote state, installs the
-  observability stack and KEDA, and deploys the chart. It records the pre-deploy
+  observability stack, KEDA, the AGC ALB Controller client-side 1.13.1 and
+  cert-manager v1.19.3, and deploys the chart. It requires `API_HOSTNAME` and
+  `ACME_EMAIL` and creates the edge and private-access resources. It records the pre-deploy
   release state, parses the deployed revision from the Helm upgrade output,
   runs a post-deploy smoke test through port-forwards, and guards recovery by
   deployment-marker and revision ownership (re-checked immediately before
@@ -56,36 +73,53 @@ The repository has these assets:
 These gaps block a first run:
 
 - `values-aks.yaml` has placeholder ACR, Service Bus, storage and identity
-  values. The database URL is empty.
+  values, plus placeholder `ingress.hostname`, `ingress.alb.id`,
+  `ingress.alb.frontendName`, `ingress.tls.acmeEmail` and
+  `ingress.waf.policyId` and the AGC CIDR in `networkPolicy.apiIngressCidrs`.
+  The database URL is empty.
 - The workflow can push images, but it has not run. The manual path still
   needs a push.
 - Terraform has a partial `azurerm` backend. The state account, OIDC app and
   backend config come from the bootstrap in
   [`github-oidc-deploy.md`](github-oidc-deploy.md). The state contains the
   PostgreSQL admin password.
-- The module opens PostgreSQL to Azure services. It does not use a private
-  endpoint or a delegated subnet.
+- PostgreSQL and Blob are configured for private access (delegated
+  PostgreSQL subnet, private endpoint for Blob, private DNS zones and no
+  public network path). None of it has run against Azure, and the default
+  `GP_Standard_D2ds_v5` zone-redundant HA server needs a region with
+  availability zones and costs about double the compute of a single instance.
 - The cluster has two fixed nodes and no cluster autoscaler. KEDA can ask for
   10 workers, but 10 may not fit.
-- Terraform does not install KEDA. The deploy workflow installs it; section 7
-  is the manual path. Terraform creates the KEDA identity and federated
-  credential only.
+- Terraform does not install KEDA, the AGC ALB Controller, cert-manager or
+  the Gateway API CRDs. The deploy workflow installs them; sections 7 and 7.2
+  are the manual path. Terraform creates the KEDA and ALB controller identities
+  and federated credentials only.
 - The chart puts the database URL and the provider API keys in a Kubernetes
   Secret. It does not use Key Vault or External Secrets.
-- The chart has no Ingress. The smoke test uses a port-forward.
+- The API chart renders AGC Gateway API ingress resources when
+  `ingress.enabled` is true (as in `values-aks.yaml`). The certificate needs a
+  manual DNS CNAME to the AGC frontend before cert-manager can issue it. The
+  observability stack still has no Ingress, and smoke still uses port-forwards.
+- The module creates the VNet and moves AKS into the AKS subnet and PostgreSQL
+  into the VNet. Applying it to an existing cluster or public PostgreSQL server
+  from before ticket 41 would replace AKS and PostgreSQL; this is a
+  first-apply-only change (section 4.1).
 - The Service Bus adapter has unit tests and local emulator contract tests only. This run is its first live Azure test.
 - `stratum-dlq` supports Kafka only. Read and replay Service Bus dead letters
   in the Azure portal or Service Bus Explorer.
 - The Terraform provider lock file is ignored by git, so `terraform init` can
-  select a different `4.x` provider. Record the version you use.
+  select a different `azurerm` version in `>= 4.39.0, < 5.0.0` or `azapi`
+  version in `>= 2.0.0, < 3.0.0`. Record the versions you use.
 
 ### Decisions to make before step 4
 
 | Decision | State in the repo | Choose before the run |
 |---|---|---|
 | Terraform state | Remote backend (bootstrap) | Use the bootstrap state account and backend config |
-| PostgreSQL access | Public, Azure services rule | Accept it for a test, or change to private access |
-| Public API | None | Port-forward only, or add Ingress and TLS |
+| PostgreSQL access | Private delegated subnet and private DNS; no public access or firewall rule | Keep the defaults and use a region with availability zones; the connection is direct with `sslmode=require` |
+| Database tier and zones | `GP_Standard_D2ds_v5`, zone-redundant HA in zones 1 and 2, 14-day backups | Accept the cost and zone requirement, or override `postgres_sku_name`, `postgres_primary_zone`, `postgres_standby_zone` and `postgres_backup_retention_days` before first apply; Burstable is rejected |
+| Public API | AGC Gateway API TLS ingress with WAF | Set `API_HOSTNAME` and `ACME_EMAIL`, apply, then create a DNS CNAME to `agc_frontend_fqdn`; no port-forward-only mode in AKS values |
+| WAF client allowlist | Empty (all clients pass through managed rules) | Add `waf_allowed_ip_cidrs` in tfvars before apply if the approved deployment restricts client IPs; the `/.well-known/acme-challenge/` path stays exempt for HTTP-01; the GitHub workflow uses Terraform defaults, not `deploy.local.tfvars` |
 | Observability | `infra/observability` chart; collector URL in `values-aks.yaml` | Install the chart before the app chart (section 7.1) |
 | Worker capacity | KEDA max 10, two nodes | Set a max that fits, or enable node autoscaling |
 | Providers | OpenAI in the AKS values | Use `fake` for the first infrastructure run, or set keys and a cost cap |
@@ -113,6 +147,11 @@ resource.
 | `namespace` | No | `stratum` | `stratum` |
 | `release_name` | No | `stratum` | `stratum` |
 | `postgres_admin_login` | No | `stratumadmin` | `stratumadmin` |
+| `postgres_sku_name` | No | `GP_Standard_D2ds_v5` | General Purpose SKU; Burstable is rejected and zone-redundant HA requires General Purpose |
+| `postgres_primary_zone` | No | `1` | Primary availability zone; the region must support availability zones |
+| `postgres_standby_zone` | No | `2` | Standby zone; must differ from the primary zone |
+| `postgres_backup_retention_days` | No | `14` | Backup retention in days, 7 to 35 |
+| `waf_allowed_ip_cidrs` | No | `[]` | Optional client CIDR allowlist; non-empty adds a negated `RemoteAddr` `IPMatch` block rule except for `RequestUri` beginning with `/.well-known/acme-challenge/`; listed clients still pass through managed rules |
 | `monthly_budget_amount` | No | `100` | Approved monthly subscription budget amount; minimum 1 |
 | `budget_alert_email` | Yes | none | Approved email mailbox for budget alerts |
 | `tags` | No | project and owner | Add cost and owner tags |
@@ -144,6 +183,15 @@ The Terraform budget covers the whole subscription, so shared subscriptions
 aggregate spend. The budget sends email alerts only and does not stop spend.
 The application resource group lock and `prevent_destroy` lifecycles are
 intentional; section 11.4 covers the reviewed teardown path.
+
+Network CIDRs are locals in `infra/terraform/azure/main.tf`: VNet
+`10.20.0.0/16`, AKS `10.20.0.0/20`, AGC `10.20.16.0/24` (delegated to
+`Microsoft.ServiceNetworking/trafficControllers`), private endpoints
+`10.20.17.0/24` and PostgreSQL `10.20.18.0/24` (delegated to
+`Microsoft.DBforPostgreSQL/flexibleServers`). Change them only before the first
+apply and never overlap the AKS service CIDR or each other. The module creates
+the VNet; applying it to resources from before ticket 41 would replace AKS and
+the public PostgreSQL server (section 4.1).
 
 Run these commands from the repository root. Put the values in a local file.
 The file name matches the ignored `*.local.tfvars` pattern:
@@ -202,6 +250,14 @@ The `Secret` column says where the value is stored.
 | `seed.tenantSlug` | Operator | No | `demo` |
 | `seed.apiKey` | Random key | Helm release Secret; Seed Job | Random `sk_stratum_` key; not in the chart Secret |
 | `keda.maxReplicas` | Capacity decision | No | A number that fits the node pool |
+| `ingress.enabled` | `values-aks.yaml` | No | `true` (base chart and kind default to `false`) |
+| `ingress.hostname` | `API_HOSTNAME` | No | Lowercase DNS hostname with at least one dot, no scheme, port or path |
+| `ingress.alb.id` | `agc_id` output | No | AGC ARM resource ID |
+| `ingress.alb.frontendName` | `agc_frontend_name` output | No | AGC frontend name |
+| `ingress.tls.acmeEmail` | `ACME_EMAIL` | No | Approved mailbox for Let's Encrypt notices |
+| `ingress.tls.acmeServer` | `values-aks.yaml` | No | Let's Encrypt production ACME URL; keep it |
+| `ingress.waf.policyId` | `waf_policy_id` output | No | WAF policy ARM resource ID |
+| `networkPolicy.apiIngressCidrs` | `agc_subnet_prefix` output | No | `["<output>"]` (the AGC subnet CIDR) |
 
 Leave `api.replicas` at `2` and `worker.replicas` at `0`. KEDA owns the
 worker count. Keep `broker.backend: servicebus`, `storage.backend: azure` and
@@ -216,7 +272,12 @@ reads `database.url` directly from the values file, because the env Secret
 does not exist when the hook runs. The chart does not store `seed.apiKey`; the
 seed Job takes that key as an argument, and Helm stores the values file in its
 release Secret. The Azure workload identity covers Blob, Service Bus and KEDA.
-It does not cover PostgreSQL or the LLM provider.
+It does not cover PostgreSQL or the LLM provider. Terraform also creates a
+separate ALB controller identity and federated credential; the application
+pods do not use it. The ingress Issuer account key and TLS certificate are
+Kubernetes Secrets created in the release namespace by cert-manager, not Helm
+values. `API_HOSTNAME` still needs a manual DNS CNAME to
+`agc_frontend_fqdn` before the certificate can be issued.
 
 `broker.servicebus.fqdn` takes the full host name. KEDA reads
 `broker.servicebus.namespace` and needs the short name only. There is no
@@ -282,7 +343,8 @@ Check the resource providers:
 ```bash
 for ns in Microsoft.ContainerService Microsoft.ContainerRegistry \
   Microsoft.ServiceBus Microsoft.Storage Microsoft.DBforPostgreSQL \
-  Microsoft.Consumption Microsoft.Authorization; do
+  Microsoft.Consumption Microsoft.Authorization Microsoft.Network \
+  Microsoft.NetworkFunction Microsoft.ServiceNetworking; do
   printf '%s ' "$ns"
   az provider show --namespace "$ns" --query registrationState -o tsv
 done
@@ -308,15 +370,36 @@ az acr check-name --name "$ACR_NAME" --query nameAvailable -o tsv
 az storage account check-name --name "$STORAGE_ACCOUNT" --query nameAvailable -o tsv
 ```
 
-Both must print `true`. If one prints `false`, choose a different
-`name_prefix` or `environment` before the apply.
+Both must print `true` for a fresh deployment. If one prints `false`, choose a
+different `name_prefix` or `environment` before the apply. An existing
+deployment that reuses its own `name_prefix` and `environment` skips the
+name-availability gate and must confirm ownership of both names instead
+(section 4.1). A `false` result for names owned by another deployment still
+stops the run.
+
+Set the API hostname and ACME email for the chart values and DNS record:
+
+```bash
+export API_HOSTNAME="<lowercase API hostname, e.g. api.stratum.example.com>"
+export ACME_EMAIL="<approved mailbox for Let's Encrypt notices>"
+printf '%s' "$API_HOSTNAME" | \
+  grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$'
+printf '%s' "$ACME_EMAIL" | \
+  grep -Eq '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'
+```
+
+Both `grep` commands must exit 0. The hostname needs a CNAME record to
+`terraform output -raw agc_frontend_fqdn` after apply; Terraform does not
+manage your external DNS zone.
 
 Exit criteria:
 
 - All tools meet the minimum version.
 - The account and tenant are the intended ones.
-- All seven providers are registered.
-- Both names are available.
+- All ten providers are registered.
+- Both names are available (fresh deployment), or an existing deployment
+  confirms it owns both names.
+- `API_HOSTNAME` and `ACME_EMAIL` are set and valid.
 - The release owner approved the decision table.
 
 ## 4. Plan the infrastructure
@@ -373,18 +456,34 @@ variables.
 
 Check the plan:
 
-- The first apply adds the resource group, AKS, ACR, Service Bus, storage,
-  PostgreSQL, three identities, three federated credentials, the role
-  assignments, the subscription budget, the application resource group lock
-  and the `prevent_destroy` protections. Check for unexpected destroys or
-  replacements.
+- The first apply adds the resource group, `10.20.0.0/16` VNet and the AKS,
+  AGC, private-endpoint and PostgreSQL subnets, AKS, ACR, Service Bus, private
+  storage with a Blob private endpoint and DNS, private General Purpose
+  zone-redundant PostgreSQL with private DNS, the AGC frontend and WAF policy,
+  the ALB controller identity and role assignments, three app/KEDA identities
+  and federated credentials, the data-plane role assignments, the subscription
+  budget, the application resource group lock and the `prevent_destroy`
+  protections. Check for unexpected destroys or replacements.
+- AKS is in the module VNet (`vnet_subnet_id` is the AKS subnet). Applying this
+  module to a cluster created before ticket 41 shows an AKS replacement in the
+  plan; stop and plan a migration or accept a recreated cluster.
+- PostgreSQL is VNet-integrated from ticket 41 (`delegated_subnet_id` set,
+  private DNS and no public access). Azure cannot change an existing public
+  server's network mode in place, so applying this module to a public server
+  from before ticket 41 shows a PostgreSQL replacement in the plan. The server
+  has `prevent_destroy = true`, so the plan stops before any change. Do not
+  remove `prevent_destroy` to force replacement; use the data-migration
+  procedure in section 4.1.
 - The plan includes one `azurerm_consumption_budget_subscription` with three
   enabled notifications to the approved `budget_alert_email`, and one
   `azurerm_management_lock` with `lock_level = "CanNotDelete"`. A plan that
-  destroys or replaces a data service fails because of `prevent_destroy`.
-  Stop, correct or revert the Terraform change, and review a new plan; a Helm
-  rollback does not change the Terraform configuration. If replacement is
-  intentional, require a separately approved data migration or teardown.
+  destroys or replaces a configured data service fails because of
+  `prevent_destroy`. The removed legacy `azurerm_storage_container.documents`
+  address is not protected after removal from configuration; handle an existing
+  state with the container migration step below before apply. Stop, correct or
+  revert any other Terraform change, and review a new plan; a Helm rollback
+  does not change the Terraform configuration. If replacement is intentional,
+  require a separately approved data migration or teardown.
 - AKS shows `oidc_issuer_enabled = true`,
   `workload_identity_enabled = true` and Azure RBAC enabled.
 - The Service Bus queue shows `max_delivery_count = 3`,
@@ -397,10 +496,54 @@ Check the plan:
   identity.
 - The PostgreSQL admin password is the only operator-supplied secret in the
   plan. The plan marks it sensitive. The state file will contain it.
-- The PostgreSQL firewall rule `0.0.0.0` to `0.0.0.0` is the Azure services
-  rule. It is not a private endpoint. Accept it only for a test deployment.
+- The PostgreSQL server has `public_network_access_enabled = false`, the
+  delegated PostgreSQL subnet, a linked private DNS zone
+  (`<base>.private.postgres.database.azure.com`), no firewall rule,
+  `require_secure_transport = ON`, `GP_Standard_D2ds_v5` SKU, primary zone 1,
+  zone-redundant HA with standby zone 2, storage auto-grow and 14-day backups.
+- Blob has public network access and shared-key access disabled, nested public
+  items disabled, a private `documents` container, a `blob` private endpoint in
+  the private-endpoint subnet and a linked `privatelink.blob.core.windows.net`
+  zone. The container is created through ARM with
+  `azapi_resource.documents_container` (`publicAccess = "None"`), not
+  `azurerm_storage_container`, so the Terraform runner does not call the
+  disabled Blob data-plane endpoint.
+- The documents container moved from `azurerm_storage_container.documents`
+  (Blob data plane) to `azapi_resource.documents_container` (ARM). If an
+  existing state still holds the old address, the plan shows a destroy for that
+  address and a create for the new one. Stop. On an existing deployment that is
+  approved to continue, retire the old address without deleting the Azure
+  container, then import the container into the new address and review a new
+  plan:
+
+  ```bash
+  terraform state rm azurerm_storage_container.documents
+  terraform import -var-file=deploy.local.tfvars azapi_resource.documents_container \
+    "/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/rg-${BASE}/providers/Microsoft.Storage/storageAccounts/${STORAGE_ACCOUNT}/blobServices/default/containers/documents"
+  ```
+
+  Fresh deployments skip this migration. Do not apply while the old address is
+  still in state. `terraform import` reads the approved variables from
+  `deploy.local.tfvars`; keep the exported `TF_VAR_postgres_admin_password` in
+  the shell, because the configuration reads that variable too.
+- The AGC frontend, security policy and WAF policy are created with
+  Prevention mode, `Microsoft_DefaultRuleSet` 2.1 only, request body checks,
+  a 128 KB request body limit, a 40 MB file upload limit and an optional
+  negated `RemoteAddr` `IPMatch` block rule when `waf_allowed_ip_cidrs` is
+  non-empty. The block rule exempts `RequestUri` beginning with
+  `/.well-known/acme-challenge/` for HTTP-01 certificate validation. AGC has
+  no WAF rate-limit rule.
+- The ALB controller identity has a federated credential for
+  `system:serviceaccount:azure-alb-system:alb-controller-sa` and three role
+  assignments: Reader on the AKS node resource group, AppGw for Containers
+  Configuration Manager on the application resource group and Network
+  Contributor on the AGC subnet.
+- Subnet prefixes do not overlap the AKS service CIDR or each other: AKS
+  `10.20.0.0/20`, AGC `10.20.16.0/24`, private endpoints `10.20.17.0/24`,
+  PostgreSQL `10.20.18.0/24`. Record any change to these locals in the plan.
 - The AKS node pool is two `Standard_D2s_v5` nodes. It is not autoscaling.
-- The provider version in the plan matches the version you intend to record.
+- The `azurerm` and `azapi` provider versions in the plan match the versions
+  you intend to record.
 
 Record the resource types and check for static-secret resources without
 printing secret values:
@@ -431,6 +574,189 @@ close the open check in [ticket 27](../../.scratch/stratum/issues/27-terraform.m
 Do not change `deploy.local.tfvars` between this plan and the apply. A changed
 value needs a new plan and a new approval.
 
+The GitHub deploy workflow does not load `deploy.local.tfvars`; it uses
+Terraform defaults. A later workflow apply reverts an override that exists only
+in this local file. Put settings that a workflow deployment must keep in
+reviewed Terraform defaults or an input the workflow passes. The workflow also
+stops before apply if the saved plan has any delete or replacement action, so
+an approved replacement or migration uses this manual runbook path.
+
+### 4.1 Existing deployments from before ticket 41
+
+An existing deployment that reuses its own `name_prefix` and `environment` owns
+the `base` names, so the section 3 name check prints `false` for the ACR and
+the storage account. For an existing deployment this is expected: it skips the
+name-availability gate and confirms ownership instead:
+
+```bash
+az acr show --name "$ACR_NAME" --query id -o tsv
+az storage account show --name "$STORAGE_ACCOUNT" \
+  --query "{id:id,resourceGroup:resourceGroup}" -o json
+```
+
+The ACR and storage account must belong to the existing deployment in the
+approved subscription. Stop if another owner holds either name. A fresh
+deployment must still pass the `nameAvailable` check.
+
+The module moves AKS into the module VNet and changes PostgreSQL from public
+access to VNet integration. Terraform cannot apply either change in place:
+
+- **AKS:** the cluster moves into the module VNet, so Terraform replaces it.
+  The old cluster's in-cluster data and Helm release history are lost with it;
+  the new cluster gets a first install.
+- **PostgreSQL:** the existing public server cannot become VNet-integrated in
+  place, so the plan shows a PostgreSQL replacement. Because
+  `azurerm_postgresql_flexible_server.main` has `prevent_destroy = true`, the
+  plan fails before it can change anything.
+
+Do not remove `prevent_destroy` to force either replacement. For an approved
+existing deployment, migrate the PostgreSQL data before the cutover:
+
+1. Freeze writes and verify a quiet queue. Scale the API to zero to stop new
+   uploads, then pause the worker ScaledObject with the section 11.2 pause
+   annotation before you scale the worker down; KEDA can start workers again
+   while messages remain queued:
+
+   ```bash
+   kubectl -n stratum scale deployment/stratum-stratum-api --replicas=0
+   kubectl -n stratum annotate scaledobject stratum-stratum-worker \
+     autoscaling.keda.sh/paused=true --overwrite
+   kubectl -n stratum scale deployment/stratum-stratum-worker --replicas=0
+   kubectl -n stratum scale deployment/stratum-stratum-relay --replicas=0
+   ```
+
+   Wait until `kubectl -n stratum get pods` shows no API, relay or worker Pods.
+   Wait at least 5 minutes after the last worker Pod stops so any Service Bus
+   lock it held expires; no Pod remains to renew a lock or acknowledge a
+   delivery after that. Record the queue counters:
+
+   ```bash
+   az servicebus queue show -g "rg-${BASE}" --namespace-name "sb-${BASE}" \
+     --name documents \
+     --query "countDetails.{active:activeMessageCount,deadLetter:deadLetterMessageCount,scheduled:scheduledMessageCount}" \
+     -o json
+   ```
+
+   Record the queue counts and the row counts for `tenants`, `documents`,
+   `document_chunks` and `outbox`. Active messages stay in Service Bus for the
+   new worker. No old worker can finish a delivery and acknowledge it after
+   the dump.
+2. Take a logical backup from a host that can reach the old public server and
+   verify it restores into a throwaway PostgreSQL 17 server with `pgvector`:
+
+   ```bash
+   pg_dump --format=custom --no-owner --no-acl \
+     --dbname="postgresql://<login>:<encoded-password>@<old-fqdn>:5432/stratum?sslmode=require" \
+     --file=stratum-before-private.dump
+   ```
+
+   Check that the throwaway restore succeeds and the row counts match. Keep
+   the dump in the approved secret store. The old server's automated backups
+   are deleted with the server, so keep the verified dump until the new server
+   has its own backups.
+3. Prepare the reviewed migration change. Keep `prevent_destroy` in the module
+   and keep the container state migration from the plan review list. With
+   release-owner approval:
+   - Back up the application resource group `CanNotDelete` lock, then remove
+     only that lock for the cutover window. The lock covers the old AKS cluster
+     and the old PostgreSQL server, so neither can be deleted while it exists:
+
+     ```bash
+     az lock show --name "lock-${BASE}-rg" --resource-group "rg-${BASE}" \
+       > /tmp/stratum-lock-backup.json
+     az lock delete --name "lock-${BASE}-rg" --resource-group "rg-${BASE}"
+     ```
+
+   - Retire the old AKS AcrPull assignment while the lock is absent and the old
+     cluster still exists. `azurerm_role_assignment.aks_acr_pull` replaces
+     because the new cluster has a new kubelet identity, and an Azure
+     resource-group `CanNotDelete` lock also blocks deletion of role
+     assignments. Remove it from state and delete it out of band:
+
+     ```bash
+     export OLD_KUBELET_ID="$(az aks show -g "rg-${BASE}" -n "aks-${BASE}" \
+       --query identityProfile.kubeletidentity.objectId -o tsv)"
+     terraform state rm azurerm_role_assignment.aks_acr_pull
+     az role assignment delete --assignee "$OLD_KUBELET_ID" --role AcrPull \
+       --scope "$(az acr show -g "rg-${BASE}" -n "$ACR_NAME" --query id -o tsv)"
+     ```
+
+     Delete the assignment before the old cluster because its kubelet identity
+     is removed with the cluster. The new plan recreates the assignment for
+     the new kubelet identity. The `azurerm_federated_identity_credential`
+     resources update in place to the new OIDC issuer; the recreated lock
+     allows creates and updates but not deletes.
+   - Remove the old `azurerm_kubernetes_cluster.main`,
+     `azurerm_postgresql_flexible_server.main`,
+     `azurerm_postgresql_flexible_server_database.stratum`,
+     `azurerm_postgresql_flexible_server_configuration.pgvector` and
+     `azurerm_postgresql_flexible_server_configuration.require_secure_transport`
+     resources from Terraform state, then delete the old AKS cluster and the old
+     public PostgreSQL server out of band. The old cluster's Helm releases are
+     deleted with it.
+   - Retire and import the `documents` container state address as shown in the
+     plan review list so the existing Blob data stays in place.
+   - If the cutover stops after the lock is removed and before the approved
+     apply recreates it (approval is withheld, the plan fails, the apply fails
+     before it creates the lock, or the work is interrupted), restore the
+     resource group lock before you leave:
+
+     ```bash
+     az lock create --name "lock-${BASE}-rg" --resource-group "rg-${BASE}" \
+       --lock-type CanNotDelete \
+       --notes "Stratum deployment guardrail (ticket 34): remove only through a reviewed teardown."
+     az lock show --name "lock-${BASE}-rg" --resource-group "rg-${BASE}" \
+       --query "properties.level" -o tsv
+     ```
+
+     Expected: `CanNotDelete`. Record the stopped cutover and the restored lock
+     in ticket 34.
+
+   The recreated `azurerm_management_lock.resource_group` cannot block the old
+   resources or the old AcrPull assignment because they are already deleted
+   before the apply. If the deployment cannot accept this downtime, create the
+   replacement server first under a temporary distinct name in a separately
+   reviewed configuration, switch to it, and retire the old server afterwards.
+4. Run a new plan and get approval for it; do not apply the earlier plan that
+   stopped at `prevent_destroy`:
+
+   ```bash
+   terraform plan -var-file=deploy.local.tfvars -out=/tmp/stratum.tfplan
+   terraform show -no-color /tmp/stratum.tfplan > /tmp/stratum-tfplan.txt
+   ```
+
+   The reviewed plan creates the new VNet, AKS cluster, private PostgreSQL
+   server, AGC/WAF edge and identities, recreates the missing application
+   resource group lock and the AcrPull assignment, and shows no destroy for
+   the removed resources. It must also show no replacement of a role
+   assignment or other resource that the recreated lock would block. Apply it
+   only after approval with section 5.
+5. After the approved manual apply creates the private server, restore the
+   dump from a host inside the VNet or from a Job in the cluster, because the
+   new server has no public endpoint:
+
+   ```bash
+   pg_restore --no-owner --no-acl \
+     --dbname="postgresql://<login>:<encoded-password>@<new-fqdn>:5432/stratum?sslmode=require" \
+     stratum-before-private.dump
+   ```
+
+   Verify the restored row counts match the freeze counts, then run the migrate
+   Job and verify the `VECTOR` extension and that `document_chunks` has
+   embeddings. Before you deploy the chart, compare the queue with the freeze
+   record: `active`, `deadLetter` and `scheduled` must match the recorded counts
+   unless messages reached the 30-day queue TTL. If `active` is lower, stop
+   and reconcile the missing messages before you open writes.
+6. Update `database.url` to the new `postgres_fqdn` output, deploy the chart
+   and run the section 10 smoke checks. Verify `az lock list` shows
+   `CanNotDelete` on the application resource group again. On the new cluster
+   KEDA is not paused; it scales the worker for queued messages and the relay
+   publishes the restored outbox rows. Resume writes after the smoke checks
+   pass, then retire the dump copies with approval.
+
+Record the backup verification, the cutover window, the lock timeline, the new
+plan approval and the post-restore row counts in ticket 34.
+
 Stop here for approval. Send the plan summary, the provider version and the
 open decisions to the release owner. Do not apply an unapproved plan.
 
@@ -453,13 +779,21 @@ export PG_FQDN="$(terraform output -raw postgres_fqdn)"
 export API_CLIENT_ID="$(terraform output -raw api_identity_client_id)"
 export WORKER_CLIENT_ID="$(terraform output -raw worker_identity_client_id)"
 export KEDA_CLIENT_ID="$(terraform output -raw keda_identity_client_id)"
+export AGC_ID="$(terraform output -raw agc_id)"
+export AGC_FRONTEND_NAME="$(terraform output -raw agc_frontend_name)"
+export AGC_FRONTEND_FQDN="$(terraform output -raw agc_frontend_fqdn)"
+export AGC_SUBNET_PREFIX="$(terraform output -raw agc_subnet_prefix)"
+export WAF_POLICY_ID="$(terraform output -raw waf_policy_id)"
+export ALB_CLIENT_ID="$(terraform output -raw alb_controller_identity_client_id)"
+export POSTGRES_PRIVATE_DNS_ZONE="$(terraform output -raw postgres_private_dns_zone)"
 ```
 
 Record the outputs without secrets:
 
 ```bash
-printf 'rg=%s\ncluster=%s\nacr=%s\nsb=%s\nstorage=%s\npg=%s\n' \
-  "$RESOURCE_GROUP" "$CLUSTER" "$ACR" "$SB_NAMESPACE" "$STORAGE_ACCOUNT" "$PG_FQDN"
+printf 'rg=%s\ncluster=%s\nacr=%s\nsb=%s\nstorage=%s\npg=%s\nagc=%s\nagc_frontend=%s\nwaf=%s\npostgres_dns=%s\n' \
+  "$RESOURCE_GROUP" "$CLUSTER" "$ACR" "$SB_NAMESPACE" "$STORAGE_ACCOUNT" "$PG_FQDN" \
+  "$AGC_ID" "$AGC_FRONTEND_FQDN" "$WAF_POLICY_ID" "$POSTGRES_PRIVATE_DNS_ZONE"
 ```
 
 Checks:
@@ -480,6 +814,17 @@ az postgres flexible-server parameter show -g "$RESOURCE_GROUP" -s "pg-${BASE}" 
 az role assignment list \
   --scope "$(az servicebus queue show -g "$RESOURCE_GROUP" --namespace-name "$SB_NAMESPACE" --name documents --query id -o tsv)" \
   --query "[].{role:roleDefinitionName,principal:principalId}" -o table
+
+az postgres flexible-server show -g "$RESOURCE_GROUP" -n "pg-${BASE}" \
+  --query "{publicNetworkAccess:network.publicNetworkAccess,delegatedSubnet:network.delegatedSubnetResourceId,privateDnsZone:network.privateDnsZoneArmResourceId,sku:sku.name,zone:availabilityZone,ha:highAvailability,backups:backup.backupRetentionDays}" \
+  -o json
+az postgres flexible-server firewall-rule list -g "$RESOURCE_GROUP" -s "pg-${BASE}" -o table
+az storage account show -n "$STORAGE_ACCOUNT" -g "$RESOURCE_GROUP" \
+  --query "{publicNetworkAccess:publicNetworkAccess,allowSharedKeyAccess:allowSharedKeyAccess,nestedPublicItems:allowNestedItemsToBePublic}" -o json
+az network private-endpoint list -g "$RESOURCE_GROUP" \
+  --query "[].{name:name,state:privateLinkServiceConnections[0].privateLinkServiceConnectionState.status,group:privateLinkServiceConnections[0].groupIds[0]}" -o table
+az resource show --ids "$WAF_POLICY_ID" \
+  --query "{settings:properties.policySettings,managedRules:properties.managedRules.managedRuleSets[].{type:ruleSetType,version:ruleSetVersion}}" -o json
 ```
 
 Expected:
@@ -489,7 +834,15 @@ Expected:
 - The extension parameter is `VECTOR`.
 - The queue has the API Sender, Worker Receiver, Worker Sender and KEDA
   Receiver role assignments.
-- The Blob container is private.
+- PostgreSQL reports `publicNetworkAccess: Disabled`, the PostgreSQL delegated
+  subnet, the private DNS zone, `GP_Standard_D2ds_v5`, primary zone `1`, HA
+  `ZoneRedundant` with standby zone `2`, 14-day backups and no firewall rules.
+- Blob reports `publicNetworkAccess: Disabled`, `allowSharedKeyAccess: false`,
+  nested public items disabled, the `documents` container is private, and the
+  blob private endpoint is `Approved` in the private-endpoint subnet.
+- WAF is `Prevention` with DRS 2.1 only, request body checks enabled, a 128 KB
+  request body limit and a 40 MB file upload limit. The AGC frontend FQDN is
+  recorded for the DNS CNAME.
 
 Connect kubectl:
 
@@ -692,6 +1045,45 @@ kubectl -n observability port-forward svc/jaeger 16686:16686
 Alertmanager uses a default receiver with no external notification
 integration. Add a receiver before you depend on paging.
 
+### 7.2 Install the AGC ALB Controller and cert-manager
+
+Install these before the app chart. The ALB Controller installs the Gateway API
+CRDs needed by cert-manager and the chart's ingress resources.
+
+```bash
+helm upgrade --install alb-controller \
+  oci://mcr.microsoft.com/application-lb/charts/alb-controller \
+  --namespace azure-alb-system \
+  --create-namespace \
+  --version 1.13.1 \
+  --set albController.namespace=azure-alb-system \
+  --set albController.podIdentity.clientID="$ALB_CLIENT_ID" \
+  --set albController.installGatewayApiCRDs=true \
+  --set albController.securityPolicyFeatureFlag=true \
+  --wait --timeout 10m
+kubectl -n azure-alb-system rollout status deployment/alb-controller --timeout=5m
+kubectl get gatewayclass azure-alb-external -o yaml
+
+helm upgrade --install cert-manager \
+  oci://quay.io/jetstack/charts/cert-manager \
+  --namespace cert-manager \
+  --create-namespace \
+  --version v1.19.3 \
+  --set config.enableGatewayAPI=true \
+  --set crds.enabled=true \
+  --wait --timeout 10m
+kubectl -n cert-manager rollout status deployment/cert-manager --timeout=5m
+kubectl -n cert-manager rollout status deployment/cert-manager-cainjector --timeout=5m
+kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=5m
+```
+
+Checks:
+
+- `GatewayClass azure-alb-external` shows `Accepted=True`.
+- All three cert-manager deployments are Ready.
+- The `alb-controller` pod has workload identity annotations for
+  `$ALB_CLIENT_ID`; no client secret is present.
+
 ## 8. Prepare and render the chart values
 
 ```bash
@@ -707,7 +1099,7 @@ the repository and delete it after the run.
 Check for placeholders. This must print nothing:
 
 ```bash
-grep -nE '00000000-0000-0000-0000-000000000000|stratum\.azurecr\.io|stratum-sb|stratumsa|url: ""' \
+grep -nE '00000000-0000-0000-0000-000000000000|stratum\.azurecr\.io|stratum-sb|stratumsa|url: ""|api\.example\.com|ops@example\.com|alb-example|frontend-example|waf-example' \
   /tmp/stratum-aks.yaml
 ```
 
@@ -754,7 +1146,20 @@ Check the rendered output:
 - `seed.enabled` is `true`.
 - The Secret has non-empty `DATABASE_URL`, `EMBEDDING_API_KEY` and
   `LLM_API_KEY` when the providers are `openai`.
-- No Ingress object appears. Traffic is port-forward only.
+- `ingress.enabled` is `true`, `ingress.hostname` is `API_HOSTNAME`,
+  `ingress.tls.acmeEmail` is `ACME_EMAIL`, and `networkPolicy.apiIngressCidrs`
+  contains the AGC subnet prefix.
+- The rendered Gateway is `stratum-stratum-api` with class
+  `azure-alb-external`, ALB ID annotation `$AGC_ID`, frontend
+  `$AGC_FRONTEND_NAME`, listeners `http` on 80 and `https` on 443, and
+  certificate Secret `stratum-stratum-api-tls`.
+- The HTTPS HTTPRoute points to `stratum-stratum-api:8080`; the HTTP HTTPRoute
+  redirects with `301` to HTTPS on port 443; the Issuer solver references the
+  Gateway `http` listener; the Certificate names `$API_HOSTNAME`; the
+  WebApplicationFirewallPolicy targets the Gateway with `$WAF_POLICY_ID`.
+- The API NetworkPolicy allows port 8080 only from the AGC subnet prefix and
+  port 9090 from `observability`. The observability stack still has no
+  Ingress; smoke uses the port-forward.
 
 Do not share `/tmp/stratum-rendered.yaml`. It contains the Secret values in
 plain text.
@@ -783,6 +1188,7 @@ kubectl -n stratum rollout status deployment/stratum-stratum-api --timeout=5m
 kubectl -n stratum rollout status deployment/stratum-stratum-relay --timeout=5m
 kubectl -n stratum get scaledobject stratum-stratum-worker
 kubectl -n stratum get pdb
+kubectl -n stratum get gateway,httproute,issuer,certificate,webapplicationfirewallpolicy
 ```
 
 Expected:
@@ -794,6 +1200,9 @@ Expected:
 - The worker Deployment has 0 replicas. KEDA owns it.
 - The ScaledObject is `Ready=True` and `Active=False` while the queue is empty.
 - The API PDB shows `ALLOWED DISRUPTIONS` of at least 1.
+- Gateway and HTTPRoutes are Accepted. The Issuer is Ready. The Certificate
+  becomes Ready after the DNS CNAME exists. The WAF policy targets the
+  Gateway.
 
 The seed Job spec and log contain `seed.apiKey`. Delete the Job after every
 deployment, including upgrades, so the key is not left in the namespace:
@@ -828,7 +1237,31 @@ kubectl -n stratum get pods -l app.kubernetes.io/component=api \
 The output must be the API client ID. If it is empty, the pod label
 `azure.workload.identity/use` is missing. Check the Deployment template.
 
+Create the DNS CNAME at your DNS provider from `API_HOSTNAME` to
+`$AGC_FRONTEND_FQDN`, wait for propagation, then wait for the Certificate:
+
+```bash
+dig +short CNAME "$API_HOSTNAME"
+kubectl -n stratum get challenges
+kubectl -n stratum describe certificate stratum-stratum-api-tls
+kubectl -n stratum get certificate stratum-stratum-api-tls \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}'; echo
+```
+
+Certificate `Ready` becomes `True` only after the HTTP-01 challenge succeeds.
+Then check HTTPS and the redirect:
+
+```bash
+curl -fsS --max-time 10 "https://$API_HOSTNAME/healthz"
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 \
+  "http://$API_HOSTNAME/healthz"
+# Expected: 301 https://$API_HOSTNAME/healthz
+```
+
 ## 10. Verify live
+
+The port-forward below drives the smoke checks. Section 10.5 verifies the
+public AGC HTTPS listener and private data access.
 
 Open a second terminal for the port-forward. Keep it open during the test.
 
@@ -989,6 +1422,14 @@ the kind/KEDA run and is not the AKS record.
 - Terraform plan resource types, the static-secret resource check, the
   sensitive `administrator_password` line and the apply result (ticket 27).
 - Resource names and outputs. Do not record secrets.
+- AGC frontend FQDN, AGC ID, WAF policy ID, ALB controller identity client ID,
+  ALB Controller and cert-manager versions, DNS CNAME, Certificate Ready
+  status, HTTPS and redirect results, WAF block result and API NetworkPolicy
+  AGC CIDR.
+- Private data evidence: PostgreSQL public access disabled, delegated subnet,
+  private DNS zone, SKU/zones/HA/backup settings and empty firewall rules;
+  Blob public access and shared-key access disabled, private container,
+  private endpoint and private DNS resolution.
 - Terraform safety guardrails: `budget_name` output, monthly amount, alert
   email, `resource_group_lock` output, the state resource group
   `CanNotDelete` lock, state blob versioning and 30-day delete retention, and
@@ -1012,6 +1453,51 @@ the kind/KEDA run and is not the AKS record.
   the Grafana `Stratum pipeline` dashboard and one trace in Jaeger.
 - Every item from section 1 that the run did not cover.
 
+### 10.5 Edge, WAF and private-data checks
+
+Run these checks against the public hostname after Certificate Ready:
+
+```bash
+curl -fsS --max-time 10 "https://$API_HOSTNAME/healthz"
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 \
+  "http://$API_HOSTNAME/healthz"
+curl -sS -o /dev/null -w '%{http_code}\n' --max-time 10 \
+  "https://$API_HOSTNAME/healthz?id=1%20or%201=1"
+```
+
+Expected: `/healthz` succeeds over HTTPS, the HTTP request returns `301` with an
+HTTPS location, and the SQL-injection test request returns `403` from the WAF
+in Prevention mode. The public HTTPS HTTPRoute exposes only `/v1` paths and
+Exact `/healthz`; `/readyz` stays internal for Kubernetes probes and the
+port-forward. AGC has no WAF rate-limit rule and Terraform creates no WAF
+diagnostic log settings; keep the curl outputs and WAF policy settings as
+evidence. If `waf_allowed_ip_cidrs` is non-empty, a request from a client
+outside the list also returns `403`, except on the exempt
+`/.well-known/acme-challenge/` path.
+
+Check the ingress objects and API NetworkPolicy:
+
+```bash
+kubectl -n stratum get gateway stratum-stratum-api -o yaml
+kubectl -n stratum get httproute
+kubectl -n stratum get issuer,certificate
+kubectl -n stratum get webapplicationfirewallpolicy -o yaml
+kubectl -n stratum get networkpolicy stratum-stratum-api -o yaml
+```
+
+Check private DNS resolution from a temporary Pod in the app namespace:
+
+```bash
+kubectl -n stratum run dns-check --rm -i --restart=Never \
+  --image=busybox:1.36 -- sh -c \
+  "nslookup pg-${BASE}.postgres.database.azure.com; nslookup ${STORAGE_ACCOUNT}.blob.core.windows.net"
+```
+
+Both names must resolve to private addresses from the VNet; record the output
+without any secret. The upload checks in section 10 can still use the
+port-forward if the certificate is not yet Ready, but a public-endpoint check
+requires `Ready=True` and the DNS CNAME.
+
 ## 11. Rollback
 
 Choose the smallest rollback that restores service. Do not destroy resources
@@ -1025,6 +1511,7 @@ to fix an application error.
 | The new application revision is bad | Roll back the Helm release | None |
 | The observability revision is bad | `helm rollback stratum-observability <revision> -n observability` | Metrics and traces reset |
 | One image tag is bad | Install the previous tags | None |
+| API TLS ingress or WAF config is wrong | Fix the values and `helm upgrade`, or roll back the Helm release; inspect `Gateway`, `HTTPRoute`, `Issuer`, `Certificate` and `WebApplicationFirewallPolicy` in `stratum`. Fix DNS separately | None |
 | The queue backs up or the worker loops | Pause KEDA, stop the API, fix the worker | Messages stay; dead letters expire after 30 days |
 | A migration must be undone | Run `/migrate -down` in a one-off Job | Drops all tables and rows |
 | The whole environment must go | Uninstall the chart, remove the guardrails in a reviewed change, then `terraform destroy` | Deletes the database, blobs, queue and images |
@@ -1220,6 +1707,8 @@ resources. Read the destroy plan before you apply it.
 helm uninstall stratum -n stratum
 helm uninstall stratum-observability -n observability
 helm uninstall keda -n kube-system
+helm uninstall alb-controller -n azure-alb-system
+helm uninstall cert-manager -n cert-manager
 
 cd infra/terraform/azure
 export RESOURCE_GROUP="$(terraform output -raw resource_group)"
@@ -1232,8 +1721,9 @@ terraform apply /tmp/stratum-destroy.tfplan
 ```
 
 The destroy plan removes the resource group, AKS, ACR images, Service Bus
-queue, storage account, PostgreSQL server and all identities. This deletes
-all data. It cannot be undone.
+queue, storage account, PostgreSQL server, the VNet, the AGC/WAF edge, private
+endpoints and private DNS zones, and all identities. This deletes all data. It
+cannot be undone.
 
 After the destroy:
 
@@ -1268,9 +1758,12 @@ lock restore and verification steps in
 [github-oidc-deploy.md](github-oidc-deploy.md#emergency-access-revocation-while-keeping-the-deployment).
 Run that procedure's preflight before removing the lock to load the approved
 `deploy.local.tfvars` inputs and PostgreSQL password, and pass the reviewed
-empty or replacement `deploy_principal_id`. Do not use the section 11.4
-teardown procedure for this. Record the revocation and lock timeline, rotate
-affected credentials, and confirm `az lock list` shows `CanNotDelete` restored.
+empty or replacement `deploy_principal_id`. If the compromised principal is
+the ALB controller workload identity, also remove its federated credential and
+the three `azurerm_role_assignment.alb_*` grants in a reviewed Terraform
+change. Do not use the section 11.4 teardown procedure for this. Record the
+revocation and lock timeline, rotate affected credentials, and confirm
+`az lock list` shows `CanNotDelete` restored.
 
 ## 12. Close-out
 
@@ -1280,8 +1773,12 @@ affected credentials, and confirm `az lock list` shows `CanNotDelete` restored.
       path summary.
 - [ ] Confirm the seed Job is deleted and the seed key is not in the
       repository. Limit access to the Helm release Secret.
+- [ ] Record the AGC/WAF/TLS evidence, the DNS CNAME and Certificate Ready
+      result, HTTPS/redirect/WAF checks, API NetworkPolicy AGC CIDR and the
+      PostgreSQL/Blob private-access results in ticket 34.
 - [ ] Update ticket 27 with the Terraform plan, the static-secret check and
-      the apply result.
+      the apply result, including the AKS VNet replacement warning for any
+      pre-ticket-41 cluster.
 - [ ] Update ticket 28 with the live Service Bus result from section 10.
 - [ ] Update `docs/mvp.md` and the release checklist only with observed
       evidence.
@@ -1303,3 +1800,5 @@ affected credentials, and confirm `az lock list` shows `CanNotDelete` restored.
 - Autoscaling decision: [`docs/adr/0004-keda-autoscaling.md`](../adr/0004-keda-autoscaling.md)
 - Broker port decision: [`docs/adr/0001-broker-port.md`](../adr/0001-broker-port.md)
 - Local kind stack: [`infra/kind/README.md`](../../infra/kind/README.md)
+- External and private access decision/evidence:
+  [ticket 41](../../.scratch/stratum/issues/41-safe-external-private-access.md)

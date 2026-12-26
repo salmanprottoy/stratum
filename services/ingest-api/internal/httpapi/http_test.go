@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,10 +27,16 @@ import (
 
 type harness struct {
 	server  *httptest.Server
+	handler http.Handler
 	repo    *testutil.FakeRepo
 	blobs   *storage.MemoryBlobStore
 	tenantA uuid.UUID
 	tenantB uuid.UUID
+}
+
+type asyncResult struct {
+	status int
+	err    error
 }
 
 func newHarness(t *testing.T) *harness {
@@ -59,9 +67,10 @@ func newHarnessWith(t *testing.T, configure func(*testutil.FakeRepo, *httpapi.Se
 	if configure != nil {
 		configure(repo, server)
 	}
-	ts := httptest.NewServer(server.Routes())
+	handler := server.Routes()
+	ts := httptest.NewServer(handler)
 	t.Cleanup(ts.Close)
-	return &harness{server: ts, repo: repo, blobs: blobs, tenantA: tenantA, tenantB: tenantB}
+	return &harness{server: ts, handler: handler, repo: repo, blobs: blobs, tenantA: tenantA, tenantB: tenantB}
 }
 
 func multipartBody(t *testing.T, filename, contentType string, data []byte) (*bytes.Buffer, string) {
@@ -101,6 +110,73 @@ func (h *harness) upload(t *testing.T, apiKey, idempotencyKey, filename string, 
 		t.Fatalf("upload: %v", err)
 	}
 	return resp
+}
+
+type gatedAuth struct {
+	inner   httpapi.Authenticator
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newGatedAuth(t *testing.T, inner httpapi.Authenticator) *gatedAuth {
+	t.Helper()
+	g := &gatedAuth{
+		inner:   inner,
+		entered: make(chan struct{}, 16),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(g.open)
+	return g
+}
+
+func (g *gatedAuth) open() {
+	g.once.Do(func() { close(g.release) })
+}
+
+func (g *gatedAuth) Authenticate(ctx context.Context, key string) (uuid.UUID, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	<-g.release
+	return g.inner.Authenticate(ctx, key)
+}
+
+func (h *harness) getDocument(t *testing.T, apiKey, id string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, h.server.URL+"/v1/documents/"+id, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if apiKey != "" {
+		req.Header.Set("X-API-Key", apiKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	return resp
+}
+
+func (h *harness) asyncGetDocument(t *testing.T, apiKey, id string) <-chan asyncResult {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, h.server.URL+"/v1/documents/"+id, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	out := make(chan asyncResult, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			out <- asyncResult{err: err}
+			return
+		}
+		resp.Body.Close()
+		out <- asyncResult{status: resp.StatusCode}
+	}()
+	return out
 }
 
 func (h *harness) remove(t *testing.T, apiKey, id string) *http.Response {
@@ -543,6 +619,150 @@ func TestSearchReturns429WhenAISpendCapIsReached(t *testing.T) {
 		t.Fatalf("search: %v", err)
 	}
 	assertProblem(t, resp, http.StatusTooManyRequests, "ai_spend_cap_exceeded")
+}
+
+func waitForAuthStart(t *testing.T, gate *gatedAuth) {
+	t.Helper()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach authentication")
+	}
+}
+
+func waitForResult(t *testing.T, results <-chan asyncResult, name string) asyncResult {
+	t.Helper()
+	select {
+	case res := <-results:
+		if res.err != nil {
+			t.Fatalf("%s request: %v", name, res.err)
+		}
+		return res
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s request did not finish", name)
+		return asyncResult{}
+	}
+}
+
+func TestAuthOverloadReturns429WithRetryAfter(t *testing.T) {
+	var gate *gatedAuth
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, server *httpapi.Server) {
+		gate = newGatedAuth(t, repo)
+		server.Auth = gate
+		server.AuthMaxConcurrency = 1
+		server.AuthWaitTimeout = 50 * time.Millisecond
+	})
+	defer gate.open()
+
+	first := h.asyncGetDocument(t, "key-a", uuid.NewString())
+	waitForAuthStart(t, gate)
+
+	second := h.getDocument(t, "key-a", uuid.NewString())
+	if got := second.Header.Get("Retry-After"); got != "1" {
+		second.Body.Close()
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+	assertProblem(t, second, http.StatusTooManyRequests, "auth_overloaded")
+
+	gate.open()
+	if res := waitForResult(t, first, "first"); res.status != http.StatusNotFound {
+		t.Fatalf("first request status = %d, want 404", res.status)
+	}
+}
+
+func TestAuthWaitersProceedWhenSlotFrees(t *testing.T) {
+	var gate *gatedAuth
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, server *httpapi.Server) {
+		gate = newGatedAuth(t, repo)
+		server.Auth = gate
+		server.AuthMaxConcurrency = 1
+		server.AuthWaitTimeout = 2 * time.Second
+	})
+	defer gate.open()
+
+	first := h.asyncGetDocument(t, "key-a", uuid.NewString())
+	waitForAuthStart(t, gate)
+	second := h.asyncGetDocument(t, "key-a", uuid.NewString())
+	select {
+	case <-gate.entered:
+		t.Fatal("second request entered authentication while the only slot was busy")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	gate.open()
+	if res := waitForResult(t, first, "first"); res.status != http.StatusNotFound {
+		t.Fatalf("first request status = %d, want 404", res.status)
+	}
+	if res := waitForResult(t, second, "second"); res.status != http.StatusNotFound {
+		t.Fatalf("second request status = %d, want 404", res.status)
+	}
+}
+
+func TestAuthWaitHonorsRequestCancel(t *testing.T) {
+	var gate *gatedAuth
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, server *httpapi.Server) {
+		gate = newGatedAuth(t, repo)
+		server.Auth = gate
+		server.AuthMaxConcurrency = 1
+		server.AuthWaitTimeout = 2 * time.Second
+	})
+	defer gate.open()
+
+	first := h.asyncGetDocument(t, "key-a", uuid.NewString())
+	waitForAuthStart(t, gate)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodGet,
+		h.server.URL+"/v1/documents/"+uuid.NewString(),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-API-Key", "key-b")
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.handler.ServeHTTP(recorder, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("waiting request returned before its context was canceled")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled request did not return")
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("canceled request wrote a response body: %s", recorder.Body.String())
+	}
+
+	gate.open()
+	waitForResult(t, first, "first")
+}
+
+type failingAuth struct {
+	err error
+}
+
+func (f failingAuth) Authenticate(context.Context, string) (uuid.UUID, error) {
+	return uuid.Nil, f.err
+}
+
+func TestAuthUpstreamContextErrorReturns500(t *testing.T) {
+	h := newHarnessWith(t, func(_ *testutil.FakeRepo, server *httpapi.Server) {
+		server.Auth = failingAuth{err: context.DeadlineExceeded}
+	})
+
+	resp := h.getDocument(t, "key-a", uuid.NewString())
+	assertProblem(t, resp, http.StatusInternalServerError, "internal_error")
 }
 
 func assertProblem(t *testing.T, resp *http.Response, wantStatus int, wantCode string) {
