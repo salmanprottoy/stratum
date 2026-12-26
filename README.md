@@ -44,8 +44,8 @@ AGC Gateway API TLS ingress with WAF and private PostgreSQL/Blob access
 See [`docs/deploy/github-oidc-deploy.md`](docs/deploy/github-oidc-deploy.md).
 
 **Release:** [v0.2.0](https://github.com/salmanprottoy/stratum/releases/tag/v0.2.0)
-publishes multi-arch (`linux/amd64`, `linux/arm64`), Trivy-scanned, attested
-container images to GHCR:
+publishes multi-arch (`linux/amd64`, `linux/arm64`), per-platform Trivy-scanned,
+attested container images to GHCR:
 `ghcr.io/salmanprottoy/stratum-ingest-api:v0.2.0` and
 `ghcr.io/salmanprottoy/stratum-ai-worker:v0.2.0`. See
 [`docs/releases/v0.2.0-notes.md`](docs/releases/v0.2.0-notes.md) (prior
