@@ -59,5 +59,10 @@ certificate expiry, and an optional Alertmanager webhook receiver.
   and Alertmanager webhook delivery.
 
 **Merged:** PR #30 (`990883c`) on 2026-12-26; all CI jobs (incl. `terraform`,
-`helm`, `drill`, `integration`, `smoke`) and `CodeQL` passed. Live Azure
-diagnostics, scrape, and webhook delivery verification remains in ticket 34.
+`helm`, `drill`, `integration`, `smoke`) and `CodeQL` passed. In-cluster
+`cert-manager` (`9402`) scraping is included in ticket 34's Prometheus-targets
+check (via PR #33). Live Azure AGC diagnostics ingestion/table names (when
+`ENABLE_EDGE_DIAGNOSTICS=true`) and optional Alertmanager HTTPS webhook
+delivery (when `ALERT_WEBHOOK_URL` is configured) are optional live checks
+when those features are enabled; neither is required for ticket 34's default
+deployment path.

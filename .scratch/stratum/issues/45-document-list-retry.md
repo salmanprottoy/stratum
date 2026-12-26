@@ -110,5 +110,5 @@ tenant's `FAILED` documents. Update the OpenAPI contract and tests.
 
 **Follow-up:** CodeRabbit on PR #31 noted pre-existing unfenced worker writes
 after a superseded claim (a stale worker could mark a document `FAILED` or
-overwrite chunks after a tenant retry is accepted). Tracked as a separate
-cross-cutting ticket spanning schema, Go API, and Python worker.
+overwrite chunks after a tenant retry is accepted). Tracked in
+[`49-worker-claim-fencing.md`](49-worker-claim-fencing.md).
