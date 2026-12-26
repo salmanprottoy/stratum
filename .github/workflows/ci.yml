@@ -71,6 +71,37 @@ jobs:
         if: always()
         run: docker compose -f infra/docker-compose.yml --profile test down -v
 
+  drill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/ingest-api/go.mod
+          cache-dependency-path: services/ingest-api/go.sum
+      - name: Read pinned Terraform version
+        id: terraform_version
+        run: echo "version=$(cat "$GITHUB_WORKSPACE/.terraform-version")" >> "$GITHUB_OUTPUT"
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.terraform_version.outputs.version }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install worker dependencies
+        run: uv sync --project services/ai-worker --extra dev
+      - name: Run backup and restore drill
+        env:
+          DRILL_REPORT: ${{ runner.temp }}/drill-report.json
+        run: make test-drill DRILL_ARGS="--report $DRILL_REPORT"
+      - name: Upload drill evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-restore-drill-report
+          path: ${{ runner.temp }}/drill-report.json
+          if-no-files-found: warn
+
   smoke:
     runs-on: ubuntu-latest
     steps:
@@ -146,6 +177,8 @@ jobs:
         run: python3 scripts/ci/check_deploy_safety.py
       - name: Check private access and ingress
         run: python3 scripts/ci/check_private_access.py
+      - name: Check backup restore drill
+        run: python3 scripts/ci/check_backup_restore.py
       - name: Check AKS render
         run: python3 scripts/ci/check_aks_render.py /tmp/stratum-aks.yaml
       - name: Check observability
