@@ -4,9 +4,9 @@ info:
   version: 0.1.0
   description: |
     Multi-tenant document ingestion and hybrid search.
-    Every tenant-scoped request needs an API key. Every upload needs an
-    Idempotency-Key. Search fuses full-text and vector results with
-    Reciprocal Rank Fusion (ADR-007).
+    Every tenant-scoped request needs an API key sent in X-API-Key or
+    Authorization: Bearer. Every upload needs an Idempotency-Key. Search fuses
+    full-text and vector results with Reciprocal Rank Fusion (ADR-007).
     Unmatched paths return 404. Unsupported methods return 405 with an Allow
     header. Both use application/problem+json with the Problem schema.
     Per-tenant request rate limits return 429 with code rate_limited,
@@ -40,9 +40,9 @@ paths:
       summary: Readiness probe.
       responses:
         '200':
-          description: Database and dependencies are reachable.
+          description: Database is reachable.
         '503':
-          description: A dependency is unavailable.
+          description: The database is unavailable.
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
   /v1/documents:
@@ -55,6 +55,7 @@ paths:
         read the next page. Optional status filters by lifecycle state.
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: status
           in: query
@@ -106,12 +107,13 @@ paths:
       operationId: uploadDocument
       summary: Upload a document.
       description: |
-        Streams the file to blob storage, then commits the document row and the
-        outbox event in one PostgreSQL transaction. Returns 202 for a new
-        document and 200 when the Idempotency-Key already exists with the same
-        content.
+        Buffers the uploaded file in memory up to MAX_UPLOAD_BYTES, writes it
+        to blob storage, then commits the document row and the outbox event in
+        one PostgreSQL transaction. Returns 202 for a new document and 200 when
+        the Idempotency-Key already exists with the same content.
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: Idempotency-Key
           in: header
@@ -176,6 +178,7 @@ paths:
       summary: Read document state for the calling tenant.
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
@@ -190,12 +193,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Document'
+        '400':
+          description: The document ID is not a UUID.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '404':
           description: No document with that ID exists for this tenant.
         '401':
           description: Missing or invalid API key.
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
     delete:
@@ -207,6 +222,7 @@ paths:
         fails, so the client can retry.
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
@@ -254,6 +270,7 @@ paths:
         document states return 409 and do not queue an event.
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
@@ -261,6 +278,12 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: X-Correlation-ID
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 128
       responses:
         '202':
           description: Document returned to PENDING and queued for processing.
@@ -304,6 +327,7 @@ paths:
       summary: Hybrid search over the tenant's chunks.
       security:
         - ApiKeyAuth: []
+        - BearerAuth: []
       requestBody:
         required: true
         content:
@@ -375,6 +399,10 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Tenant API key passed as Authorization Bearer token.
   schemas:
     DocumentStatus:
       type: string

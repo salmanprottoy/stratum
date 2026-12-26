@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/stratum-project/stratum/services/ingest-api/internal/domain"
 )
 
 // Config selects the provider.
@@ -87,6 +89,11 @@ func (e *PermanentError) Unwrap() error {
 	return e.Err
 }
 
+// Is lets application code match permanent provider failures via domain errors.
+func (e *PermanentError) Is(target error) bool {
+	return target == domain.ErrProviderPermanent
+}
+
 // IsPermanent reports whether err is a permanent provider failure.
 func IsPermanent(err error) bool {
 	var permanent *PermanentError
@@ -115,6 +122,11 @@ func (e *UnknownUsageError) Unwrap() error {
 		return nil
 	}
 	return e.Err
+}
+
+// Is lets application code match unknown-usage failures via domain errors.
+func (e *UnknownUsageError) Is(target error) bool {
+	return target == domain.ErrProviderUnknownUsage
 }
 
 // IsUnknownUsage reports whether err may represent a billed provider attempt

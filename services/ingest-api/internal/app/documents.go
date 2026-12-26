@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -104,6 +105,9 @@ func (d *Documents) Upload(ctx context.Context, cmd UploadCommand) (domain.Docum
 	}
 	if cmd.Filename == "" {
 		return domain.Document{}, false, fmt.Errorf("%w: filename is required", domain.ErrInvalid)
+	}
+	if utf8.RuneCountInString(cmd.Filename) > 512 {
+		return domain.Document{}, false, fmt.Errorf("%w: filename is longer than 512 characters", domain.ErrInvalid)
 	}
 	limit := d.MaxUploadBytes
 	if limit <= 0 {

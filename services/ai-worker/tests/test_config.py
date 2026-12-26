@@ -112,3 +112,40 @@ def test_rejects_wrong_embedding_dimension(monkeypatch) -> None:
     monkeypatch.setenv("EMBEDDING_DIM", "768")
     with pytest.raises(ConfigError):
         Settings.from_env()
+
+
+def test_sweeper_settings_only_requires_database_url(monkeypatch) -> None:
+    from stratum_worker.config import SweeperSettings
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/stratum")
+    monkeypatch.setenv("BROKER_BACKEND", "servicebus")
+    monkeypatch.delenv("SERVICEBUS_FQDN", raising=False)
+    monkeypatch.setenv("STORAGE_BACKEND", "azure")
+    monkeypatch.delenv("STORAGE_ACCOUNT_URL", raising=False)
+    monkeypatch.delenv("STORAGE_CONNECTION_STRING", raising=False)
+    monkeypatch.setenv("CLAIM_LEASE_SECONDS", "900")
+    monkeypatch.setenv("LEASE_SWEEP_SECONDS", "30")
+    monkeypatch.setenv("LEASE_SWEEP_BATCH", "50")
+
+    settings = SweeperSettings.from_env()
+    assert settings.database_url == "postgres://user:pass@localhost:5432/stratum"
+    assert settings.claim_lease_seconds == 900
+    assert settings.lease_sweep_seconds == 30
+    assert settings.lease_sweep_batch == 50
+
+
+def test_sweeper_settings_rejects_missing_database_url(monkeypatch) -> None:
+    from stratum_worker.config import SweeperSettings
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(ConfigError):
+        SweeperSettings.from_env()
+
+
+def test_sweeper_settings_rejects_invalid_values(monkeypatch) -> None:
+    from stratum_worker.config import SweeperSettings
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://x")
+    monkeypatch.setenv("LEASE_SWEEP_SECONDS", "0")
+    with pytest.raises(ConfigError):
+        SweeperSettings.from_env()

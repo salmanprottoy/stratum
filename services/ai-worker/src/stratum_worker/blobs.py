@@ -28,8 +28,16 @@ def parse_blob_uri(uri: str) -> tuple[str, str]:
 
 
 class AzureBlobFetcher:
-    def __init__(self, service: BlobServiceClient) -> None:
+    def __init__(
+        self,
+        service: BlobServiceClient,
+        *,
+        container: str | None = None,
+        max_bytes: int = 32 << 20,
+    ) -> None:
         self._service = service
+        self._container = container
+        self._max_bytes = max_bytes
 
     @classmethod
     def from_settings(cls, settings: Settings) -> AzureBlobFetcher:
@@ -40,12 +48,18 @@ class AzureBlobFetcher:
                 account_url=settings.storage_account_url,
                 credential=DefaultAzureCredential(),
             )
-        return cls(service)
+        return cls(
+            service,
+            container=settings.blob_container,
+            max_bytes=settings.max_document_bytes,
+        )
 
     async def get(self, uri: str) -> bytes:
         container, key = parse_blob_uri(uri)
+        if self._container is not None and container != self._container:
+            raise PermanentError("invalid_blob_uri", uri)
         try:
-            return await asyncio.to_thread(self._download, container, key)
+            return await asyncio.to_thread(self._download, container, key, uri)
         except ResourceNotFoundError as exc:
             raise PermanentError("blob_not_found", uri) from exc
         except (TransientError, PermanentError):
@@ -53,6 +67,12 @@ class AzureBlobFetcher:
         except Exception as exc:
             raise TransientError("blob_unavailable", str(exc)) from exc
 
-    def _download(self, container: str, key: str) -> bytes:
+    def _download(self, container: str, key: str, uri: str) -> bytes:
         client = self._service.get_blob_client(container=container, blob=key)
-        return client.download_blob().readall()
+        stream = client.download_blob()
+        buffer = bytearray()
+        for chunk in stream.chunks():
+            if len(buffer) + len(chunk) > self._max_bytes:
+                raise PermanentError("document_too_large", uri)
+            buffer.extend(chunk)
+        return bytes(buffer)

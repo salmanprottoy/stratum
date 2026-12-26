@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from azure.identity.aio import DefaultAzureCredential
 from azure.servicebus import ServiceBusMessage
-from azure.servicebus.aio import ServiceBusClient
+from azure.servicebus.aio import AutoLockRenewer, ServiceBusClient
 
 from .config import Settings
 from .events import DocumentUploaded, InvalidEvent, parse_document_uploaded
@@ -209,17 +209,28 @@ class KafkaBroker:
 class ServiceBusBroker:
     """Azure Service Bus adapter with native abandon, scheduling and dead-letter."""
 
-    def __init__(self, fully_qualified_namespace: str, queue: str) -> None:
+    def __init__(
+        self,
+        fully_qualified_namespace: str,
+        queue: str,
+        *,
+        max_lock_renewal_duration: float = 600.0,
+    ) -> None:
         self.fqdn = fully_qualified_namespace
         self.queue = queue
+        self.max_lock_renewal_duration = max_lock_renewal_duration
         self._credential: DefaultAzureCredential | None = None
         self._client: ServiceBusClient | None = None
         self._receiver = None
         self._sender = None
+        self._renewer: AutoLockRenewer | None = None
 
     async def start(self) -> None:
         self._credential = DefaultAzureCredential()
         self._client = ServiceBusClient(self.fqdn, self._credential)
+        self._renewer = AutoLockRenewer(
+            max_lock_renewal_duration=self.max_lock_renewal_duration
+        )
         receiver = self._client.get_queue_receiver(
             queue_name=self.queue, max_wait_time=5
         )
@@ -230,6 +241,9 @@ class ServiceBusBroker:
         self._sender = sender
 
     async def stop(self) -> None:
+        if self._renewer is not None:
+            await self._renewer.close()
+            self._renewer = None
         if self._sender is not None:
             await self._sender.__aexit__(None, None, None)
             self._sender = None
@@ -253,6 +267,12 @@ class ServiceBusBroker:
                 max_message_count=1, max_wait_time=5
             )
             for message in batch:
+                if self._renewer is not None:
+                    self._renewer.register(
+                        self._receiver,
+                        message,
+                        max_lock_renewal_duration=self.max_lock_renewal_duration,
+                    )
                 attempt = max(1, int(message.delivery_count or 1))
                 body = _message_body(message)
                 try:
@@ -265,12 +285,19 @@ class ServiceBusBroker:
                     event=event,
                     attempt=attempt,
                     ack=lambda m=message: self._receiver.complete_message(m),
-                    retry=lambda _next, _delay, m=message: self._receiver.abandon_message(m),
+                    retry=lambda _next, delay, m=message: self._retry(m, delay),
                     reschedule=lambda delay, m=message: self._reschedule(m, delay),
                     dead_letter=lambda code, m=message: self._receiver.dead_letter_message(
                         m, reason=code
                     ),
                 )
+
+    async def _retry(self, message, delay: float) -> None:
+        if self._receiver is None:
+            raise RuntimeError("broker is not started")
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await self._receiver.abandon_message(message)
 
     async def _reschedule(self, message, delay: float) -> None:
         """Delay a busy event without using a delivery attempt.
@@ -291,7 +318,11 @@ class ServiceBusBroker:
 def build_broker(settings: Settings) -> KafkaBroker | ServiceBusBroker:
     if settings.broker_backend == "kafka":
         return KafkaBroker(settings.kafka_brokers, settings.kafka_topic, settings.kafka_group)
-    return ServiceBusBroker(settings.servicebus_fqdn, settings.servicebus_queue)
+    return ServiceBusBroker(
+        settings.servicebus_fqdn,
+        settings.servicebus_queue,
+        max_lock_renewal_duration=float(settings.claim_lease_seconds),
+    )
 
 
 async def run(broker, worker: WorkerLoop) -> None:

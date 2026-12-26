@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -445,6 +446,53 @@ func TestSearchRejectsEmptyQuery(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestSearchRejectsExplicitZeroLimitAndDefaultsOmitted(t *testing.T) {
+	h := newHarness(t)
+	for i := int64(1); i <= 12; i++ {
+		h.repo.VectorHits = append(h.repo.VectorHits, domain.SearchHit{ChunkID: i, DocumentID: uuid.New(), Content: "hit"})
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/search", strings.NewReader(`{"query":"hello","limit":0}`))
+	req.Header.Set("X-API-Key", "key-a")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("search limit 0: %v", err)
+	}
+	assertProblem(t, resp, http.StatusBadRequest, "invalid_request")
+
+	req, _ = http.NewRequest(http.MethodPost, h.server.URL+"/v1/search", strings.NewReader(`{"query":"hello"}`))
+	req.Header.Set("X-API-Key", "key-a")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("search omitted limit: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body := decode[struct {
+		Results []struct {
+			ChunkID int64 `json:"chunk_id"`
+		} `json:"results"`
+	}](t, resp)
+	if len(body.Results) != 10 {
+		t.Fatalf("omitted limit returned %d results, want 10", len(body.Results))
+	}
+}
+
+func TestUploadLogsInternalErrorOn500(t *testing.T) {
+	var buf bytes.Buffer
+	h := newHarnessWith(t, func(repo *testutil.FakeRepo, s *httpapi.Server) {
+		repo.InsertErr = fmt.Errorf("db boom")
+		s.Log = slog.New(slog.NewJSONHandler(&buf, nil))
+	})
+	resp := h.upload(t, "key-a", "idem-err", "doc.pdf", []byte("%PDF-1.4 hello"))
+	assertProblem(t, resp, http.StatusInternalServerError, "internal_error")
+	if !strings.Contains(buf.String(), "db boom") || !strings.Contains(buf.String(), "upload document") {
+		t.Fatalf("expected upload 500 error in logs, got %s", buf.String())
 	}
 }
 
