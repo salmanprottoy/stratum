@@ -32,12 +32,25 @@ def make_event(data: bytes, tenant_id=None, **payload_overrides) -> DocumentUplo
 
 
 class FakeRepo:
-    def __init__(self, claim: Claim | None = None) -> None:
-        self.claim_result = claim or Claim("claimed", "PROCESSING")
+    def __init__(
+        self,
+        claim: Claim | None = None,
+        *,
+        complete_ok: bool = True,
+        fail_ok: bool = True,
+        release_ok: bool = True,
+    ) -> None:
+        self.claim_result = claim or Claim("claimed", "PROCESSING", token=uuid4())
         self.claim_calls = 0
+        self.complete_ok = complete_ok
+        self.fail_ok = fail_ok
+        self.release_ok = release_ok
         self.completed: list[tuple] = []
+        self.completed_tokens: list = []
         self.failed: list[str] = []
+        self.failed_tokens: list = []
         self.released: list[tuple] = []
+        self.released_tokens: list = []
         self.ai_spend: dict[tuple, int] = {}
         self.ai_reservations: list[int] = []
 
@@ -45,14 +58,26 @@ class FakeRepo:
         self.claim_calls += 1
         return self.claim_result
 
-    async def complete(self, document_id, tenant_id, chunks, metadata):
+    async def complete(self, document_id, tenant_id, chunks, metadata, claim_token):
+        self.completed_tokens.append(claim_token)
+        if not self.complete_ok:
+            return False
         self.completed.append((document_id, tenant_id, chunks, metadata))
+        return True
 
-    async def release(self, document_id, tenant_id):
+    async def release(self, document_id, tenant_id, claim_token):
+        self.released_tokens.append(claim_token)
+        if not self.release_ok:
+            return False
         self.released.append((document_id, tenant_id))
+        return True
 
-    async def fail(self, document_id, tenant_id, error_code):
+    async def fail(self, document_id, tenant_id, error_code, claim_token):
+        self.failed_tokens.append(claim_token)
+        if not self.fail_ok:
+            return False
         self.failed.append(error_code)
+        return True
 
     async def reserve_ai_spend(self, tenant_id, period_start, amount_micros, cap_micros):
         if amount_micros < 0 or cap_micros < 0:
@@ -117,8 +142,10 @@ class FakeMetadata:
 class FakePipeline:
     def __init__(self, outcome) -> None:
         self.outcome = outcome
+        self.final_attempts: list[bool] = []
 
-    async def handle(self, event):
+    async def handle(self, event, *, final_attempt: bool = False):
+        self.final_attempts.append(final_attempt)
         return self.outcome
 
 

@@ -534,16 +534,18 @@ async def test_claim_complete_and_duplicate_delivery() -> None:
     try:
         first = await repo.claim(document_id, tenant_id)
         assert first.kind == "claimed"
+        assert first.token is not None
 
         second = await repo.claim(document_id, tenant_id)
         assert second.kind == "in_progress"
 
-        await repo.complete(
+        assert await repo.complete(
             document_id,
             tenant_id,
             [(0, "hello world", [0.1] * 1536), (1, "second chunk", [0.2] * 1536)],
             {"title": "hello", "entities": ["Acme"]},
-        )
+            first.token,
+        ) is True
 
         duplicate = await repo.claim(document_id, tenant_id)
         assert duplicate.kind == "skip"
@@ -571,11 +573,23 @@ async def test_retry_replaces_the_chunk_set() -> None:
     tenant_id, document_id = await seed_document(dsn)
     repo = await Repository.connect(dsn, lease_seconds=600)
     try:
-        await repo.claim(document_id, tenant_id)
-        await repo.complete(document_id, tenant_id, [(0, "first", [0.1] * 1536)], {})
-        await repo.complete(
-            document_id, tenant_id, [(0, "second", [0.2] * 1536)], {"entities": ["Acme"]}
-        )
+        first = await repo.claim(document_id, tenant_id)
+        assert first.token is not None
+        assert await repo.complete(
+            document_id, tenant_id, [(0, "first", [0.1] * 1536)], {}, first.token
+        ) is True
+
+        await set_status(dsn, document_id, "PENDING")
+        second = await repo.claim(document_id, tenant_id)
+        assert second.token is not None
+        assert second.token != first.token
+        assert await repo.complete(
+            document_id,
+            tenant_id,
+            [(0, "second", [0.2] * 1536)],
+            {"entities": ["Acme"]},
+            second.token,
+        ) is True
 
         connection = await asyncpg.connect(dsn)
         try:
@@ -598,8 +612,11 @@ async def test_fail_marks_the_document() -> None:
     tenant_id, document_id = await seed_document(dsn)
     repo = await Repository.connect(dsn, lease_seconds=600)
     try:
-        await repo.claim(document_id, tenant_id)
-        await repo.fail(document_id, tenant_id, "pdf_parse_failed")
+        claim = await repo.claim(document_id, tenant_id)
+        assert claim.token is not None
+        assert await repo.fail(
+            document_id, tenant_id, "pdf_parse_failed", claim.token
+        ) is True
 
         connection = await asyncpg.connect(dsn)
         try:
@@ -714,8 +731,11 @@ async def test_requeue_keeps_an_indexed_document() -> None:
     tenant_id, document_id = await seed_document(dsn)
     repo = await Repository.connect(dsn, lease_seconds=600)
     try:
-        await repo.claim(document_id, tenant_id)
-        await repo.complete(document_id, tenant_id, [(0, "hello", [0.1] * 1536)], {})
+        claim = await repo.claim(document_id, tenant_id)
+        assert claim.token is not None
+        assert await repo.complete(
+            document_id, tenant_id, [(0, "hello", [0.1] * 1536)], {}, claim.token
+        ) is True
 
         assert await repo.requeue(document_id, tenant_id, "corr-1", "", b"{}") is False
 
@@ -798,3 +818,214 @@ async def test_deleted_during_processing_is_dead_lettered_and_worker_continues()
     finally:
         await repo.close()
         await delete_tenants(dsn, [tenant_id, other_tenant_id])
+
+
+class SupersededBySuccessorMetadata:
+    """Expires the current lease and lets a successor worker complete first."""
+
+    def __init__(self, dsn: str, repo: Repository, document_id, tenant_id) -> None:
+        self.dsn = dsn
+        self.repo = repo
+        self.document_id = document_id
+        self.tenant_id = tenant_id
+
+    async def extract(self, text: str) -> Metadata:
+        await mark_processing(self.dsn, self.document_id, 601)
+        successor = await self.repo.claim(self.document_id, self.tenant_id)
+        assert successor.kind == "claimed"
+        assert successor.token is not None
+        assert await self.repo.complete(
+            self.document_id,
+            self.tenant_id,
+            [(0, "winner chunk", [0.2] * 1536)],
+            {"title": "Winner", "entities": ["Winner"]},
+            successor.token,
+        ) is True
+        return Metadata(title="Stale", summary="should be ignored", entities=["Stale"])
+
+
+async def test_stale_complete_cannot_overwrite_reclaimed_document_or_chunks() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        worker1 = await repo.claim(document_id, tenant_id)
+        assert worker1.token is not None
+        await mark_processing(dsn, document_id, 601)
+
+        worker2 = await repo.claim(document_id, tenant_id)
+        assert worker2.kind == "claimed"
+        assert worker2.token is not None
+        assert worker2.token != worker1.token
+
+        assert await repo.complete(
+            document_id,
+            tenant_id,
+            [(0, "winner", [0.2] * 1536)],
+            {"title": "winner"},
+            worker2.token,
+        ) is True
+
+        assert await repo.complete(
+            document_id,
+            tenant_id,
+            [(0, "stale", [0.1] * 1536)],
+            {"title": "stale"},
+            worker1.token,
+        ) is False
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, claim_token, extracted_meta FROM documents WHERE id = $1",
+                document_id,
+            )
+            contents = [
+                r["content"]
+                for r in await connection.fetch(
+                    "SELECT content FROM document_chunks WHERE document_id = $1 ORDER BY chunk_index",
+                    document_id,
+                )
+            ]
+        finally:
+            await connection.close()
+        assert row["status"] == "INDEXED"
+        assert row["claim_token"] is None
+        assert json.loads(row["extracted_meta"]) == {"title": "winner"}
+        assert contents == ["winner"]
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_stale_complete_rejected_after_requeue_stale() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        worker1 = await repo.claim(document_id, tenant_id)
+        assert worker1.token is not None
+        await mark_processing(dsn, document_id, 601)
+
+        assert await repo.requeue_stale(limit=10) == 1
+        assert await repo.complete(
+            document_id,
+            tenant_id,
+            [(0, "stale", [0.1] * 1536)],
+            {"title": "stale"},
+            worker1.token,
+        ) is False
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, claim_token FROM documents WHERE id = $1", document_id
+            )
+            chunks = await connection.fetchval(
+                "SELECT count(*) FROM document_chunks WHERE document_id = $1", document_id
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "PENDING"
+        assert row["claim_token"] is None
+        assert chunks == 0
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_stale_fail_and_release_rejected_after_reclaim_or_requeue() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        worker1 = await repo.claim(document_id, tenant_id)
+        assert worker1.token is not None
+        await mark_processing(dsn, document_id, 601)
+
+        worker2 = await repo.claim(document_id, tenant_id)
+        assert worker2.kind == "claimed"
+        assert worker2.token is not None
+        assert worker2.token != worker1.token
+
+        assert await repo.fail(document_id, tenant_id, "stale_err", worker1.token) is False
+        assert await repo.release(document_id, tenant_id, worker1.token) is False
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code, claim_token FROM documents WHERE id = $1",
+                document_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "PROCESSING"
+        assert row["error_code"] is None
+        assert row["claim_token"] == worker2.token
+
+        assert await repo.fail(document_id, tenant_id, "real_err", worker2.token) is True
+        assert await repo.requeue(document_id, tenant_id, "corr-retry", "", b"{}") is True
+        assert await repo.fail(document_id, tenant_id, "stale_err", worker2.token) is False
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code, claim_token FROM documents WHERE id = $1",
+                document_id,
+            )
+        finally:
+            await connection.close()
+        assert row["status"] == "PENDING"
+        assert row["error_code"] is None
+        assert row["claim_token"] is None
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])
+
+
+async def test_pipeline_stale_worker_race_does_not_clobber_successor() -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    tenant_id, document_id = await seed_document(dsn)
+    repo = await Repository.connect(dsn, lease_seconds=600)
+    try:
+        pipeline = Pipeline(
+            repo=repo,
+            blobs=FakeBlobs(b"hello"),
+            extractor=FakeExtractor(),
+            embedder=FakeEmbedder(vectors=[[0.01] * 1536]),
+            metadata=SupersededBySuccessorMetadata(dsn, repo, document_id, tenant_id),
+            chunk_size=100,
+            chunk_overlap=10,
+        )
+        delivery = FakeDelivery(
+            make_event(b"hello", tenant_id=tenant_id, document_id=str(document_id))
+        )
+        await WorkerLoop(pipeline=pipeline, repo=repo).handle(delivery)
+
+        assert delivery.acked is True
+        assert delivery.dead is None
+        assert delivery.retried is None
+
+        connection = await asyncpg.connect(dsn)
+        try:
+            row = await connection.fetchrow(
+                "SELECT status, error_code, claim_token, extracted_meta FROM documents WHERE id = $1",
+                document_id,
+            )
+            contents = [
+                r["content"]
+                for r in await connection.fetch(
+                    "SELECT content FROM document_chunks WHERE document_id = $1 ORDER BY chunk_index",
+                    document_id,
+                )
+            ]
+        finally:
+            await connection.close()
+        assert row["status"] == "INDEXED"
+        assert row["error_code"] is None
+        assert row["claim_token"] is None
+        assert json.loads(row["extracted_meta"])["title"] == "Winner"
+        assert contents == ["winner chunk"]
+    finally:
+        await repo.close()
+        await delete_tenants(dsn, [tenant_id])

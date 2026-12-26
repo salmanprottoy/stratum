@@ -191,6 +191,10 @@ func TestRetryDocumentQueuesOutboxAtomicallyAndIsTenantScoped(t *testing.T) {
 	doc := sampleDocument(tenantID, "retry-doc")
 	stageDocument(t, ctx, db, admin, doc, time.Now().UTC())
 	markFailed(t, ctx, admin, tenantID, doc.ID)
+	staleToken := uuid.New()
+	if _, err := admin.Exec(ctx, `UPDATE documents SET claim_token = $3 WHERE tenant_id = $1 AND id = $2`, tenantID, doc.ID, staleToken); err != nil {
+		t.Fatalf("seed claim_token: %v", err)
+	}
 
 	ev := retryEvent(t, doc, "corr-retry", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	crossEvent := ev
@@ -219,15 +223,16 @@ func TestRetryDocumentQueuesOutboxAtomicallyAndIsTenantScoped(t *testing.T) {
 	}
 	var errCode *string
 	var processingStarted *time.Time
+	var claimToken *uuid.UUID
 	if err := admin.QueryRow(ctx, `
-		SELECT status, error_code, processing_started_at
+		SELECT status, error_code, processing_started_at, claim_token
 		  FROM documents
 		 WHERE tenant_id = $1 AND id = $2`, tenantID, doc.ID).
-		Scan(&status, &errCode, &processingStarted); err != nil {
+		Scan(&status, &errCode, &processingStarted, &claimToken); err != nil {
 		t.Fatalf("read row after retry: %v", err)
 	}
-	if status != "PENDING" || errCode != nil || processingStarted != nil {
-		t.Fatalf("row after retry = status %s, error_code %v, processing_started_at %v", status, errCode, processingStarted)
+	if status != "PENDING" || errCode != nil || processingStarted != nil || claimToken != nil {
+		t.Fatalf("row after retry = status %s, error_code %v, processing_started_at %v, claim_token %v", status, errCode, processingStarted, claimToken)
 	}
 	if err := admin.QueryRow(ctx, `SELECT count(*) FROM outbox_events WHERE tenant_id = $1`, tenantID).Scan(&outboxCount); err != nil {
 		t.Fatalf("count outbox after retry: %v", err)

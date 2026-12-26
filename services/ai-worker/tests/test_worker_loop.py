@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+from uuid import uuid4
+
 import pytest
 
 from stratum_worker.consumer import WorkerLoop, run
@@ -40,12 +42,65 @@ def test_retry_backoff_doubles() -> None:
 
 def test_retry_exhaustion_fails_and_dead_letters() -> None:
     repo = FakeRepo()
+    token = uuid4()
     delivery = FakeDelivery(make_event(b"data"), attempt=3)
-    asyncio.run(loop_with(Outcome("retry", "blob_unavailable"), repo=repo).handle(delivery))
+    asyncio.run(
+        loop_with(
+            Outcome("retry", "blob_unavailable", claim_token=token), repo=repo
+        ).handle(delivery)
+    )
 
     assert delivery.dead == "blob_unavailable"
     assert repo.failed == ["blob_unavailable"]
+    assert repo.failed_tokens == [token]
     assert delivery.retried is None
+
+
+def test_worker_loop_passes_final_attempt_flag_to_pipeline() -> None:
+    first_pipeline = FakePipeline(ACK)
+    asyncio.run(
+        WorkerLoop(pipeline=first_pipeline, repo=FakeRepo(), max_attempts=3).handle(
+            FakeDelivery(make_event(b"data"), attempt=1)
+        )
+    )
+    assert first_pipeline.final_attempts == [False]
+
+    final_pipeline = FakePipeline(ACK)
+    asyncio.run(
+        WorkerLoop(pipeline=final_pipeline, repo=FakeRepo(), max_attempts=3).handle(
+            FakeDelivery(make_event(b"data"), attempt=3)
+        )
+    )
+    assert final_pipeline.final_attempts == [True]
+
+
+def test_retry_exhaustion_with_lost_claim_acks_without_dead_letter() -> None:
+    repo = FakeRepo(fail_ok=False)
+    token = uuid4()
+    delivery = FakeDelivery(make_event(b"data"), attempt=3)
+    asyncio.run(
+        loop_with(
+            Outcome("retry", "blob_unavailable", claim_token=token), repo=repo
+        ).handle(delivery)
+    )
+
+    assert delivery.acked is True
+    assert delivery.dead is None
+    assert repo.failed_tokens == [token]
+    assert repo.failed == []
+
+
+def test_retry_exhaustion_without_claim_token_acks_without_unfenced_fail() -> None:
+    repo = FakeRepo()
+    delivery = FakeDelivery(make_event(b"data"), attempt=3)
+    asyncio.run(
+        loop_with(Outcome("retry", "blob_unavailable"), repo=repo).handle(delivery)
+    )
+
+    assert delivery.acked is True
+    assert delivery.dead is None
+    assert repo.failed_tokens == []
+    assert repo.failed == []
 
 
 def test_busy_document_is_rescheduled_without_counting_against_max_attempts() -> None:

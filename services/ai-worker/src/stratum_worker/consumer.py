@@ -56,7 +56,10 @@ class WorkerLoop:
 
     async def handle(self, delivery: Delivery) -> None:
         started = time.monotonic()
-        outcome = await self.pipeline.handle(delivery.event)
+        final_attempt = delivery.attempt >= self.max_attempts
+        outcome = await self.pipeline.handle(
+            delivery.event, final_attempt=final_attempt
+        )
         if self.metrics:
             self.metrics.observe_processing(time.monotonic() - started)
 
@@ -74,10 +77,27 @@ class WorkerLoop:
                 delay = max(30.0, self.retry_base_seconds * (2 ** (delivery.attempt - 1)))
                 await delivery.reschedule(delay)
                 return
-            if delivery.attempt >= self.max_attempts:
-                await self.repo.fail(
-                    delivery.event.document_id, delivery.event.tenant_id, code
+            if final_attempt:
+                if outcome.claim_token is None:
+                    logger.warning(
+                        "retry exhausted without claim token; skipping unfenced fail",
+                        extra={"code": code, "attempt": delivery.attempt},
+                    )
+                    await delivery.ack()
+                    return
+                failed = await self.repo.fail(
+                    delivery.event.document_id,
+                    delivery.event.tenant_id,
+                    code,
+                    outcome.claim_token,
                 )
+                if not failed:
+                    logger.warning(
+                        "claim lost before final failure; ignoring stale write",
+                        extra={"code": code, "attempt": delivery.attempt},
+                    )
+                    await delivery.ack()
+                    return
                 if self.metrics:
                     self.metrics.failed(code)
                     self.metrics.dlq(code)
