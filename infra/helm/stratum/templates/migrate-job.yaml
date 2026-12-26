@@ -1,3 +1,50 @@
+{{- $directUrl := default .Values.database.url .Values.database.directUrl -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "stratum.fullname" . }}-migrate-env
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+type: Opaque
+stringData:
+  DATABASE_URL: {{ required "database.url is required" $directUrl | quote }}
+{{- if .Values.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "stratum.fullname" . }}-migrate
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "stratum.selector" . | nindent 6 }}
+      app.kubernetes.io/component: migrate
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6432
+{{- end }}
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -27,13 +74,16 @@ spec:
           image: "{{ .Values.images.api.repository }}:{{ .Values.images.api.tag }}"
           imagePullPolicy: {{ .Values.images.api.pullPolicy }}
           command: ["/migrate", "up"]
-          # This job is a pre-install hook, so it runs before the release
-          # creates the env secret. Read the URL from values instead.
           env:
             - name: DATABASE_URL
-              value: {{ required "database.url is required" .Values.database.url | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "stratum.fullname" . }}-migrate-env
+                  key: DATABASE_URL
             - name: MIGRATIONS_DIR
               value: "/migrations"
+          resources:
+            {{- toYaml .Values.migrate.resources | nindent 12 }}
           securityContext:
             {{- include "stratum.apiContainerSecurityContext" . | nindent 12 }}
       {{- with .Values.nodeSelector }}

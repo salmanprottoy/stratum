@@ -445,6 +445,19 @@ def check_bootstrap_text(text: str) -> List[str]:
         )
     if "AZURE_CLIENT_ID" not in text:
         errors.append("bootstrap: explicit AZURE_CLIENT_ID reuse path is required")
+    for var_name in (
+        "API_HOSTNAME",
+        "ACME_EMAIL",
+        "ENABLE_EDGE_DIAGNOSTICS",
+    ):
+        if f'gh variable set {var_name} --body "${var_name}" --env "$GITHUB_ENVIRONMENT"' not in text:
+            errors.append(
+                f"bootstrap: must support setting {var_name} on GITHUB_ENVIRONMENT"
+            )
+    if 'gh secret set ALERT_WEBHOOK_URL --env "$GITHUB_ENVIRONMENT"' not in text:
+        errors.append(
+            "bootstrap: must support setting ALERT_WEBHOOK_URL as an environment secret on GITHUB_ENVIRONMENT"
+        )
     return errors
 
 

@@ -592,6 +592,24 @@ jobs:
           kubectl -n "$NAMESPACE" get issuer --request-timeout=30s
           kubectl -n "$NAMESPACE" get certificate --request-timeout=30s
           kubectl -n "$NAMESPACE" get webapplicationfirewallpolicy.alb.networking.azure.io --request-timeout=30s
+          if ! kubectl -n "$NAMESPACE" wait --for=condition=Programmed=True \
+            "gateway/${RELEASE_NAME}-stratum-api" --timeout=300s; then
+            kubectl -n "$NAMESPACE" describe "gateway/${RELEASE_NAME}-stratum-api" --request-timeout=30s || true
+            echo "::error::Gateway ${RELEASE_NAME}-stratum-api did not reach Programmed=True" >&2
+            exit 1
+          fi
+          if ! kubectl -n "$NAMESPACE" wait --for=condition=Ready=True \
+            "certificate/${RELEASE_NAME}-stratum-api-tls" --timeout=300s; then
+            kubectl -n "$NAMESPACE" describe "certificate/${RELEASE_NAME}-stratum-api-tls" --request-timeout=30s || true
+            echo "::error::Certificate ${RELEASE_NAME}-stratum-api-tls did not reach Ready=True" >&2
+            exit 1
+          fi
+          if ! kubectl -n "$NAMESPACE" wait --for=condition=Accepted=True \
+            "webapplicationfirewallpolicy.alb.networking.azure.io/${RELEASE_NAME}-stratum-api-waf" --timeout=300s; then
+            kubectl -n "$NAMESPACE" describe "webapplicationfirewallpolicy.alb.networking.azure.io/${RELEASE_NAME}-stratum-api-waf" --request-timeout=30s || true
+            echo "::error::WebApplicationFirewallPolicy ${RELEASE_NAME}-stratum-api-waf did not reach Accepted=True" >&2
+            exit 1
+          fi
 
       - name: Check rollback path
         run: |

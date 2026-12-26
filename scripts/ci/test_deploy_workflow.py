@@ -523,6 +523,20 @@ class BootstrapTest(unittest.TestCase):
         errors = check_deploy_workflow.check_bootstrap_text(text)
         self.assertTrue(any("display name" in error for error in errors), errors)
 
+    def test_bootstrap_configures_optional_aks_environment_settings(self) -> None:
+        for marker in (
+            "API_HOSTNAME",
+            "ACME_EMAIL",
+            "ENABLE_EDGE_DIAGNOSTICS",
+            "ALERT_WEBHOOK_URL",
+        ):
+            with self.subTest(marker=marker):
+                text = read(BOOTSTRAP).replace(marker, "REMOVED_MARKER")
+                errors = check_deploy_workflow.check_bootstrap_text(text)
+                self.assertTrue(
+                    any(marker in error for error in errors), (marker, errors)
+                )
+
 
 class TerraformDeployTest(unittest.TestCase):
     def test_backend_uses_entra_auth(self) -> None:

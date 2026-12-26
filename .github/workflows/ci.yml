@@ -35,6 +35,9 @@ jobs:
           enable-cache: true
       - run: uv sync --extra dev
       - run: uv run pytest -q
+      - name: Retrieval harness tests
+        working-directory: .
+        run: make test-retrieval
 
   integration:
     runs-on: ubuntu-latest

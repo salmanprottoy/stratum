@@ -180,10 +180,16 @@ def build_overlay(
     acr = values["acr_login_server"]
     servicebus = values["servicebus_namespace"]
     storage = values["storage_account"]
-    database_url = (
-        "postgres://"
+    database_credentials = (
         f"{quote(values['postgres_admin_login'], safe='')}:"
-        f"{quote(password, safe='')}@"
+        f"{quote(password, safe='')}"
+    )
+    database_url = (
+        f"postgres://{database_credentials}@"
+        f"{values['postgres_fqdn']}:6432/stratum?sslmode=require"
+    )
+    direct_database_url = (
+        f"postgres://{database_credentials}@"
         f"{values['postgres_fqdn']}:5432/stratum?sslmode=require"
     )
 
@@ -198,7 +204,10 @@ def build_overlay(
                 "tag": image_tag,
             },
         },
-        "database": {"url": database_url},
+        "database": {
+            "url": database_url,
+            "directUrl": direct_database_url,
+        },
         "broker": {
             "backend": "servicebus",
             "servicebus": {

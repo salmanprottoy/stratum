@@ -10,6 +10,7 @@ REPO = Path(__file__).resolve().parents[2]
 BASE_VALUES = """\
 database:
   url: ""
+  directUrl: ""
 
 embedding:
   provider: openai
@@ -61,10 +62,32 @@ kind: Secret
 metadata:
   name: stratum-stratum-env
 stringData:
-  DATABASE_URL: "postgres://user:pass@db:5432/stratum"
+  DATABASE_URL: "postgres://user:pass@db:6432/stratum"
   STORAGE_CONNECTION_STRING: ""
   EMBEDDING_API_KEY: ""
   LLM_API_KEY: ""
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: stratum-stratum-seed-env
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+stringData:
+  SEED_API_KEY: ""
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: stratum-stratum-migrate-env
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+stringData:
+  DATABASE_URL: "postgres://user:pass@db:5432/stratum"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -76,11 +99,19 @@ spec:
     metadata:
       labels:
         azure.workload.identity/use: "true"
+      annotations:
+        checksum/secret: "abc123"
     spec:
       containers:
         - name: api
           securityContext:
             runAsUser: 65532
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -92,14 +123,25 @@ spec:
     metadata:
       labels:
         azure.workload.identity/use: "true"
+      annotations:
+        checksum/secret: "abc123"
     spec:
       containers:
         - name: relay
           securityContext:
             runAsUser: 65532
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
         - name: sweeper
           securityContext:
             runAsUser: 10001
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -111,11 +153,19 @@ spec:
     metadata:
       labels:
         azure.workload.identity/use: "true"
+      annotations:
+        checksum/secret: "abc123"
     spec:
       containers:
         - name: worker
           securityContext:
             runAsUser: 10001
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
@@ -142,6 +192,10 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: stratum-stratum-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
 spec:
   template:
     spec:
@@ -149,9 +203,46 @@ spec:
         - name: migrate
           env:
             - name: DATABASE_URL
-              value: "postgres://user:pass@db:5432/stratum"
+              valueFrom:
+                secretKeyRef:
+                  name: stratum-stratum-migrate-env
+                  key: DATABASE_URL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
           securityContext:
             runAsUser: 65532
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stratum-stratum-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: stratum
+      app.kubernetes.io/instance: stratum
+      app.kubernetes.io/component: migrate
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6432
 ---
 apiVersion: batch/v1
 kind: Job
@@ -162,9 +253,45 @@ spec:
     spec:
       containers:
         - name: seed
-          command: ["/seed", "-slug", "demo", "-key", ""]
+          command: ["/seed", "-slug", "demo"]
+          env:
+            - name: SEED_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: stratum-stratum-seed-env
+                  key: SEED_API_KEY
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
           securityContext:
             runAsUser: 65532
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stratum-stratum-seed
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: stratum
+      app.kubernetes.io/instance: stratum
+      app.kubernetes.io/component: seed
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6432
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -193,6 +320,10 @@ spec:
           port: 9090
   egress:
     - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6432
         - protocol: TCP
           port: 443
 ---
@@ -355,27 +486,77 @@ metadata:
         errors = check_aks_render.check_aks_render(render, BASE_VALUES)
         self.assertTrue(any("seed Job" in error for error in errors), errors)
 
-    def test_migrate_database_url_must_come_from_values(self):
+    def test_migrate_database_url_must_use_hook_secret_key_ref(self):
         render = BASE_RENDER.replace(
-            """\
-            - name: DATABASE_URL
-              value: "postgres://user:pass@db:5432/stratum"
-          securityContext:
-            runAsUser: 65532""",
             """\
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: stratum-stratum-env
-                  key: DATABASE_URL
-          securityContext:
-            runAsUser: 65532""",
+                  name: stratum-stratum-migrate-env
+                  key: DATABASE_URL""",
+            """\
+            - name: DATABASE_URL
+              value: "postgres://user:pass@db:5432/stratum" """,
         )
         errors = check_aks_render.check_aks_render(render, BASE_VALUES)
         self.assertTrue(
-            any("migrate" in error and "DATABASE_URL" in error for error in errors),
+            any("migrate" in error and "secretKeyRef" in error for error in errors),
             errors,
         )
+
+    def test_migrate_and_seed_require_resources_and_network_policies(self):
+        for marker, needle in (
+            (
+                "kind: NetworkPolicy\nmetadata:\n  name: stratum-stratum-migrate\n",
+                "migrate",
+            ),
+            (
+                "kind: NetworkPolicy\nmetadata:\n  name: stratum-stratum-seed\n",
+                "seed",
+            ),
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(marker, BASE_RENDER)
+                render = BASE_RENDER.replace(
+                    marker,
+                    f"kind: NetworkPolicy\nmetadata:\n  name: stratum-stratum-other-{needle}-removed\n",
+                    1,
+                )
+                errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+                self.assertTrue(
+                    any("NetworkPolicy" in error and needle in error for error in errors),
+                    errors,
+                )
+        for job in ("migrate", "seed"):
+            with self.subTest(job=job):
+                block_start = BASE_RENDER.index(f"kind: Job\nmetadata:\n  name: stratum-stratum-{job}\n")
+                res_idx = BASE_RENDER.index("          resources:\n", block_start)
+                render = (
+                    BASE_RENDER[:res_idx]
+                    + BASE_RENDER[res_idx:].replace("          resources:\n", "          xresources:\n", 1)
+                )
+                errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+                self.assertTrue(
+                    any(job in error and "resources" in error for error in errors),
+                    errors,
+                )
+
+    def test_deployments_require_tmp_volume_and_secret_checksum(self):
+        render = BASE_RENDER.replace('        checksum/secret: "abc123"\n', "", 1)
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("checksum/secret" in error for error in errors), errors
+        )
+        render = BASE_RENDER.replace("              mountPath: /tmp\n", "", 1)
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("/tmp" in error for error in errors), errors
+        )
+
+    def test_api_network_policy_requires_pgbouncer_port(self):
+        render = BASE_RENDER.replace("          port: 6432\n", "")
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("6432" in error for error in errors), errors)
 
     def test_worker_numeric_uid_is_enforced(self):
         render = BASE_RENDER.replace(
@@ -442,11 +623,30 @@ spec:
 
     def test_seed_key_must_stay_empty(self):
         render = BASE_RENDER.replace(
-            'command: ["/seed", "-slug", "demo", "-key", ""]',
-            'command: ["/seed", "-slug", "demo", "-key", "dev-key-stratum"]',
+            '  SEED_API_KEY: ""', '  SEED_API_KEY: "dev-key-stratum"'
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(any("SEED_API_KEY" in error or "seed" in error for error in errors), errors)
+
+    def test_seed_job_must_use_secret_key_ref_not_cli_arg(self):
+        render = BASE_RENDER.replace(
+            'command: ["/seed", "-slug", "demo"]',
+            'command: ["/seed", "-slug", "demo", "-key", "secret"]',
         )
         errors = check_aks_render.check_aks_render(render, BASE_VALUES)
         self.assertTrue(any("seed" in error for error in errors), errors)
+
+    def test_seed_api_key_must_not_be_in_shared_env_secret(self):
+        render = BASE_RENDER.replace(
+            '  LLM_API_KEY: ""\n',
+            '  LLM_API_KEY: ""\n  SEED_API_KEY: ""\n',
+            1,
+        )
+        errors = check_aks_render.check_aks_render(render, BASE_VALUES)
+        self.assertTrue(
+            any("SEED_API_KEY" in error and "env" in error for error in errors),
+            errors,
+        )
 
     def test_values_need_seed_block_and_key_placeholders(self):
         values = BASE_VALUES.replace(
