@@ -182,3 +182,32 @@ class Settings:
             raise ConfigError("LEASE_SWEEP_BATCH must be at least 1")
         if self.chunk_overlap >= self.chunk_size:
             raise ConfigError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+
+
+@dataclass(frozen=True)
+class SweeperSettings:
+    """Postgres-only configuration for the stale lease sweeper."""
+
+    database_url: str
+    claim_lease_seconds: int = 600
+    lease_sweep_seconds: int = 60
+    lease_sweep_batch: int = 100
+
+    @classmethod
+    def from_env(cls) -> SweeperSettings:
+        settings = cls(
+            database_url=_required("DATABASE_URL"),
+            claim_lease_seconds=_int("CLAIM_LEASE_SECONDS", 600),
+            lease_sweep_seconds=_int("LEASE_SWEEP_SECONDS", 60),
+            lease_sweep_batch=_int("LEASE_SWEEP_BATCH", 100),
+        )
+        settings.validate()
+        return settings
+
+    def validate(self) -> None:
+        if self.claim_lease_seconds < 1:
+            raise ConfigError("CLAIM_LEASE_SECONDS must be at least 1")
+        if self.lease_sweep_seconds < 1:
+            raise ConfigError("LEASE_SWEEP_SECONDS must be at least 1")
+        if self.lease_sweep_batch < 1:
+            raise ConfigError("LEASE_SWEEP_BATCH must be at least 1")

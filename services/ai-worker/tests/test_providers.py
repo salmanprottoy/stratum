@@ -475,3 +475,90 @@ def test_llm_extractor_respects_an_open_circuit() -> None:
     with pytest.raises(TransientError) as err:
         asyncio.run(extractor.extract("text"))
     assert err.value.code == "llm_circuit_open"
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_embedder_classifies_non_retryable_4xx_as_permanent_without_retrying(
+    status: int,
+) -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(status, text="bad request")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    embedder = OpenAIEmbedder(
+        "http://llm", "key", "model", dim=3, client=client, max_retries=3
+    )
+    with pytest.raises(PermanentError) as err:
+        asyncio.run(embedder.embed_with_usage(["hello"]))
+
+    assert err.value.code == "embedding_rejected"
+    assert calls["count"] == 1
+
+
+@pytest.mark.parametrize("status", [408, 429])
+def test_embedder_retries_408_and_429_as_transient(status: int) -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(status, text="retry later")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    embedder = OpenAIEmbedder(
+        "http://llm", "key", "model", dim=3, client=client, max_retries=2
+    )
+    with pytest.raises(TransientError) as err:
+        asyncio.run(embedder.embed_with_usage(["hello"]))
+
+    assert err.value.code == "embedding_unavailable"
+    assert calls["count"] == 2
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_llm_extractor_classifies_non_retryable_4xx_as_permanent_without_retrying(
+    status: int,
+) -> None:
+    calls = {"count": 0}
+    breaker = CircuitBreaker(threshold=1, cooldown_seconds=60, clock=lambda: 0.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(status, text="bad request")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    extractor = OpenAIMetadataExtractor(
+        "http://llm",
+        "key",
+        "model",
+        client=client,
+        breaker=breaker,
+        max_retries=3,
+    )
+    with pytest.raises(PermanentError) as err:
+        asyncio.run(extractor.extract_with_usage("text"))
+
+    assert err.value.code == "llm_rejected"
+    assert calls["count"] == 1
+    assert breaker.allow() is True
+
+
+@pytest.mark.parametrize("status", [408, 429])
+def test_llm_extractor_retries_408_and_429_as_transient(status: int) -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(status, text="retry later")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    extractor = OpenAIMetadataExtractor(
+        "http://llm", "key", "model", client=client, max_retries=2
+    )
+    with pytest.raises(TransientError) as err:
+        asyncio.run(extractor.extract_with_usage("text"))
+
+    assert err.value.code == "llm_unavailable"
+    assert calls["count"] == 2

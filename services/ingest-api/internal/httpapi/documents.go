@@ -67,6 +67,9 @@ func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit+1<<20)
 	if err := r.ParseMultipartForm(limit); err != nil {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeProblem(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Payload too large",
@@ -75,6 +78,9 @@ func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
 		}
 		writeProblem(w, http.StatusBadRequest, "invalid_multipart", "Invalid upload", "Send the file as multipart/form-data in the 'file' field.")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -116,7 +122,7 @@ func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
 		TraceParent:    traceparentFrom(r.Context()),
 	})
 	if err != nil {
-		writeUploadError(w, err)
+		s.writeUploadError(w, err)
 		return
 	}
 
@@ -253,7 +259,7 @@ func writeDocumentNotFound(w http.ResponseWriter) {
 	writeProblem(w, http.StatusNotFound, "not_found", "Not found", "No document with that ID exists for this tenant.")
 }
 
-func writeUploadError(w http.ResponseWriter, err error) {
+func (s *Server) writeUploadError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrInvalid):
 		writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request", err.Error())
@@ -265,6 +271,7 @@ func writeUploadError(w http.ResponseWriter, err error) {
 		writeProblem(w, http.StatusUnprocessableEntity, "idempotency_conflict", "Idempotency conflict",
 			"This Idempotency-Key was already used with different content.")
 	default:
+		s.log().Error("upload document", "error", err)
 		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error", "The upload could not be completed.")
 	}
 }
