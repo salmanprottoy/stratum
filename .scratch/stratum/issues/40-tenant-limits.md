@@ -4,7 +4,7 @@
 
 **Blocked by:** 07, 09, 16, 19, 30
 
-**Status:** ready-for-human
+**Status:** done
 
 **Verification:** Tests were written before the implementation and failed first: Go tests failed with undefined limit types and fields (`app.RateLimiter`, `domain.UploadQuota`, config and HTTP fields) and the Python suite failed with `ModuleNotFoundError: No module named 'stratum_worker.spend'`. The API uses PostgreSQL so all replicas share the same rate-limit window and quota check. The worker and API share the AI spend ledger.
 
@@ -17,9 +17,11 @@ On 2026-12-19:
 - Review pass 3: addressed fresh CodeRabbit findings: search now reserves for the OpenAI retry budget; transport and body-read failures preserve conservative charges; unexpected provider exceptions keep reservations; non-finite and partial provider usage falls back to conservative accounting; USD parsing uses exact half-up rounding; rate-limit reset excludes store latency; cap-failed documents can be reclaimed after budget recovery; documented zero-budget/zero-price behavior, Helm upgrade application and rollout/rollback limits.
 - Audit refinements: added a named retry-embedder interface, overflow-safe retry reservation multiplication, and a shared `AI_SPEND_CAP_EXCEEDED` constant for the worker pipeline and reclaim query.
 
+PR #25 was merged into `main` on 2026-12-19 (`e2f076f`); every acceptance check ran and passed locally or in CI.
+
 - [x] A tenant gets `429 rate_limited` with `Retry-After` and rate-limit headers after the configured request limit; other tenants are unaffected and the window resets.
 - [x] A new upload gets `429 upload_quota_exceeded` when the tenant reaches its document or stored-byte quota; an idempotent replay still returns 200 and deleting a document frees quota. Other tenants are unaffected.
-- [x] Worker AI calls reserve against the tenant's monthly spend cap; reserved spend is settled to actual token usage, a cap failure marks the document `FAILED` with `ai_spend_cap_exceeded` without calling the provider, and a provider error releases the reservation.
+- [x] Worker AI calls reserve against the tenant's monthly spend cap; reserved spend is settled to actual token usage, a cap failure marks the document `FAILED` with `ai_spend_cap_exceeded` without calling the provider, and provider failures release the reservation for a `TransientError` with no usage, settle to reported usage when known (unless conservative charging is required), or retain the full reservation on permanent, unexpected, or unknown-usage errors (lines 16–17 above).
 - [x] API search embedding reserves and settles against the same cap and returns `429 ai_spend_cap_exceeded` when the cap is reached.
 - [x] Configuration, OpenAPI, Helm values, compose defaults and operator docs describe the defaults and codes.
 - [x] `make check` is green.
