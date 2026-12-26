@@ -6,7 +6,7 @@ tenant's `FAILED` documents. Update the OpenAPI contract and tests.
 
 **Blocked by:** 07, 09, 30
 
-**Status:** ready-for-human
+**Status:** done
 
 **API contract:**
 
@@ -102,3 +102,13 @@ tenant's `FAILED` documents. Update the OpenAPI contract and tests.
 - A malformed document cannot succeed on retry with the same blob, so both
   the live proof above and the automated test stage the `FAILED` state with a
   valid blob.
+
+**Merged:** PR #31 (`6704f4d`) on 2026-12-26; 15/15 CI checks passed (incl.
+`CodeQL`, concurrent migration `0005` on real PostgreSQL via
+`-- migrate:no-transaction`, and automated API-relay-worker retry E2E using
+`stratum-seed`).
+
+**Follow-up:** CodeRabbit on PR #31 noted pre-existing unfenced worker writes
+after a superseded claim (a stale worker could mark a document `FAILED` or
+overwrite chunks after a tenant retry is accepted). Tracked as a separate
+cross-cutting ticket spanning schema, Go API, and Python worker.

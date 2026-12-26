@@ -7,7 +7,7 @@ deployment docs. Do not deploy.
 
 **Blocked by:** 41 (stacked branch)
 
-**Status:** ready-for-human
+**Status:** done
 
 **Acceptance criteria:**
 
@@ -101,6 +101,7 @@ not proven locally: section 4.1 `terraform state rm`/`import` state migration,
 freeze/KEDA pause/5-minute wait/counters, live Blob backup target and RBAC,
 live Azure PostgreSQL restore, and Terraform state delete-retention recovery.
 No live Azure resources or credentials were used; the live cutover and
-recovery evidence remains in ticket 34. The new GitHub Actions `drill` job has
-not run on GitHub yet; the local drill ran the same command with the pinned
-Terraform binary.
+recovery evidence remains in ticket 34.
+
+**Merged:** PR #28 (`bc83e3e`) on 2026-12-26; the GitHub Actions `drill` job
+(53s), all CI jobs, and `CodeQL` passed.

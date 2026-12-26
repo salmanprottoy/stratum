@@ -51,7 +51,7 @@ deployment:
 
 **Blocked by:** 44
 
-**Status:** ready-for-human
+**Status:** done-unverified
 
 **Acceptance criteria:**
 
@@ -107,3 +107,8 @@ deployment:
   target scrapes, and `Gateway`/`Certificate`/`WebApplicationFirewallPolicy`
   readiness waits. Local Terraform CLI is 1.5.7 (below pinned version), so
   `terraform init -backend=false` / `validate` runs in CI.
+
+**Merged:** PR #33 (`56c77c4`) on 2026-12-26; 15/15 CI checks passed (incl.
+Terraform 1.15.8 `validate`, `helm`, `python` retrieval harness tests,
+`integration`, `smoke`, `drill`, and `CodeQL`). Live Azure verification remains
+in ticket 34.
