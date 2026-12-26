@@ -7,7 +7,7 @@ certificate expiry, and an optional Alertmanager webhook receiver.
 
 **Blocked by:** 39, 41
 
-**Status:** ready-for-human
+**Status:** done-unverified
 
 **Acceptance criteria:**
 
@@ -57,3 +57,12 @@ certificate expiry, and an optional Alertmanager webhook receiver.
 - Not verified live: Azure AGC diagnostic setting and Log Analytics ingestion
   and table names, in-cluster cert-manager scrape, alert firing and delivery,
   and Alertmanager webhook delivery.
+
+**Merged:** PR #30 (`990883c`) on 2026-12-26; all CI jobs (incl. `terraform`,
+`helm`, `drill`, `integration`, `smoke`) and `CodeQL` passed. In-cluster
+`cert-manager` (`9402`) scraping is included in ticket 34's Prometheus-targets
+check (via PR #33). Live Azure AGC diagnostics ingestion/table names (when
+`ENABLE_EDGE_DIAGNOSTICS=true`) and optional Alertmanager HTTPS webhook
+delivery (when `ALERT_WEBHOOK_URL` is configured) are optional live checks
+when those features are enabled; neither is required for ticket 34's default
+deployment path.

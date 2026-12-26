@@ -6,7 +6,7 @@ contribution rules in line with delivered behavior without touching code,
 
 **Blocked by:** 45
 
-**Status:** ready-for-human
+**Status:** done
 
 **Scope:**
 
@@ -64,3 +64,6 @@ contribution rules in line with delivered behavior without touching code,
   installing dev extras in the worktree venv with
   `uv sync --frozen --project services/ai-worker --extra dev`.
 - `make test-retrieval`: 18 tests OK (0.048s).
+
+**Merged:** PR #34 (`ca5c6f0`) on 2026-12-26; 15/15 CI checks and `CodeQL`
+passed.
