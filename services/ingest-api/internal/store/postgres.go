@@ -119,18 +119,21 @@ func (s *Store) ListDocuments(ctx context.Context, tenantID uuid.UUID, filter do
 
 	rows, err := s.pool.Query(ctx, query.String(), args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list documents query: %w", err)
 	}
 	defer rows.Close()
 	docs := make([]domain.Document, 0, filter.Limit)
 	for rows.Next() {
 		doc, err := scanDocument(rows)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list documents scan: %w", err)
 		}
 		docs = append(docs, doc)
 	}
-	return docs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list documents iterate: %w", err)
+	}
+	return docs, nil
 }
 
 // DeleteDocument removes the row and, through the foreign key, its chunks.
@@ -224,7 +227,7 @@ func (s *Store) RetryDocumentWithOutbox(ctx context.Context, tenantID, documentI
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, fmt.Errorf("retry document begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -236,7 +239,7 @@ func (s *Store) RetryDocumentWithOutbox(ctx context.Context, tenantID, documentI
 		return domain.Document{}, domain.ErrNotFound
 	}
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, fmt.Errorf("retry document lock: %w", err)
 	}
 	if domain.Status(status) != domain.StatusFailed {
 		return domain.Document{}, domain.ErrNotFailed
@@ -252,17 +255,17 @@ func (s *Store) RetryDocumentWithOutbox(ctx context.Context, tenantID, documentI
 		tenantID, documentID)
 	doc, err := scanDocument(row)
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, fmt.Errorf("retry document update: %w", err)
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO outbox_events (id, tenant_id, event_type, correlation_id, trace_parent, payload)
 		VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
 		ev.ID, tenantID, ev.EventType, ev.CorrelationID, ev.TraceParent, string(ev.Payload))
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, fmt.Errorf("retry document outbox insert: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, fmt.Errorf("retry document commit: %w", err)
 	}
 	return doc, nil
 }
